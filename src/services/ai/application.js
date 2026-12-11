@@ -20,6 +20,8 @@ import { closeHistory } from '@tiptap/pm/history'
 import { freezeDraft } from './review-cycle.js'
 import { normalizeText } from '../project/text.js'
 import {normalizeStoryHTML} from '../story-richtext.js'
+import { buildProsePatch } from './prose-patch.js'
+import { trackAiParagraphs } from './style-metrics.js'
 
 const TABLES = ['chapters', 'outlines', 'olnodes', 'mubu', 'characters', 'relations']
 const applying = new Set()
@@ -109,6 +111,7 @@ export async function applyProposal(work, card, options = {}) {
   const action = options.action || 'apply'
   const frozenCandidate=card.workflowBinding?freezeDraft(card):null
   const revalidateCandidate=async()=>{
+    if(card.shallowReview)await (await import('./shallow-writing.js')).assertShallowSources(card)
     if(card.storyBinding)await (await import('../../db/story-repo.js')).assertStoryBinding(card.storyBinding)
     if(!card.workflowBinding)return
     const current=freezeDraft(card)
@@ -124,8 +127,9 @@ export async function applyProposal(work, card, options = {}) {
     if (!editor || editor.isDestroyed || work.selChapterId !== card.anchorId) throw new Error('请先打开提案对应章节')
     if (!editor.isEditable) throw new Error('当前编辑器只读')
     const anchor=card.source?.taskRequest?.writingAnchor
-    if(anchor)validateWritingAnchor(editor,anchor)
-    if (!anchor&&(card.kind === 'rewrite' || action === 'replace') && locateEditorPatch(editor, card.original,{wholeChapter:card.source?.taskRequest?.type==='chapter.draft'}).protectedMark)
+    if(anchor)validateWritingAnchor(editor,anchor,{allowProtected:!card.storyHTML})
+    if (!anchor&&(card.kind === 'rewrite' || action === 'replace') && (card.storyHTML || card.source?.taskRequest?.type === 'chapter.draft') &&
+      locateEditorPatch(editor, card.original,{wholeChapter:card.source?.taskRequest?.type==='chapter.draft'}).protectedMark)
       throw new Error('修改范围跨越关系链接或批注，已禁用一键应用，请人工处理草案')
   }
   await autosave.flushAll()
@@ -196,6 +200,7 @@ export async function applyProposal(work, card, options = {}) {
       chapter.content = card.text
       chapter.fmt = 'text'
       chapter.wordCount = card.text.replace(/\s/g, '').length
+      chapter.aiStyleParagraphs = trackAiParagraphs(null, chapter, card.text)
       autosave.mark('chapters', chapter)
     } else if (card.kind === 'plan') {
       work.olnodePushUndo(true)
@@ -226,8 +231,7 @@ export async function applyProposal(work, card, options = {}) {
       if (work.selChapterId !== card.anchorId || editor !== window.__ns.editor || editor.isDestroyed || !editor.isEditable)
         throw new Error('编辑器目标已变化')
       const anchor=card.source?.taskRequest?.writingAnchor
-      if(anchor)validateWritingAnchor(editor,anchor)
-      if(anchor)editor.view.dispatch(closeHistory(editor.state.tr))
+      if(anchor)validateWritingAnchor(editor,anchor,{allowProtected:!card.storyHTML})
       const replacement = card.editText ?? (card.kind === 'draft' ? card.text : card.replacement || card.opening || '')
       if(typeof replacement!=='string'||!replacement.trim()||replacement.length>200000)throw new Error('待采纳正文为空或过长')
       const paragraphs = replacement
@@ -237,7 +241,16 @@ export async function applyProposal(work, card, options = {}) {
       const storyHTML=card.storyHTML?normalizeStoryHTML(card.storyHTML):null
       if(storyHTML&&normalizeText(storyHTML,'html')!==replacement)throw new Error('共同工作稿富文本与确认正文不一致')
       if (!paragraphs.length) throw new Error('没有可应用的正文')
-      if (card.kind === 'rewrite' || action === 'replace') {
+      const rewrite = card.kind === 'rewrite' || action === 'replace'
+      const granularRange = !storyHTML && (anchor || (rewrite && card.source?.taskRequest?.type !== 'chapter.draft'
+        ? locateEditorPatch(editor, card.original) : null))
+      if (granularRange) {
+        const { transaction, reason } = buildProsePatch(editor.state, granularRange, replacement)
+        if (reason) throw new Error(reason)
+        if (!transaction.docChanged) throw new Error('候选与当前正文相同')
+        editor.view.dispatch(closeHistory(transaction))
+        editor.commands.focus()
+      } else if (rewrite) {
         const range = anchor || locateEditorPatch(editor, card.original,{wholeChapter:card.source?.taskRequest?.type==='chapter.draft'})
         if (range.protectedMark) throw new Error('修改范围含关系链接或批注')
         const inline =
@@ -253,7 +266,9 @@ export async function applyProposal(work, card, options = {}) {
         if(!editor.chain().focus().insertContentAt(anchor.from,inline?{type:'text',text:replacement}:paragraphs).run())throw new Error('续写事务未提交')
       } else if (!editor.chain().focus('end').insertContent(storyHTML||paragraphs).run()) throw new Error('续写事务未提交')
       editorAfter = JSON.stringify(editor.getJSON())
-      editorChange = {table:'chapters',id:row.id,before:before.chapters.find(c=>c.id===row.id),afterHash:entityHash(row)}
+      const prior = before.chapters.find(c=>c.id===row.id)
+      row.aiStyleParagraphs = trackAiParagraphs(prior, row, replacement)
+      editorChange = {table:'chapters',id:row.id,before:prior,afterHash:entityHash(row)}
       if(anchor)editor.view.dispatch(closeHistory(editor.state.tr))
     } else if (card.kind === 'diff' && card.subject === 'lore') {
       if (card.mode === 'add') work.mubuAddTree(row.id, null, [card.tree])

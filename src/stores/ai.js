@@ -50,6 +50,7 @@ import * as aiRepo from "../db/ai-repo";
 import { ensureProjection } from '../db/project-repo.js';
 import { completedDirectionRows } from '../services/ai/writing-directions.js';
 import { freezeProviderConfig,stageBudgetOptions } from '../services/ai/stage-config.js';
+import { shallowRun, stopShallowRun } from '../services/ai/shallow-run-state.js';
 
 /** Preset-driven conversation and independent, fixed-prompt factual memory.
  * Secrets remain encrypted in appconfig. Generated proposals never write works here.
@@ -275,6 +276,7 @@ export const useAiStore = defineStore("ai", {
       );
     },
     busy: (s) =>
+      !!shallowRun.value ||
       s.phase === "assembling" ||
       s.phase === "generating" ||
       s.chatBusy ||
@@ -955,6 +957,7 @@ export const useAiStore = defineStore("ai", {
       useUiStore().aiDrawerOpen = true;
     },
     cancel() {
+      stopShallowRun();
       evaluationAbort?.abort();
       chatAbort?.abort();
       chatAbort = null;

@@ -2,7 +2,7 @@
  * novel-context.js — 对话/任务上下文冻结（freezeContext）与分级槽位装配（assembleSlots）。
  * 在异步请求前锁定章节边界、版本指纹及材料预算，防止跨作品污染或剧透越界。
  */
-import { ordered } from './knowledge'
+import { knowledgeSnapshot, ordered } from './knowledge'
 import { kbQuery } from './retrieval'
 import { getChapterSummary } from './summarize'
 import { plainChapter, chapterHash, entityHash, withoutQuotes } from './contracts'
@@ -14,6 +14,61 @@ import { stateAt } from './state.js'
 import { normalizeTaskRequest, taskProfile, taskPrompt } from './task-profiles.js'
 import { buildRetrievalRequest } from './retrieval-policy.js'
 import { materialBudget } from './material-budget.js'
+import { loreConstraintAdapter, characterConstraintAdapter, shallowOutline } from './shallow-constraints.js'
+import { authorSamples } from './style-metrics.js'
+import { openStyleProfileRepository, styleSnapshot } from './style-profile.js'
+import { findStyleExemplars } from './style-exemplars.js'
+import { aiRows } from '../../db/ai-repo.js'
+import { checkAbort } from '../project/text.js'
+
+export async function confirmedStyleSamples(work, boundary = {}) {
+  const audits = (await aiRows('airuns', work.work.id)).filter(row => /^(?:workflow-)?application$/.test(row.type))
+  return authorSamples(ordered(work), { ...boundary, legacyAudits: audits })
+}
+
+export async function assembleShallowContext(work, anchor, options = {}, signal) {
+  const { instruction = '', operation = anchor.mode === 'replace' ? '润色改写' : '智能续写', parentText = '',
+    lockedLore = [], excludedLore = [], lockedCharacters = [], excludedCharacters = [], povId = '', linkIds = [], useStyle = true, vectorLookup } = options
+  const chapters = ordered(work), order = chapters.map(ch => ch.id), index = order.indexOf(anchor.chapterId)
+  const outline = shallowOutline(work, anchor.chapterId, order)
+  const left = (anchor.left + (parentText ? '\n' + parentText : '')).slice(-2400)
+  const query = [left.slice(-2000), instruction, ...outline.current.map(node => node.title + '\n' + (node.text || ''))].join('\n')
+  const links = [...linkIds, ...Array.from(query.matchAll(/data-dl-target=["']mubu:([^"']+)/g), match => match[1])]
+  const writingBoundary = { chapterId: anchor.chapterId, end: anchor.cutoff }
+  const scope = { query: left.slice(-2000), outlineIds: outline.characterIds, locked: lockedCharacters,
+    exclude: excludedCharacters, povId, order, chapterId: anchor.chapterId }
+  const active = characterConstraintAdapter(work, scope).dynamic.map(char => char.id)
+  const previous = chapters.slice(0, index).filter(ch => ch.status === 'done')
+  const [repository, samples, memory, history, vectorScores] = await Promise.all([
+    openStyleProfileRepository(), confirmedStyleSamples(work, { chapterId: anchor.chapterId, cutoff: 0 }),
+    knowledgeSnapshot(work, anchor.chapterId, writingBoundary),
+    Promise.all(previous.slice(-4).map(async ch => ({ id: ch.id, title: ch.title, summary: (await getChapterSummary(ch, null))?.slice(0, 400) }))),
+    vectorLookup?.(work, anchor, query, signal),
+  ])
+  checkAbort(signal)
+  const states = active.length ? await stateAt(work, { entityIds:active, asOfChapterId:anchor.chapterId, snapshot:memory }) : []
+  const stored = await repository.read(work.work.id), { sources, style } = styleSnapshot(samples, stored)
+  const lore = loreConstraintAdapter(work, { query, linkIds: links, locked: lockedLore, exclude: excludedLore, vectorScores })
+  const exemplars = useStyle ? findStyleExemplars([...sources, ...samples.filter(sample => !sources.includes(sample))], {
+    left, instruction, currentId:anchor.chapterId, forbidden:outline.forbidden,
+  }) : []
+  const confirmed = new Set(previous.map(ch => ch.id))
+  const facts = memory.cards.filter(card => card.kind === 'event' && confirmed.has(card.chapterId))
+    .slice(-8).map(card => ({ summary: String(card.body.summary || card.title).slice(0, 260),
+      knownBy: work.characters.filter(char => Array.isArray(card.body.knownBy) && card.body.knownBy.some(x => x === char.id || x === char.name)).map(char => char.id) }))
+  const characters = characterConstraintAdapter(work, { ...scope, states, previous:facts })
+  return {
+    instruction, operation, anchor: { ...anchor, left },
+    style: useStyle ? style : null, styleRevision: stored.updatedAt, tagMeta: JSON.stringify(work.mubuTagMeta || {}), exemplars,
+    core: lore.core, related: [...lore.related, ...lore.supplemental],
+    characters: { active: characters.dynamic, relations: characters.contacts, perspective: characters.perspective },
+    characterProfiles: characters.static, history: history.filter(row => row.summary),
+    outline: { current: outline.current, forbidden: outline.forbidden }, locked: { lore:lockedLore, characters:lockedCharacters },
+    material: { style: useStyle && (sources.length > 0 || Object.values(style.profile).some(Boolean)), exemplarCount:exemplars.length,
+      core: lore.core.map(row => row.id), related: lore.related.map(row => row.id), supplemental:lore.supplemental.map(row => row.id),
+      active: characters.dynamic.map(row => row.id) },
+  }
+}
 
 /** Freeze the source range before any credential or network await. */
 export function freezeContext(work, request = {}, question = '') {

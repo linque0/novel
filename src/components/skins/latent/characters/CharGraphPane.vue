@@ -697,6 +697,16 @@ onBeforeUnmount(() => {
           <button type="button" :class="{ on: shell?.view?.value === 'profile' }" :aria-pressed="shell?.view?.value === 'profile'" @click="goProfile">人物卷宗</button>
           <button type="button" class="on" aria-pressed="true">关系剧场</button>
         </span>
+        <button
+          class="char-wheel-head-btn"
+          type="button"
+          data-act="open-char-wheel"
+          title="唤出角色随机轮盘"
+          @click="shell?.openWheel?.()"
+        >
+          <OIcon name="wheel" :size="13" />
+          <span>随机轮盘</span>
+        </button>
         <!-- 宽档一左一右两颗收起键（studio.css .head-actions 的 toggle-left/toggle-right；≤1099 由 CSS 隐藏） -->
         <button
           class="icon-btn char-head-toggle"

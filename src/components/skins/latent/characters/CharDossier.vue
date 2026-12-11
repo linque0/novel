@@ -14,6 +14,7 @@ import { jumpTo } from '../../../../services/doublelinks'
 import { rolesOf, primaryRole, aliasesOf, splitTagString, uniqTags } from '../../../../services/character-tags'
 import { tagColor } from '../../../../services/tagcolors'
 import { characterDraftPatch, createCharacterDraft, readCharacterBiographies } from '../../../../services/character-biographies.js'
+import { applyCharacterDraftPatch } from '../../../../services/character-wheel-model.js'
 
 const shell = inject('charShell', null)
 const work = useWorkStore()
@@ -242,9 +243,26 @@ function onDocClick(e) {
   if (!menuOpen.value) return
   if (!e.target?.closest?.('.char-foot-more')) menuOpen.value = false
 }
-onMounted(() => document.addEventListener('click', onDocClick))
+const draftBridge = {
+  isEditingChar: (charId) => Boolean(editing.value && c.value?.id && c.value.id === charId),
+  getDraftSnapshot: () => (draft.value ? JSON.parse(JSON.stringify(draft.value)) : null),
+  applyDraftPatch: (patch) => {
+    if (!draft.value || !patch) return false
+    const touched = applyCharacterDraftPatch(draft.value, patch)
+    if (touched && patch.tags !== undefined) {
+      tagsDraft.value = (draft.value.tags || []).join(' / ')
+    }
+    return touched
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocClick)
+  shell?.registerDraftBridge?.(draftBridge)
+})
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick)
+  shell?.registerDraftBridge?.(null)
   discardDraft()
 })
 </script>
@@ -276,6 +294,16 @@ onBeforeUnmount(() => {
           <button type="button" :class="{ on: view === 'profile' }" :aria-pressed="view === 'profile'" @click="switchView('profile')">人物卷宗</button>
           <button type="button" :class="{ on: view === 'graph' }" :aria-pressed="view === 'graph'" @click="switchView('graph')">关系剧场</button>
         </span>
+        <button
+          class="char-wheel-head-btn"
+          type="button"
+          data-act="open-char-wheel"
+          title="唤出角色随机轮盘"
+          @click="shell?.openWheel?.()"
+        >
+          <OIcon name="wheel" :size="13" />
+          <span>随机轮盘</span>
+        </button>
         <button
           class="char-icon-btn char-head-toggle"
           data-act="toggle-right"

@@ -16,6 +16,7 @@ import { readSourceSnapshot } from '../db/project-repo.js'
 import { loadWritingSession, saveWritingSession } from '../db/writing-repo.js'
 import { db } from '../db/database.js'
 import { rowHash } from '../services/project/text.js'
+import { generateShallowWriting } from '../services/ai/shallow-writing.js'
 const timers=new Map(),dirty=new Map(),loads=new Map()
 let installed=false
 export const useWritingStore=defineStore('writing',{
@@ -36,10 +37,11 @@ export const useWritingStore=defineStore('writing',{
       for(const card of s.candidates.filter(c=>c.status==='applied'&&c.auditId)){
         const audit=await db.airuns.get(card.auditId)
         if(audit?.status!=='applied'||!audit.changes.length)continue
-        const restored=audit.changes.every(c=>c.before&&rowHash(w[c.table]?.find(r=>r.id===c.id))===rowHash(c.before))
+        const withoutProvenance=({aiStyleParagraphs,...row}={})=>row
+        const restored=audit.changes.every(c=>c.before&&rowHash(withoutProvenance(w[c.table]?.find(r=>r.id===c.id)))===rowHash(withoutProvenance(c.before)))
         if(!restored)continue
         const persisted=await Promise.all(audit.changes.map(c=>db.table(c.table).get(c.id)))
-        if(w.work?.id!==s.workId||!persisted.every((r,i)=>rowHash(r)===rowHash(audit.changes[i].before)))continue
+        if(w.work?.id!==s.workId||!persisted.every((r,i)=>rowHash(withoutProvenance(r))===rowHash(withoutProvenance(audit.changes[i].before))))continue
         await db.airuns.update(audit.id,{status:'undone',updatedAt:Date.now()})
         card.status='undone';card.auditId=null;card.appliedActions=[];card.memoryPending=true;this.changed(s)
       }
@@ -89,17 +91,17 @@ export const useWritingStore=defineStore('writing',{
     removeDirection(id){const s=this.active;if(s.generation)(s.generation.removed||=[]).push(id);s.directions=s.directions.filter(d=>d.id!==id);if(s.selectedId===id)s.selectedId=null;this.changed()},
     addDirection(from=null){const s=this.active,draft=from?{...from.draft}:{title:'自定义方向',development:''};s.directions.push({id:crypto.randomUUID(),original:{...draft},draft,revision:0,edited:true,kept:true,complete:true});this.changed()},
     restoreDirection(id){const d=this.active.directions.find(d=>d.id===id);if(!d)return;const old={...d.draft};d.draft={...d.original};d.alternatives||=[];d.alternatives.push(old);d.revision++;d.edited=true;d.kept=true;this.changed()},
-    async prepare(s){
+    async prepare(s,{allowProtected=false}={}){
       const w=useWorkStore(),ai=useAiStore()
       if(!s||w.work?.id!==s.workId||w.selChapterId!==s.chapterId)throw new Error('请先打开本任务对应的正文章节，或重新定位新任务')
-      validateWritingAnchor(window.__ns?.editor,s.anchor)
+      validateWritingAnchor(window.__ns?.editor,s.anchor,{allowProtected})
       if(ai.busy)throw new Error('请等待当前请求完成，或停止后继续')
       if(!ai.loaded)await ai.loadSettings()
       if(!ai.ready)throw new Error('请先在设置中配置模型')
       if(ai.privacy)throw new Error('正文专用任务需要原文材料，隐私模式下无法启动')
       await autosave.flushAll()
       if(w.work?.id!==s.workId||sourceManifest(snapshotWork(w)).hash!==s.bookRevision||sourceManifest(await readSourceSnapshot(s.workId)).hash!==s.bookRevision)throw new Error('正文或作品资料已变化，请保留编辑稿并重新定位任务')
-      validateWritingAnchor(window.__ns?.editor,s.anchor)
+      validateWritingAnchor(window.__ns?.editor,s.anchor,{allowProtected})
     },
     task(s,type,extra={}){return {type,workId:s.workId,chapterId:s.chapterId,writingSessionId:s.id,writingAnchor:JSON.parse(JSON.stringify(s.anchor)),selection:s.anchor.selection,...extra}},
     async startDirections(singleId=null){
@@ -123,21 +125,20 @@ export const useWritingStore=defineStore('writing',{
     async startDraft({direct=false,parent=null}={}){
       const s=this.active;if(!s||s.running)return;s.running=true
       try{
-        await this.prepare(s)
+        await this.prepare(s,{allowProtected:true})
         if(parent&&(s.operation!=='chapter.continue'||parent.status==='applied'||!s.candidates.includes(parent)))throw new Error('只能接续本任务尚未采纳的续写候选')
         const parentDraft=parent?{id:parent.id,text:parent.editText??parent.text}:null
         const anchor=parent?.source.taskRequest.writingAnchor||s.anchor
-        validateWritingAnchor(window.__ns?.editor,anchor)
+        validateWritingAnchor(window.__ns?.editor,anchor,{allowProtected:true})
         const selected=parent?parent.source.taskRequest.selectedDirection:s.operation==='chapter.continue'&&!direct?selectedDirectionSnapshot(s):null
         s.running=true;s.phase='draft';s.error='';this.changed(s)
-        let message
-        const ok=await useAiStore().send(s.requirement|| (s.operation==='chapter.rewrite'?'仅改写冻结选段，保留事实与事件结果':'按选定方向衔接当前位置续写正文'),{taskRequest:this.task(s,s.operation,{writingAnchor:JSON.parse(JSON.stringify(anchor)),selection:anchor.selection,...(selected?{selectedDirection:selected}:{}),...(parentDraft?{parentDraft}:{})}),onMessage:m=>{
-          message=m
-          // Finalize before ai.send persists this same candidate to task history.
-          for(const card of m.cards||[])if(card.kind==='draft'){card.messageId=m.id;if(parentDraft){card.parentCandidateId=parentDraft.id;card.text=parentDraft.text+card.text;card.opening=card.text}card.editText=card.text}
-        }})
-        if(message){for(const card of message.cards||[])if(card.kind==='draft')s.candidates.push(card);s.report=message.context}
-        s.phase=ok?'candidates':'partial';if(!ok)s.error=useAiStore().error?.message||'正文未完整生成，已有结果已保留'
+        const instruction=[s.requirement,selected&&'选定剧情方向：'+selected.draft.title+'\n'+selected.draft.development].filter(Boolean).join('\n')
+        const { card, material } = await generateShallowWriting(useWorkStore(),useAiStore(),anchor,{
+          instruction, parentText:parentDraft?.text, taskRequest:this.task(s,s.operation,{...(selected?{selectedDirection:selected}:{})}),
+        })
+        if(parentDraft){card.parentCandidateId=parentDraft.id;card.shallowReview.draft=parentDraft.text+card.shallowReview.draft}
+        s.candidates.push(card);s.report={report:[`核心设定 ${material.core.length} 条，相关设定 ${material.related.length} 条，在场人物 ${material.active.length} 位`]}
+        s.phase='candidates'
       }catch(e){s.error=e.message;s.phase='choose'}finally{s.running=false;this.changed(s);await this.flush(s).catch(()=>{})}
     },
     stop(){useAiStore().cancel()},

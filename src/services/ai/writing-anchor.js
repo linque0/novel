@@ -19,12 +19,13 @@ export function captureWritingAnchor(editor,{workId,chapterId,chapter,mode='inse
     label:mode==='append'?'章节末尾':mode==='replace'?`替换所选 ${selected.length} 字`:mode==='afterSelection'?'所选内容之后':'启动时光标位置'}
 }
 
-export function validateWritingAnchor(editor,anchor) {
+export function validateWritingAnchor(editor,anchor,{allowProtected=false}={}) {
   if(!editor||editor.isDestroyed||!editor.isEditable)throw new Error('目标编辑器不可编辑')
   const doc=editor.state.doc
   if(hashContent(JSON.stringify(doc.toJSON()))!==anchor.docHash)throw new Error('正文已变化，请基于新位置重新生成')
   if(!Number.isInteger(anchor.from)||!Number.isInteger(anchor.to)||anchor.from<1||anchor.to<anchor.from||anchor.to>doc.content.size-1)throw new Error('写作范围已无效')
   if(anchor.mode==='replace'&&doc.textBetween(anchor.from,anchor.to,'\n\n')!==anchor.selection)throw new Error('原选区已变化')
+  if(allowProtected)return true
   let protectedMark=false
   const protectedNode=node=>{if(node.marks?.some(m=>/dl|link|note|annotation/i.test(m.type.name)))protectedMark=true}
   if(anchor.to>anchor.from)doc.nodesBetween(anchor.from,anchor.to,protectedNode)

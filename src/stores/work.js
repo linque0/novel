@@ -473,6 +473,29 @@ export const useWorkStore = defineStore('work', {
       return row
     },
 
+    /** 由角色随机轮盘等向导直接创建带完整字段的人物档案 */
+    createCharacterFromDraft(draft = {}) {
+      const row = {
+        id: uid(),
+        workId: this.work.id,
+        name: String(draft.name || '').trim() || '未命名新角色',
+        aliases: String(draft.aliases || '').trim(),
+        role: String(draft.role || '').trim() || '配角',
+        tags: Array.isArray(draft.tags) ? draft.tags.map((t) => String(t || '').trim()).filter(Boolean) : [],
+        fields: draft.fields && typeof draft.fields === 'object' ? { ...draft.fields } : {},
+        avatarAssetId: null,
+        content: String(draft.content || ''),
+        createdAt: now(),
+        updatedAt: now(),
+        deletedAt: null
+      }
+      this.characters.push(row)
+      autosave.mark('characters', row)
+      this.tab = 'characters'
+      this.selCharacterId = row.id
+      return row
+    },
+
     updateCharacter(id, patch) {
       const c = this.characters.find((x) => x.id === id)
       if (!c) return
@@ -518,12 +541,15 @@ export const useWorkStore = defineStore('work', {
     },
 
     /* ---------- 灵感 ---------- */
-    addSnippet(content = '') {
-      const row = { id: uid(), workId: this.work.id, content, tags: [], cardColor: pickSnipCardColor(), createdAt: now(), updatedAt: now(), deletedAt: null }
+    addSnippet(content = '', options = {}) {
+      const tags = Array.isArray(options?.tags) ? options.tags.map((t) => String(t || '').trim()).filter(Boolean) : []
+      const row = { id: uid(), workId: this.work.id, content, tags, cardColor: pickSnipCardColor(), createdAt: now(), updatedAt: now(), deletedAt: null }
       this.snippets.push(row)
       autosave.mark('snippets', row)
-      this.tab = 'snippets'
-      this.selSnippetId = row.id
+      if (options?.switchTab !== false) {
+        this.tab = 'snippets'
+        this.selSnippetId = row.id
+      }
       return row
     },
 

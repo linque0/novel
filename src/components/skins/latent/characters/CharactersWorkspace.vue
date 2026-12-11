@@ -16,13 +16,24 @@ import CharContext from './CharContext.vue'
 import CharInspector from './CharInspector.vue'
 import CharGraphPane from './CharGraphPane.vue'
 import CharDivider from './CharDivider.vue'
+import CharWheelModal from './wheel/CharWheelModal.vue'
 import { charWidths, isNarrow } from './char-layout.js'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
+import { useAiStore } from '../../../../stores/ai'
+import { canUseWheelAi, generateCharacterWithAi } from '../../../../services/character-wheel-ai.js'
 
 const work = useWorkStore()
 const ui = useUiStore()
+const ai = useAiStore()
 const shellEl = ref(null)
+const wheelOpen = ref(false)
+const wheelInitialMode = ref('')
+let dossierDraftBridge = null
+const wheelAiAdapter = {
+  canUse: () => canUseWheelAi(ai),
+  generate: (opts) => generateCharacterWithAi({ aiStore: ai, ...opts })
+}
 const innerWidth = ref(typeof window === 'undefined' ? 1440 : window.innerWidth)
 const narrow = computed(() => isNarrow(innerWidth.value))
 /* 视图派生：work.charView 的值域保持 'list' | 'graph'（services/doublelinks.js:255 依赖它），
@@ -111,7 +122,24 @@ function setView(next) {
     work.charFocusTick++
   }
 }
-provide('charShell', { view, narrow, screen, drawer, hasCharacter, closed, bar, setBar, select, setView, openRoster, openContext, toggleRoster, toggleContext, openDrawer, closeDrawer, showContext, backToMain })
+function openWheel(initialMode = '') {
+  wheelInitialMode.value = typeof initialMode === 'string' ? initialMode : ''
+  if (!ai.loaded && typeof window !== 'undefined' && typeof window.native?.credentialDecrypt === 'function') {
+    void ai.loadSettings()
+  }
+  drawer.value = false
+  wheelOpen.value = true
+}
+function closeWheel() {
+  wheelOpen.value = false
+}
+function registerDraftBridge(bridge) {
+  dossierDraftBridge = bridge || null
+}
+function getDraftBridge() {
+  return dossierDraftBridge
+}
+provide('charShell', { view, narrow, screen, drawer, hasCharacter, closed, bar, setBar, select, setView, openRoster, openContext, toggleRoster, toggleContext, openDrawer, closeDrawer, showContext, backToMain, openWheel, registerDraftBridge, getDraftBridge })
 
 /* ---------- 按作品持久化（ui.charstate:<workId>，250ms 防抖在 store 里） ---------- */
 function persist(patch = {}) {
@@ -221,5 +249,6 @@ onBeforeUnmount(() => {
     </section>
 
     <button v-if="drawer" type="button" class="char-scrim" aria-label="关闭人物名录" tabindex="-1" @click="closeDrawer"></button>
+    <CharWheelModal :open="wheelOpen" :initial-mode="wheelInitialMode" :ai-adapter="wheelAiAdapter" @close="closeWheel" />
   </div>
 </template>

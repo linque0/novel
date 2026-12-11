@@ -101,3 +101,7 @@ body:is([data-skin='gravity'],[data-skin='glaze']) .center-pane:has(>.editor-wra
 @media(max-height:650px){.chapter-catalog[data-catalog-skin] .catalog-masthead{padding:10px 7px 11px;max-height:24vh}.chapter-catalog[data-catalog-skin] .catalog-masthead h2{font-size:22px;margin:7px 0 9px}.chapter-catalog .catalog-controls{padding-bottom:8px;padding-top:0}.chapter-catalog .catalog-footer{padding-top:7px;padding-bottom:4px}.chapter-catalog .catalog-shortcuts button{min-height:43px;gap:4px;padding:4px 0}.chapter-catalog .catalog-total{padding-top:8px;padding-bottom:7px;margin-top:5px}.chapter-catalog .catalog-total b{font-size:16px}}
 @media(max-height:650px){.chapter-catalog[data-catalog-skin] .catalog-total{padding-bottom:3px}}
 @media(prefers-reduced-motion:reduce){.chapter-catalog .n-tree-node,.catalog-shortcuts button{transition:none}}
+.shallow-writing-range {
+  background: color-mix(in srgb, var(--panel-accent, #a78950) 20%, transparent);
+  box-shadow: 0 1px color-mix(in srgb, var(--panel-accent, #a78950) 48%, transparent);
+}

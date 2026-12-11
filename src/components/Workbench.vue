@@ -43,6 +43,7 @@ import { flowTransition, runFlowTransition } from '../services/latent/flow-trans
 import RightPanel from './RightPanel.vue'
 import WritingSidePanels from './writing-layout/WritingSidePanels.vue'
 import AiAssistantPanel from './ai/AiAssistantPanel.vue'
+import ShallowDreamPanel from './skins/latent/ai/ShallowDreamPanel.vue'
 const nsPlugin = __NS_PLUGIN__
 import DLinkPopover from './DLinkPopover.vue'
 import InspirationPrompt from './InspirationPrompt.vue'
@@ -603,16 +604,17 @@ onBeforeUnmount(() => {
       <InspirationPrompt v-if="ui.skin === 'gravity' && work.tab === 'snippets' && (!ui.aiDrawerOpen || aiPopped) && !modulePopped && !ui.focusMode && !ui.readMode" />
 
       <!-- 非模态覆盖层：开合与拖宽不参与正文排版；隐藏时保留输入与生成状态。 -->
-      <aside v-if="aiMounted && ui.experimentalAiEnabled" v-show="aiVisible" class="ai-dock" :data-agent-skin="ui.skin" aria-label="恍然梦-浅眠" :style="{ width: 'min(' + ui.aiDrawerWidth + 'px, 100%)' }">
+      <aside v-if="aiMounted && ui.experimentalAiEnabled" v-show="aiVisible" class="ai-dock" :class="{ 'is-latent-dock': latentSkin }" :data-agent-skin="ui.skin" aria-label="恍然梦-浅眠" :style="{ width: 'min(' + ui.aiDrawerWidth + 'px, 100%)' }">
         <div class="ai-dock-resizer" title="拖拽调整恍然梦宽度（双击恢复默认）" @mousedown="startAiResize" @dblclick="resetAiWidth"></div>
-        <div class="ai-drawer-head">
+        <div v-if="!latentSkin" class="ai-drawer-head">
           <span class="ai-drawer-name serif">恍然梦-浅眠</span>
           <div style="flex: 1"></div>
           <NButton size="tiny" quaternary title="拆出为独立窗口（可与其他模块并排对照）" @click="onSplit('ai')"><OIcon name="split" :size="13" /></NButton>
           <NButton size="tiny" quaternary title="收起恍然梦" @click="ui.aiDrawerOpen = false"><OIcon name="close" :size="13" /></NButton>
         </div>
         <div class="ai-drawer-body" style="padding:0;overflow:hidden">
-          <AiAssistantPanel />
+          <ShallowDreamPanel v-if="latentSkin" @split="onSplit('ai')" @close="ui.aiDrawerOpen = false" />
+          <AiAssistantPanel v-else />
         </div>
       </aside>
     </div>

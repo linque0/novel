@@ -43,6 +43,7 @@ import MubuTagPanel from './MubuTagPanel.vue'
 import LoreRelationPanel from './LoreRelationPanel.vue'
 import LoreDetail from './LoreDetail.vue'
 import AiAssistantPanel from './ai/AiAssistantPanel.vue'
+import ShallowDreamPanel from './skins/latent/ai/ShallowDreamPanel.vue'
 const nsPlugin = __NS_PLUGIN__
 import PresetWindow from './ai/PresetWindow.vue'
 import StudioWorkspace from './StudioWorkspace.vue'
@@ -67,6 +68,7 @@ watch(
 
 const spec = ref(null) // { type, workId, entityId }
 const latentContent = computed(() => isLatentSkin(ui.skin) && ['chapter', 'outline', 'lore', 'characters', 'snippets'].includes(spec.value?.type))
+const latentAiWindow = computed(() => isLatentSkin(ui.skin) && spec.value?.type === 'ai' && !nsPlugin)
 const latentOutline = computed(() => latentContent.value && spec.value.type === 'outline')
 const ownsWorkspace = computed(() => latentContent.value && spec.value.type !== 'chapter')
 const writingLayout = computed(() => isLatentSkin(ui.skin) && spec.value?.type === 'chapter')
@@ -207,7 +209,7 @@ onBeforeUnmount(() => autosave.flushAll())
 </script>
 
 <template>
-  <div ref="shell" class="app-root panel-host" :class="['theme-' + ui.theme, { 'latent-studio': writingLayout, 'outline-strict': latentOutline, 'original-workspace':original, 'is-focus':(original || writingLayout) && ui.focusMode, 'is-reading':(original || writingLayout) && ui.readMode, 'glaze-museum': museumActive, 'glaze-drawer-open': modalDrawer }]" :data-glaze-light="museumActive ? ui.glazeLighting : undefined" :data-skin="resolveSkin(ui.skin, 'panel').id" :data-module="work.tab" :data-flow="latentContent ? 'on' : undefined" :data-ow-directory-overlay="original && owMode.directory || undefined" :data-ow-notes-overlay="original && owMode.notes || undefined" :data-ow-open="original ? owDrawer : undefined" :style="ui.rootStyle" style="height: 100vh; display: flex; flex-direction: column">
+  <div ref="shell" class="app-root panel-host" :class="['theme-' + ui.theme, { 'latent-studio': writingLayout, 'outline-strict': latentOutline, 'is-latent-ai-win': latentAiWindow, 'original-workspace':original, 'is-focus':(original || writingLayout) && ui.focusMode, 'is-reading':(original || writingLayout) && ui.readMode, 'glaze-museum': museumActive, 'glaze-drawer-open': modalDrawer }]" :data-glaze-light="museumActive ? ui.glazeLighting : undefined" :data-skin="resolveSkin(ui.skin, 'panel').id" :data-module="work.tab" :data-flow="(latentContent || latentAiWindow) ? 'on' : undefined" :data-ow-directory-overlay="original && owMode.directory || undefined" :data-ow-notes-overlay="original && owMode.notes || undefined" :data-ow-open="original ? owDrawer : undefined" :style="ui.rootStyle" style="height: 100vh; display: flex; flex-direction: column">
     <div v-if="museumActive" class="gm-cornice" aria-hidden="true"><span></span><i></i><span></span></div>
     <div v-if="status === 'error'" class="empty-shelf" style="padding-top: 18vh">
       <div class="big">面板无法打开</div>
@@ -222,7 +224,8 @@ onBeforeUnmount(() => autosave.flushAll())
       <template v-else>
         <TaskLauncher v-if="ui.isStudioSkin && ui.experimentalAiEnabled && spec.type !== 'ai'" :module="work.tab" />
         <PanelBackdrop v-if="latentContent" />
-        <div v-if="!latentContent" class="panel-topbar" :inert="modalDrawer || owModal || undefined">
+        <PanelBackdrop v-else-if="latentAiWindow" />
+        <div v-if="!latentContent && !latentAiWindow" class="panel-topbar" :inert="modalDrawer || owModal || undefined">
           <GlazeLightingToggle v-if="museumActive" />
           <div v-show="ui.isStudioSkin" id="studio-task-actions"></div>
           <span class="serif" style="font-weight: 700">{{ work.work?.title }} · {{ panelTitle }}</span>
@@ -239,8 +242,9 @@ onBeforeUnmount(() => autosave.flushAll())
           <div id="crimson-bar-tools" class="crimson-bar-tools"></div>
         </div>
         <!-- 恍然梦窗口：无侧栏与中央区，全高 AI 界面 -->
-        <div v-if="spec.type === 'ai'" class="ai-win">
-          <AiAssistantPanel v-if="!nsPlugin" />
+        <div v-if="spec.type === 'ai'" class="ai-win" :class="{ 'is-latent-ai-stage': latentAiWindow }">
+          <ShallowDreamPanel v-if="latentAiWindow" standalone @close="closePanel" />
+          <AiAssistantPanel v-else-if="!nsPlugin" />
         </div>
         <div v-if="museumActive && narrow && spec.type !== 'ai'" class="glaze-pane-toggles" :inert="modalDrawer || owModal || undefined">
           <button type="button" class="glaze-directory-toggle" aria-controls="glaze-panel-directory" :aria-expanded="drawer === 'directory'" @click="ui.outlineSideOpen=true;toggleDrawer('directory',$event)">目录与资料</button>

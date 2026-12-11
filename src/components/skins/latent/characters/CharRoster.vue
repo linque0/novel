@@ -219,10 +219,14 @@ function collapse() {
       </div>
     </div>
 
-    <footer class="char-roster-foot">
+    <footer class="char-roster-foot has-wheel">
       <button class="char-btn" type="button" @click="create">
         <OIcon name="plus" :size="13" />
         <span>新建人物</span>
+      </button>
+      <button class="char-btn" type="button" data-act="open-char-wheel" title="打开角色随机轮盘" @click="shell?.openWheel?.()">
+        <OIcon name="wheel" :size="13" />
+        <span>随机轮盘</span>
       </button>
     </footer>
   </div>

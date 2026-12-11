@@ -97,6 +97,18 @@ function more(key){if(key==='copy')copyText();if(key==='memory')extractMemory()}
     <EvidenceList :evidence="card.evidence || []" />
     <p v-for="(w,i) in card.warnings || []" :key="i">{{ w }}</p>
     <details v-if="card.review"><summary>核查说明</summary><pre>{{ card.review }}</pre></details>
+    <details v-if="card.shallowReview" :open="!!card.shallowReview.residual.length">
+      <summary>{{ card.shallowReview.residual.length ? '有待判断的问题' : '核查通过' }} · 核查与自动修正</summary>
+      <p v-for="(issue,i) in card.shallowReview.residual" :key="i">{{ issue.reason }} · {{ issue.quote }}</p>
+      <p v-for="(note,i) in card.shallowReview.soft" :key="'note-'+i">{{ note }}</p>
+      <details v-if="card.shallowReview.hard.length">
+        <summary>查看初稿对照</summary>
+        <pre>{{ card.shallowReview.draft }}</pre>
+        <p v-for="(issue,i) in card.shallowReview.hard" :key="i">{{ issue.reason }} · {{ issue.quote }}</p>
+        <NButton size="tiny" :disabled="applied||busy" @click="draftText=card.shallowReview.draft">选用初稿</NButton>
+        <NButton size="tiny" :disabled="applied||busy" @click="draftText=card.text">恢复最终候选</NButton>
+      </details>
+    </details>
     <div class="actions">
       <NButton size="small" :disabled="busy||ai.busy||!card.complete||applied" @click="reviewCandidate">独立审稿与修稿</NButton>
       <NButton v-if="allowed('insert')" type="primary" size="small" :disabled="!canApply||!target||!draftText.trim()" @click="mode='insert';apply()">采纳到原位置</NButton>

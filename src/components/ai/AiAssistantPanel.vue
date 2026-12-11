@@ -27,9 +27,14 @@ import RuleScopeSettings from './RuleScopeSettings.vue'
 import { useCreativeWorkflowStore } from '../../stores/creative-workflow.js'
 import WritingWorkspace from './WritingWorkspace.vue'
 import AssistantTaskParameters from './AssistantTaskParameters.vue'
+import ShallowDraftPanel from './ShallowDraftPanel.vue'
+import { useShallowDraftStore } from '../../stores/shallow-draft.js'
 
 const ai=useAiStore(),work=useWorkStore(),ui=useUiStore(),writing=useWritingStore(),task=useAssistantTaskStore()
 const creative=useCreativeWorkflowStore(),stageSettingsOpen=ref(false)
+const shallow=useShallowDraftStore()
+const nsPlugin=__NS_PLUGIN__
+const writingPhases={assembling:'正在整理本轮资料…',drafting:'正在按本轮文风起草…',review:'正在核查设定与人物一致性…',revision:'正在定向修正硬冲突…',recheck:'正在复核修订稿…'}
 const question=ref(ai.pendingPrompt||''),refs=ref({...ai.pendingRefs}),knowledgeOpen=ref(false),evaluationOpen=ref(false),draftPreview=ref(null),chatPane=ref(null),composer=ref(null),uiError=ref(''),newContent=ref(false),nearEnd=ref(true),panelWidth=ref(400),root=ref(null),modelOpen=ref(false),presetOpen=ref(false)
 const session=computed(()=>writing.active)
 const palettes={
@@ -108,7 +113,8 @@ function continueDraft(card){task.mode='writing';call(()=>writing.startDraft({pa
 
 <template>
   <NConfigProvider :theme="theme" :theme-overrides="themeOverrides" class="ai-panel agent-panel" :style="variables">
-    <div ref="root" class="agent-layout" @keydown="onMenusKeydown" :class="{'agent-narrow':panelWidth<350}">
+    <ShallowDraftPanel v-if="shallow.current && !nsPlugin" />
+    <div v-show="!shallow.current" ref="root" class="agent-layout" @keydown="onMenusKeydown" :class="{'agent-narrow':panelWidth<350}">
       <div ref="chatPane" class="chat-scroll agent-conversation" role="log" aria-label="与恍然梦的对话" @scroll="onScroll">
         <div v-if="!ai.chat.length&&!recovered" class="agent-empty"><span class="agent-empty-mark" aria-hidden="true">✧</span><h3>让故事，向前一步。</h3><p>聊聊作品，或从下方选择创作任务。</p></div>
         <article v-for="msg in ai.chat" :key="msg.id||msg.ts" class="chat-message" :class="msg.role" :data-message-id="msg.id">
@@ -130,7 +136,7 @@ function continueDraft(card){task.mode='writing';call(()=>writing.startDraft({pa
           <details v-if="msg.rawContent||msg.reasoning?.rawText||msg.context" class="scope agent-message-details"><summary>资料与详细信息<span v-if="msg.preset"> · {{msg.preset.name}}</span></summary><details v-if="msg.rawContent"><summary>原始文本</summary><pre>{{msg.rawContent}}</pre></details><details v-if="msg.reasoning?.rawText"><summary>模型推理</summary><div class="message-text" v-html="renderChat(msg.reasoning.displayText??msg.reasoning.rawText)"></div></details><template v-if="msg.context"><p v-for="(r,i) in [...(msg.context.report||[]),...(msg.context.warnings||[])]" :key="i">{{r}}</p><p v-for="d in msg.context.dropped||[]" :key="d.label">裁剪：{{d.label}}</p><p>输入 {{msg.context.tokens?.used}} / {{msg.context.tokens?.inputCap}} · 输出预留 {{msg.context.tokens?.outputReserve}}</p><p v-for="r in msg.rounds||[]" :key="r.round">第 {{r.round}} 轮：{{r.used}} / {{r.inputCap}}</p></template></details>
         </article>
         <section v-if="recovered&&session" class="agent-recovered"><div class="agent-card-caption">已保存的正文任务</div><WritingWorkspace :session="session" part="all" :show-directions="!directionOwner" :visible-candidates="recoveredCandidates" /></section>
-        <div v-if="ai.busy" class="agent-live-status" role="status"><span class="agent-status-dot"></span>{{ai.phase==='assembling'?'正在组织作品资料…':'正在生成…'}}</div>
+        <div v-if="ai.busy" class="agent-live-status" role="status"><span class="agent-status-dot"></span>{{writingPhases[shallow.progress?.phase]||(ai.phase==='assembling'?'正在组织作品资料…':'正在生成…')}}</div>
       </div>
       <div class="agent-compose-area">
         <button v-if="newContent" class="agent-new-content" @click="jumpToEnd">有新内容 ↓</button>

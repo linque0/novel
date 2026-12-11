@@ -37,6 +37,10 @@ import { AnnotationMark, setActiveEditor } from '../services/annotations'
 import { isPopped, focusPopped, popOut } from '../services/panelwindows'
 import EditorToolbar from './EditorToolbar.vue'
 import EditorContextMenu from './EditorContextMenu.vue'
+import InlineAiBar from './ai/InlineAiBar.vue'
+import { useShallowDraftStore } from '../stores/shallow-draft.js'
+import { ShallowHighlight, showShallowHighlight } from '../services/ai/shallow-highlight.js'
+import { validateWritingAnchor } from '../services/ai/writing-anchor.js'
 import ChapterTree from './ChapterTree.vue'
 import CrimsonChapterRail from './CrimsonChapterRail.vue'
 import RightPanel from './RightPanel.vue'
@@ -63,6 +67,9 @@ const headWords = computed(() => {
 })
 const editor = shallowRef(null)
 const ctxMenu = ref(null)
+const inlineAi = ref(null)
+const shallow = useShallowDraftStore()
+const inlineAiEnabled = computed(() => !nsPlugin && ui.experimentalAiEnabled && !ui.readMode && panelType !== 'chapter')
 const readDrawer = ref(false) // 阅读模式：章节抽屉开合
 const railCollapsed = ref(false) // 赤月戏 v3：左侧章节目录收起态
 let writingSession = null
@@ -249,6 +256,7 @@ const extensions = [
   MarkHighlight,
   DlLinkMark,
   AnnotationMark,
+  ...(!nsPlugin ? [ShallowHighlight] : []),
   Link.configure({ openOnClick: false, autolink: true }),
   TextAlign.configure({ types: ['heading', 'paragraph'] }),
   Placeholder.configure({ placeholder: '落笔成章……' })
@@ -314,6 +322,11 @@ function mountEditor() {
         }
       },
       handleKeyDown: (_view, e) => {
+        if (inlineAi.value && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !e.isComposing && !e.altKey && !e.shiftKey) {
+          e.preventDefault()
+          void inlineAi.value.open(true)
+          return true
+        }
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
           if(ui.skin==='original'&&ui.workbenchMode!=='agent'){autosave.flushAll().then(()=>{if(ui.autosave.error||ui.autosave.pending)window.$msg?.error('仍有内容未保存，请重试保存');else window.$msg?.success('已保存')}).catch(e=>window.$msg?.error('保存失败：'+e.message))}else{autosave.flushAll();window.$msg?.success('已保存')}
           return true
@@ -343,6 +356,18 @@ function mountEditor() {
 }
 
 /* ---------- 正文检索无侵入双层高亮与章内跳转 ---------- */
+watch([editor, () => shallow.highlight], ([ed, anchor]) => {
+  if (nsPlugin || !ed || ed.isDestroyed) return
+  if (anchor?.chapterId === work.selChapterId) {
+    try {
+      validateWritingAnchor(ed, anchor, { allowProtected: true })
+      showShallowHighlight(ed, anchor)
+      return
+    } catch { /* An edited or replaced document clears the temporary highlight. */ }
+  }
+  showShallowHighlight(ed, null)
+}, { flush: 'post' })
+
 const searchMatchTotal = ref(0)
 const searchMatchIndex = ref(0)
 const chapterSearchActive = computed(() => Boolean(ui.chapterSearch?.active && ui.chapterSearch?.terms?.length && !chapterPopped.value && work.activeChapter))
@@ -760,6 +785,7 @@ async function clearGoal() {
         </div>
       </Teleport>
       <EditorContextMenu v-if="!chapterPopped && !ui.readMode" ref="ctxMenu" :editor="editor" />
+      <InlineAiBar v-if="inlineAiEnabled && !chapterPopped" ref="inlineAi" :editor="editor" />
 
       <!-- 阅读模式：目录细边条（点击滑出章节抽屉）+ 底右字数（v1.0.26） -->
       <button v-if="ui.readMode" class="ed-read-edge" type="button" title="目录：展开章节列表（Esc 关闭）" @click="readDrawer = true">
