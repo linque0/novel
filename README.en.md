@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/项目展示文档/项目展示图例/书架2.png" alt="Reverie Fiction · Latent Bookshelf Main Stage" width="100%" />
+  <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/书架2.png" alt="Reverie Fiction · Latent Bookshelf Main Stage" width="100%" />
 </p>
 
 <div align="center">
@@ -57,17 +57,17 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
 
 ## Showcase
 
-> **About these screenshots**: Captured directly at `1920×1080` from the **Latent（幻流）** interface using a fictional sample project (*Starbound Traveler / 星尘旅人*)—all book titles, characters, chapters, and statistics are test fixtures rather than real author data. All 22 high-resolution captures and detailed walkthroughs are available in the local showcase ([`项目展示.html`](docs/项目展示文档/项目展示.html), [`产品介绍.md`](docs/项目展示文档/产品介绍.md), and [`产品介绍-图文版.pdf`](docs/项目展示文档/产品介绍-图文版.pdf), Chinese).
+> **About these screenshots**: Captured directly at `1920×1080` from the **Latent（幻流）** interface using a fictional sample project (*Starbound Traveler / 星尘旅人*)—all book titles, characters, chapters, and statistics are test fixtures rather than real author data. All 22 high-resolution captures and detailed walkthroughs are available in the local showcase ([`项目展示.html`](docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示.html), [`产品介绍.md`](docs/01-产品展示与品牌_20261126/项目展示文档_20261119/产品介绍.md), and [`产品介绍-图文版.pdf`](docs/01-产品展示与品牌_20261126/项目展示文档_20261119/产品介绍-图文版.pdf), Chinese).
 
 ### Workspace Previews
 
 <table>
   <tr>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/书架2.png" alt="Bookshelf 3D carousel and Latent backdrop" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/书架2.png" alt="Bookshelf 3D carousel and Latent backdrop" />
     </td>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/书架.png" alt="WebGL flow shader palette switching and status filtering" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/书架.png" alt="WebGL flow shader palette switching and status filtering" />
     </td>
   </tr>
   <tr>
@@ -76,10 +76,10 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
   </tr>
   <tr>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/正文.png" alt="Three-pane manuscript workspace" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/正文.png" alt="Three-pane manuscript workspace" />
     </td>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/正文2.png" alt="Focused manuscript drafting mode" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/正文2.png" alt="Focused manuscript drafting mode" />
     </td>
   </tr>
   <tr>
@@ -88,10 +88,10 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
   </tr>
   <tr>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/大纲.png" alt="Hierarchical freeform outline canvas" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/大纲.png" alt="Hierarchical freeform outline canvas" />
     </td>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/大纲2.png" alt="Inline expanded container and details drawer" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/大纲2.png" alt="Inline expanded container and details drawer" />
     </td>
   </tr>
   <tr>
@@ -100,10 +100,10 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
   </tr>
   <tr>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/设定-节点.png" alt="Infinite nesting worldbuilding outliner tree" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/设定-节点.png" alt="Infinite nesting worldbuilding outliner tree" />
     </td>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/设定-视觉.png" alt="Concentric orbit relationship galaxy for worldbuilding" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/设定-视觉.png" alt="Concentric orbit relationship galaxy for worldbuilding" />
     </td>
   </tr>
   <tr>
@@ -112,10 +112,10 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
   </tr>
   <tr>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/人物.png" alt="Character dossier with multi-essay bio and story coordinates" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/人物.png" alt="Character dossier with multi-essay bio and story coordinates" />
     </td>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/人物2.png" alt="Character relationship theater canvas" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/人物2.png" alt="Character relationship theater canvas" />
     </td>
   </tr>
   <tr>
@@ -124,10 +124,10 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
   </tr>
   <tr>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/灵感.png" alt="Tag-grouped inspiration pinboard and convert drawer" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/灵感.png" alt="Tag-grouped inspiration pinboard and convert drawer" />
     </td>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/分析-速览.png" alt="Quick stats popover showing 7-day net word counts" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/分析-速览.png" alt="Quick stats popover showing 7-day net word counts" />
     </td>
   </tr>
   <tr>
@@ -136,10 +136,10 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
   </tr>
   <tr>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/分析-总览-历程.png" alt="Writing analytics journey curve and activity heatmap" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/分析-总览-历程.png" alt="Writing analytics journey curve and activity heatmap" />
     </td>
     <td width="50%">
-      <img src="./docs/项目展示文档/项目展示图例/分析-正文-改稿.png" alt="Chapter by date revision heatmap matrix" />
+      <img src="./docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示图例/分析-正文-改稿.png" alt="Chapter by date revision heatmap matrix" />
     </td>
   </tr>
   <tr>
@@ -149,7 +149,7 @@ Built with Electron 33 and Vue 3 for Windows x64, the repository also supports a
 </table>
 
 <p align="center">
-  For all 22 views (Reader View, Dossier Editing, Book Comparison, Chapter Structure, and per-module breakdowns), see <a href="docs/项目展示文档/产品介绍.md">产品介绍.md</a> (Chinese).
+  For all 22 views (Reader View, Dossier Editing, Book Comparison, Chapter Structure, and per-module breakdowns), see <a href="docs/01-产品展示与品牌_20261126/项目展示文档_20261119/产品介绍.md">产品介绍.md</a> (Chinese).
 </p>
 
 ## Core Capabilities
@@ -259,8 +259,8 @@ tools/                     CDP end-to-end verification scripts & unit tests
 
 | Document | Contents |
 |---|---|
-| [项目展示.html](docs/项目展示文档/项目展示.html) | Self-contained interactive showcase page with WebGL flow shader & 22 zoomable screenshots (Chinese) |
-| [产品介绍.md](docs/项目展示文档/产品介绍.md) / [图文版 PDF](docs/项目展示文档/产品介绍-图文版.pdf) | Full 22-screenshot feature breakdown and A4 printable edition (Chinese) |
+| [项目展示.html](docs/01-产品展示与品牌_20261126/项目展示文档_20261119/项目展示.html) | Self-contained interactive showcase page with WebGL flow shader & 22 zoomable screenshots (Chinese) |
+| [产品介绍.md](docs/01-产品展示与品牌_20261126/项目展示文档_20261119/产品介绍.md) / [图文版 PDF](docs/01-产品展示与品牌_20261126/项目展示文档_20261119/产品介绍-图文版.pdf) | Full 22-screenshot feature breakdown and A4 printable edition (Chinese) |
 | [使用手册.md](docs/使用手册.md) | Complete user manual, shortcuts, export matrix, and FAQ synced with in-app Help (Chinese) |
 | [开发流程.md](docs/开发流程.md) | Architecture layering, verification discipline, and release workflow (Chinese) |
 | [CHANGELOG.md](CHANGELOG.md) | Release-by-release changelog and test verification records (Chinese) |

@@ -1,4 +1,4 @@
-/* 同步品牌图标：把设计稿 docs/logo/faction-v5-six/02-sealed-codex 的成品
+/* 同步品牌图标：把设计稿 docs/01-产品展示与品牌_20261126/品牌Logo_20261126/faction-v5-six/02-sealed-codex 的成品
  * 复制透明底徽记为 electron-builder 读取的 build/icon.ico 与 build/icon.png。
  *
  * 历史上这里是用代码现画一个开卷占位图，成品视觉与品牌稿对不上；
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
-const srcDir = join(root, 'docs/logo/faction-v5-six/02-sealed-codex')
+const srcDir = join(root, 'docs/01-产品展示与品牌_20261126/品牌Logo_20261126/faction-v5-six/02-sealed-codex')
 const outDir = join(root, 'build')
 
 const SOURCES = [
