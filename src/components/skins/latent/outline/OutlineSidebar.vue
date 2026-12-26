@@ -2,6 +2,7 @@
      断线检测列表；条目点击选中并让画布居中 -->
 <script setup>
 import OIcon from '../../../OIcon.vue'
+import { containerRemovalText } from '../../../outline/container-view.js'
 import Glyph from './OutlineGlyph.vue'
 import { computed, ref, onMounted, watch, inject, nextTick } from 'vue'
 import { NButton, NModal, NInput, NDropdown } from 'naive-ui'
@@ -170,8 +171,8 @@ function confirmRename() {
   renameState.value = { show: false, id: null, value: '' }
 }
 function remove(m) {
-  const hasKids = work.olnodeChildren(m.n.id).length
-  if (hasKids && !window.confirm(`删除「${m.label}」及其 ${hasKids} 个子条目？`)) return
+  const hasKids = work.olnodeDescendants(m.n.id).length
+  if (hasKids && !window.confirm(containerRemovalText(m.label, hasKids))) return
   if (!hasKids && !window.confirm(`删除「${m.label}」？`)) return
   work.olnodeRemove(m.n.id)
 }
@@ -213,6 +214,7 @@ onMounted(() => {
      <button type="button" class="ol-side-toggle" aria-label="收起故事结构" title="收起故事结构" aria-expanded="true" @click="outlineWorkspace.close('left')">
        <Glyph name="tree" :size="16"/> 故事结构 <OIcon name="back" :size="14"/>
      </button>
+     <button v-if="!outlineWorkspace.narrow.value" class="ow-pin" type="button" aria-label="钉住目录" :aria-pressed="outlineWorkspace.docked('left')" :title="outlineWorkspace.docked('left')?'取消钉住':'钉住目录'" @click="outlineWorkspace.pin('left')"><OIcon name="pin" :size="14"/></button>
      <NDropdown trigger="click" :options="draftAddOptions" @select="draftAction"><button type="button" aria-label="添加模块"><Glyph name="plus" :size="16"/></button></NDropdown>
    </div>
    <label v-if="nodeCount" class="tree-search"><Glyph name="search" :size="14"/><input v-model="q" placeholder="搜索事件、标签、章节…" aria-label="侧栏搜索模块"/></label>

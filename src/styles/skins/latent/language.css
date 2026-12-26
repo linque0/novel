@@ -330,6 +330,57 @@ html body[data-skin='dsh'] :is(.n-modal, .n-card, .n-popover, .n-dropdown-menu, 
   color: var(--nsx-ink-1);
 }
 
+/* 下拉菜单在 body 下共享，文字行高与整行的命中高度独立。 */
+html body[data-skin='dsh'] .n-dropdown-menu {
+  --menu-tint: var(--panel-accent, #a8d4bc);
+  min-width: 144px;
+  padding: 5px;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--panel-card, var(--panel-raised)) 80%, var(--panel-base));
+  box-shadow: 0 10px 28px rgb(8 7 18 / .23), inset 0 1px rgb(255 255 255 / .07);
+}
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body {
+  box-sizing: border-box;
+  min-height: 34px;
+  height: auto;
+  padding: 6px 10px;
+  margin: 0;
+  align-items: center;
+  border-radius: 8px;
+  font: 400 13px/1.45 'Microsoft YaHei', system-ui, sans-serif;
+  color: var(--panel-ink);
+  transition: color .12s ease, background-color .12s ease;
+}
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body::before {
+  display: none;
+}
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body :is(.n-dropdown-option-body__label, .n-dropdown-option-body__prefix, .n-dropdown-option-body__suffix) {
+  height: auto;
+  line-height: 1.45;
+  align-self: center;
+  color: inherit;
+}
+html body[data-skin='dsh'] .n-dropdown-menu:not(:has(.n-dropdown-option-body__prefix > *)) .n-dropdown-option-body__prefix:empty,
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body__suffix:empty {
+  display: none;
+}
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body__label {
+  flex: 1;
+  min-width: 0;
+}
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body:not(.n-dropdown-option-body--disabled):is(:hover, .n-dropdown-option-body--pending) {
+  background: color-mix(in srgb, var(--menu-tint) 14%, transparent);
+  color: var(--panel-ink);
+}
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body--active:not(.n-dropdown-option-body--disabled) {
+  color: var(--menu-tint);
+  font-weight: 600;
+}
+html body[data-skin='dsh'] .n-dropdown-menu .n-dropdown-option-body--disabled {
+  opacity: 1;
+  color: var(--panel-disabled, var(--panel-quiet));
+  cursor: not-allowed;
+}
 /* ---- 减动效：模糊与过渡一起关掉，reduced-motion 下不再由 GPU blur 撑动效 ---- */
 @media (prefers-reduced-motion: reduce) {
   html body[data-skin='dsh'] :is(.app-topbar, .original-shelf .app-topbar) {

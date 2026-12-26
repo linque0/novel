@@ -1,32 +1,101 @@
-/* 分层大纲画布的纯逻辑：层级路径、当前层、迷你卡递归布局、关系投影、统计与排版。
- * 零 Vue / 零 DOM，供 OutlineCanvas.vue 与 node 自测共用。 */
+/* 幻流的分区框只投影画布几何。保留旧作品的容器类型、角色和手动坐标。 */
+import { effSize } from './canvas-model.js'
 
 export const SCOPE_METRICS = {
-  cardW: 460,
-  singleColW: 320,
-  threeColW: 680,
-  cardMinW: 260,
-  cardMaxW: 720,
-  headH: 108,
-  progressH: 24,
-  footH: 38,
-  padY: 8,
-  collapsedH: 178,
-  emptyOpenH: 186,
-  containerMinH: 220,
-  miniGap: 12,
-  miniPad: 16,
-  miniCols: 2,
-  miniMaxCols: 3,
-  miniLeafH: 112,
-  miniContainerH: 124,
-  miniOpenGap: 8
+  cardW: 236, collapsedH: 82,
+  freeMinW: 260, freeMinH: 160,
+  freeMaxW: 4800, freeMaxH: 2400,
+  freeBoxDefaultW: 540, freeBoxDefaultH: 280,
+  headH: 34, padding: 20, detach: 48
 }
 
 const M = SCOPE_METRICS
 
 export function isContainer(n) {
   return n?.kind === 'container'
+}
+
+/** 只合上指定层的容器。子层保留展开记忆，不碰节点和手调尺寸。 */
+export function collapseContainers(layer, expanded) {
+  const ids = new Set(layer.filter(isContainer).map(n => n.id))
+  return [...expanded].filter(id => !ids.has(id))
+}
+
+/** 首次打开给正文保留可读比例，手动适应可查看全局。 */
+export function fitOutlineView(bounds, width, height, readable = false) {
+  if (!width || !height) return null
+  const cap = readable && width < 760 ? 1 : 1.06
+  const padX = 28, padTop = 28, padBottom = 28
+  const availableW = width - 2 * padX
+  const availableH = height - padTop - padBottom
+  const fit = Math.min(cap, availableW / Math.max(bounds.w, 1), availableH / Math.max(bounds.h, 1))
+  const zoom = Math.max(readable ? 0.62 : 0.2, fit)
+  const w = bounds.w * zoom, h = bounds.h * zoom
+  return {
+    zoom,
+    tx: (w <= availableW ? (width - w) / 2 : padX) - bounds.x * zoom,
+    ty: (h <= availableH ? (height - h) / 2 : padTop) - bounds.y * zoom
+  }
+}
+
+/** 卡片在画布坐标系，工具条在视口坐标系。仅投影可见部分，工具尺寸不乘缩放。 */
+export function outlineToolPosition(rect, { zoom, tx, ty }, viewport, tools, clip) {
+  const { width, height } = viewport
+  const left = Math.max(0, tx + Math.max(rect.x, clip?.x ?? -Infinity) * zoom)
+  const right = Math.min(width, tx + Math.min(rect.x + rect.w, clip ? clip.x + clip.w : Infinity) * zoom)
+  const top = Math.max(0, ty + Math.max(rect.y, clip?.y ?? -Infinity) * zoom)
+  const bottom = Math.min(height, ty + Math.min(rect.y + rect.h, clip ? clip.y + clip.h : Infinity) * zoom)
+  if (right <= left || bottom <= top) return null
+  const gap = 10, inset = 6
+  const above = top - gap - tools.height
+  const below = bottom + gap
+  const fitsBelow = below + tools.height <= height - inset
+  const y = above >= inset ? above : fitsBelow ? below : top > height - bottom ? above : below
+  return {
+    left: Math.max(inset, Math.min((left + right - tools.width) / 2, width - tools.width - inset)),
+    top: Math.max(inset, Math.min(y, height - tools.height - inset))
+  }
+}
+
+export function outlineZoomDetail(zoom) {
+  return {
+    level: zoom >= 0.55 ? 'full' : zoom >= 0.35 ? 'medium' : 'overview',
+    condensed: zoom < 0.55,
+    titleSize: Math.min(30, Math.max(13.5, 9 / zoom)),
+    metaSize: Math.min(19, Math.max(11.5, 7.5 / zoom)),
+    labelScale: Math.min(2.5, Math.max(1, 0.92 / zoom)),
+    activeLabelScale: Math.min(3.2, Math.max(1.12, 1.15 / zoom))
+  }
+}
+
+/** 一次汇总全部卡片的关系数。章节锚点是章节标记，不计入相邻卡片的故事关系。 */
+export function outlineRelationCounts(entries, byId) {
+  const counts = new Map()
+  const add = id => counts.set(id, (counts.get(id) || 0) + 1)
+  for (const { owner, rel } of entries) {
+    const from = owner.id, to = rel.toId
+    if (byId.get(to)?.kind !== 'anchor') add(from)
+    if (to && from !== to && owner.kind !== 'anchor') add(to)
+  }
+  return counts
+}
+
+export const isFreeContainer = isContainer
+
+export function freeExpandedSize(n) {
+  // 旧 compact 的 w/h 是当前可编辑尺寸，freeW/freeH 是之前模式的快照。
+  const compact = n.containerLayout === 'compact'
+  const width = compact ? n.w ?? n.freeW : n.freeW ?? n.w
+  const height = compact ? n.h ?? n.freeH : n.freeH ?? n.h
+  return {
+    w: Math.max(M.freeMinW, Number(width) || M.freeBoxDefaultW),
+    h: Math.max(M.freeMinH, Number(height) || M.freeBoxDefaultH)
+  }
+}
+
+export function freeContentBox(n, rect) {
+  if (!rect) return null
+  return { x: rect.x, y: rect.y + M.headH, w: rect.w, h: Math.max(0, rect.h - M.headH) }
 }
 
 export function childrenOf(nodes, parentId) {
@@ -122,212 +191,79 @@ export function nodeStats(nodes, id) {
   return scopeStats(nodes, id)
 }
 
-export function cardWidth(n) {
-  return Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(n.w) || M.cardW))
+export function containerCardSize(nodes, node, expanded) {
+  return expanded.has(node.id) ? freeExpandedSize(node) : { w: M.cardW, h: M.collapsedH }
 }
 
-function miniColumns(contentW, childCount = null) {
-  /* 旧作品容器常见 300px 宽：两列会只剩 128px 卡宽，改为单列保证可读；
-   * 内容较多且宽度足够时扩展到 3 列，单卡则保持 1 列占满容器内宽。 */
-  let cols = M.miniCols
-  if (childCount === 1) cols = 1
-  else if ((childCount == null || childCount >= 5) && contentW >= 580) cols = M.miniMaxCols
-  else if (contentW < 360) cols = 1
-  const colW = (contentW - M.miniGap * (cols - 1)) / cols
-  return { colW, cols, fullW: contentW }
-}
-
-function miniBaseHeight(n) {
-  return isContainer(n) ? M.miniContainerH : M.miniLeafH
-}
-
-export function adaptiveContainerWidth(nodes, node, expanded, visiting = new Set()) {
-  if (!isContainer(node) || !expanded.has(node.id)) return cardWidth(node)
-  if (node.manualW && Number(node.w) > 0) return cardWidth(node)
-  if (visiting.has(node.id)) return M.cardW
-  const nextVisiting = new Set(visiting)
-  nextVisiting.add(node.id)
-  const kids = childrenOf(nodes, node.id)
-  const openNested = kids.filter((k) => isContainer(k) && expanded.has(k.id))
-  let target = M.cardW
-  if (kids.length <= 1 && !openNested.length) target = M.singleColW
-  else if (kids.length >= 5) target = M.threeColW
-  for (const nested of openNested) {
-    const nestedW = adaptiveContainerWidth(nodes, nested, expanded, nextVisiting)
-    target = Math.max(target, nestedW + M.miniPad * 2)
+// 只为缺坐标的旧节点提供显示位置。移动或显式整理时才写入作品。
+export function displayNodes(nodes, density = 'draft') {
+  if (nodes.every(n => n.canvasX != null && n.canvasY != null)) return nodes
+  const groups = new Map()
+  for (const n of nodes) {
+    const parent = n.parentId || null
+    if (!groups.has(parent)) groups.set(parent, [])
+    groups.get(parent).push(n)
   }
-  return Math.max(M.cardMinW, Math.min(M.cardMaxW, target))
-}
-
-/** 迷你容器展开时的高度（含递归子网格）。 */
-function miniContainerOpenHeight(nodes, node, expanded, width = cardWidth(node)) {
-  const grid = layoutMiniChildren(nodes, node, { x: 0, y: 0, w: width, h: 0 }, expanded, {
-    topOffset: M.miniContainerH + M.miniOpenGap,
-    pad: M.miniPad,
-    bottomPad: M.miniOpenGap
-  })
-  return M.miniContainerH + M.miniOpenGap + grid.height + M.miniOpenGap
-}
-
-/**
- * 递归排版一个容器内的迷你卡。
- * parentRect 为容器卡绝对矩形；topOffset 为子网格起始纵向偏移；pad 为左右内边距。
- * 返回 { items, height }，items[*].rect 为绝对世界坐标。
- */
-export function layoutMiniChildren(nodes, parent, parentRect, expanded, opts = {}) {
-  const topOffset = opts.topOffset ?? M.headH + M.progressH + M.padY
-  const pad = opts.pad ?? M.miniPad
-  const bottomPad = opts.bottomPad ?? M.padY
-  const contentX = parentRect.x + pad
-  const contentW = Math.max(80, parentRect.w - pad * 2)
-  const startY = parentRect.y + topOffset
-  const kids = childrenOf(nodes, parent.id)
-  const { colW, cols, fullW } = miniColumns(contentW, kids.length)
-  const items = []
-  let y = startY
-  let col = 0
-  let rowH = 0
-
-  const push = (node, rect, depth, parentId) => {
-    items.push({ node, rect, depth, parentId, mini: true, clipId: opts.clipId || null })
-  }
-
-  for (const child of kids) {
-    const open = isContainer(child) && expanded.has(child.id)
-    if (open) {
-      if (col > 0) {
-        y += rowH + M.miniGap
-        col = 0
-        rowH = 0
+  const positioned = new Map()
+  function place(parent) {
+    const siblings = groups.get(parent?.id ?? null)
+    if (!siblings) return
+    groups.delete(parent?.id ?? null)
+    const left = parent ? parent.canvasX + M.padding : 54
+    const top = parent ? parent.canvasY + M.headH + M.padding : 72
+    const width = parent ? freeExpandedSize(parent).w - M.padding * 2 : 1120
+    const occupied = []
+    const size = n => isContainer(n) ? freeExpandedSize(n) : effSize(n, density)
+    for (const n of siblings) {
+      if (n.canvasX != null && n.canvasY != null) occupied.push({ x: n.canvasX, y: n.canvasY, ...size(n) })
+    }
+    let x = left, y = top, rowH = 0
+    for (const n of siblings.sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0))) {
+      let card = n
+      if (n.canvasX == null || n.canvasY == null) {
+        const { w, h } = size(n)
+        while (true) {
+          if (x > left && x + w > left + width) {
+            x = left
+            y += rowH + 24
+            rowH = 0
+          }
+          const hit = occupied.find(r => x < r.x + r.w + 16 && x + w + 16 > r.x && y < r.y + r.h + 16 && y + h + 16 > r.y)
+          if (!hit) break
+          x = hit.x + hit.w + 24
+          rowH = Math.max(rowH, hit.y + hit.h - y)
+        }
+        card = { ...n, canvasX: x, canvasY: y }
+        x += w + 24
+        rowH = Math.max(rowH, h)
       }
-      const h = miniContainerOpenHeight(nodes, child, expanded, fullW)
-      const rect = { x: contentX, y, w: fullW, h }
-      push(child, rect, (opts.depth || 0) + 1, parent.id)
-      const nested = layoutMiniChildren(nodes, child, rect, expanded, {
-        topOffset: M.miniContainerH + M.miniOpenGap,
-        pad: M.miniPad,
-        bottomPad: M.miniOpenGap,
-        depth: (opts.depth || 0) + 1,
-        clipId: opts.clipId
-      })
-      items.push(...nested.items)
-      y += h + M.miniGap
-      continue
-    }
-
-    const h = miniBaseHeight(child)
-    const x = contentX + col * (colW + M.miniGap)
-    push(child, { x, y, w: colW, h }, (opts.depth || 0) + 1, parent.id)
-    rowH = Math.max(rowH, h)
-    col += 1
-    if (col === cols) {
-      y += rowH + M.miniGap
-      col = 0
-      rowH = 0
+      positioned.set(n.id, card)
+      place(card)
     }
   }
-  if (col > 0) y += rowH + M.miniGap
-  return { items, height: Math.max(0, y - startY - M.miniGap + bottomPad - M.padY) }
+  place(null)
+  return nodes.map(n => positioned.get(n.id) || n)
 }
 
-export function shouldShowContainerContent(nodes, node, width, height, expanded = new Set()) {
-  if (!isContainer(node)) return false
-  const kids = childrenOf(nodes, node.id)
-  if (!kids.length) return false
-  const w = Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(width) || M.cardW))
-  const grid = layoutMiniChildren(nodes, node, { x: 0, y: 0, w, h: 0 }, expanded, {
-    topOffset: M.headH + M.progressH + M.padY,
-    pad: M.miniPad,
-    bottomPad: M.padY
-  })
-  if (grid.height <= 0) return false
-  const chromeH = M.headH + M.progressH + M.padY * 2 + M.footH
-  const availH = Math.max(0, Number(height) - chromeH)
-  return availH >= Math.ceil(grid.height * 0.5)
-}
-
-export function containerCardSize(nodes, node, expanded, width) {
-  const open = isContainer(node) && expanded.has(node.id)
-  const w = width ?? adaptiveContainerWidth(nodes, node, expanded)
-  const kids = open ? childrenOf(nodes, node.id) : []
-  /* 无手动高度时按内容自动贴合；空容器采用紧凑空态高度，不再硬留大片空白。 */
-  let autoH = M.collapsedH
-  if (open) {
-    if (!kids.length) {
-      autoH = M.emptyOpenH
-    } else {
-      const rect = { x: 0, y: 0, w, h: 0 }
-      const grid = layoutMiniChildren(nodes, node, rect, expanded, {
-        topOffset: M.headH + M.progressH + M.padY,
-        pad: M.miniPad,
-        bottomPad: M.padY
-      })
-      autoH = M.headH + M.progressH + M.padY + grid.height + M.padY + M.footH
-    }
-  }
-  const minH = open ? (kids.length ? M.containerMinH : M.emptyOpenH) : M.collapsedH
-  const manualH = Number(node.h) > 0 ? Math.max(minH, Number(node.h)) : null
-  return { w, h: manualH ?? autoH }
-}
-
-/** 旧作品容器间距可能只有 320px：折叠态或显式宽度按既有逻辑；展开态未锁宽时按内容自适应。 */
-function layerWidths(nodes, layer, expanded) {
-  const out = new Map()
-  const containers = layer.filter(isContainer).sort((a, b) => (Number(a.canvasX) || 0) - (Number(b.canvasX) || 0))
-  for (let i = 0; i < containers.length; i++) {
-    const n = containers[i]
-    if (expanded.has(n.id) && !n.manualW) {
-      out.set(n.id, adaptiveContainerWidth(nodes, n, expanded))
-      continue
-    }
-    const base = Number(n.w) ? cardWidth(n) : M.cardW
-    const next = containers[i + 1]
-    const avail = next ? (Number(next.canvasX) || 0) - (Number(n.canvasX) || 0) - 20 : Infinity
-    /* 用户手动调宽后不再被邻居压缩；旧作品没有 manualW，继续自适应收窄避免重叠。 */
-    out.set(n.id, n.manualW
-      ? base
-      : (Number.isFinite(avail) ? Math.max(M.cardMinW, Math.min(base, avail)) : base))
-  }
-  return out
-}
-
-/**
- * 当前层完整布局：直接子节点、所有就地展开的容器卡尺寸与迷你卡矩形。
- */
 export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
   const layer = layerNodes(nodes, scopeId)
-  const sizes = new Map()
-  const widths = layerWidths(nodes, layer, expanded)
-  const mini = { items: [], byId: new Map() }
-  for (const n of layer) {
-    const drag = opts.sizeOf?.(n)
-    if (isContainer(n)) {
-      if (drag) {
-        sizes.set(n.id, {
-          w: Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(drag.w) || M.cardW)),
-          h: Math.max(M.collapsedH, Number(drag.h) || M.collapsedH)
-        })
-      } else {
-        sizes.set(n.id, containerCardSize(nodes, n, expanded, widths.get(n.id)))
-      }
-    } else {
-      sizes.set(n.id, null)
-    }
-    if (!isContainer(n) || !expanded.has(n.id)) continue
-    const card = sizes.get(n.id)
-    /* 拖动中的临时坐标优先：容器本体与内部迷你卡必须使用同一实时位置。 */
-    const pos = opts.posOf?.(n) || { x: Number(n.canvasX) || 0, y: Number(n.canvasY) || 0 }
-    const grid = layoutMiniChildren(nodes, n, { ...pos, ...card }, expanded, {
-      topOffset: M.headH + M.progressH + M.padY,
-      pad: M.miniPad,
-      bottomPad: M.padY,
-      clipId: n.id
-    })
-    mini.items.push(...grid.items)
-    for (const item of grid.items) mini.byId.set(item.node.id, item)
+  const sizes = new Map(), visibleIds = new Set(), freeChildren = []
+  const children = new Map()
+  for (const n of nodes) {
+    if (!expanded.has(n.parentId)) continue
+    if (!children.has(n.parentId)) children.set(n.parentId, [])
+    children.get(n.parentId).push(n)
   }
-  const visibleIds = new Set([...layer.map((n) => n.id), ...mini.items.map((i) => i.node.id)])
-  return { scopeId, layer, sizes, mini, visibleIds }
+  function visit(n, depth) {
+    if (visibleIds.has(n.id)) return
+    visibleIds.add(n.id)
+    if (depth) freeChildren.push({ node: n, depth })
+    if (!isContainer(n)) return
+    sizes.set(n.id, opts.sizeOf?.(n) || containerCardSize(nodes, n, expanded))
+    if (expanded.has(n.id)) for (const child of children.get(n.id) || []) visit(child, depth + 1)
+  }
+  for (const n of layer) visit(n, 0)
+  return { scopeId, layer, sizes, freeChildren, visibleIds }
 }
 
 function rangeArrow(a) {
@@ -402,7 +338,9 @@ export function projectRelations(entries, nodes, scopeId, layerLayout) {
     if (!fromDirectJunc && !toDirectJunc && from.id === to.id) continue
     const kind = rel.kind || '关联'
     const hasDirectJunction = fromDirectJunc || toDirectJunc || (Boolean(rel.junctions?.length) && !from.projected && !to.projected)
-    const key = hasDirectJunction ? `rel:${rel.id}` : `${from.id}|${to.id}|${kind}`
+    // 收起后按可见端点合并投影线，展开仍按各自真实关系绘制。
+    const projected = from.projected || to.projected
+    const key = hasDirectJunction ? `rel:${rel.id}` : `${from.id}|${to.id}|${projected ? 'projected' : kind}`
     if (!groups.has(key)) {
       groups.set(key, {
         key,
@@ -421,6 +359,7 @@ export function projectRelations(entries, nodes, scopeId, layerLayout) {
     }
     const g = groups.get(key)
     g.relations.push({ owner, rel })
+    if (g.kind !== kind) g.kind = '关联'
     if (rel.label && !g.label) g.label = rel.label
     if (rangeArrow(rel.arrows) > rangeArrow(g.arrow)) g.arrow = rel.arrows || '->'
     if (from.projected) g.projectedFrom = true

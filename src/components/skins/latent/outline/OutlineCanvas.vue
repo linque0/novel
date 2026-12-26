@@ -2,68 +2,78 @@
      四向锚点拖线（因果/伏笔/冲突/关联 + 箭头 + 标签）、贝塞尔/正交折线、网格吸附、双密度、断线检测、
      关系链接卫星与悬停预览（复用全局 DLinkPopover）、骨架模板快速开始；布局数学在 outline/canvas-model.js -->
 <script setup>
+import ContainerLayoutDialog from './ContainerLayoutDialog.vue'
+import { chapterRanks, expandedFrames, enclosingFrame, groupHint, growFrame, containsCardCenter } from './outline-containers.js'
 import OutlinePlacementGhost from '../../../outline/OutlinePlacementGhost.vue'
 import { useOutlinePlacement } from '../../../outline/useOutlinePlacement.js'
-import OutlineCardText from '../../../outline/OutlineCardText.vue'
-import { outlineDraftCardLayout } from '../../../outline/card-layout.js'
 import { TAG_PALETTE } from '../../../../services/tagcolors'
 import { normalizeCanvasOpacity } from '../../../../services/canvas-appearance.js'
-import { computed, ref, reactive, watch, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, inject } from 'vue'
+import { computed, ref, shallowRef, reactive, watch, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, inject } from 'vue'
 import { useWorkStore } from '../../../../stores/work'
 import { usePanZoom, arrowHeadDir } from '../../../../services/graphview'
 import { parseTokens, findByTitle, targetById, parseTarget, jumpTo, KIND_LABEL } from '../../../../services/doublelinks'
 import {
-  relayoutAll, effSize, freeSpotFor,
+  EVENT_ROLES, effSize, freeSpotFor,
   relColor, relDashed, cycleArrow, nextShape, SHAPE_LABEL,
   REL_KINDS, KIND_META, KIND_LABEL_DESIGN, tplThreeAct, tplChapterList, dashOf, EDGE_STYLES, EDGE_COLORS, edgeColor as modelEdgeColor,
   sideBetween, routeEdge, pointAtT, trimEdgeD, projectOnRoute, shapePorts, labelPoint
 } from './canvas-model'
 import { CanvasRouteCache } from './canvas-route-cache.js'
 import { flattenRelations } from './canvas-relations.js'
+import { containerRemovalText } from '../../../outline/container-view.js'
 import {
   SCOPE_METRICS,
   buildLayerLayout,
+  collapseContainers,
+  fitOutlineView,
+  outlineRelationCounts,
+  outlineToolPosition,
+  outlineZoomDetail,
   containerCardSize,
+  displayNodes,
   descendantsOf,
+  freeContentBox,
+  freeExpandedSize,
+  isFreeContainer,
   nodeStats,
   packLayer,
   projectRelations,
   scopeConnections,
   scopeCrumbs,
   scopePathIds,
-  scopeStats,
-  shouldShowContainerContent
+  scopeStats
 } from './outline-scope.js'
+import { exportOutlineCanvas } from '../../../../services/outline-export.js'
 import {
   CONTAINER_COLORS,
-  PAPER_KINDS,
   STATUS,
-  STATUS_COLORS,
-  kindPaperStyle,
-  paperStyle
+  STATUS_COLORS
 } from './outline-paper.js'
 import { uid } from '../../../../db/database'
 import { useAiStore } from '../../../../stores/ai'
 import { useUiStore } from '../../../../stores/ui'
-import { NPopover, NSlider, NDropdown } from 'naive-ui'
+import { NPopover, NDropdown } from 'naive-ui'
 import OIcon from '../../../OIcon.vue'
 import DLinkPicker from '../../../DLinkPicker.vue'
-import TaskLauncher from '../../../ai/TaskLauncher.vue'
+import { useAssistantTaskStore } from '../../../../stores/assistant-task.js'
 import OutlineNodeDrawer from './OutlineNodeDrawer.vue'
 import OutlineNodeDetail from './OutlineNodeDetail.vue'
 import Glyph from './OutlineGlyph.vue'
 
 import { OUTLINE_LAYOUT_KEY } from './outline-layout.js'
 const outlineWorkspace=inject(OUTLINE_LAYOUT_KEY,null)
-const edgeColor=rel=>outlineWorkspace&&!rel.color?(rel.kind==='伏笔'?'#a2d8cd':'#d4d2e0'):modelEdgeColor(rel)
+function edgeColor(rel) {
+  if (!outlineWorkspace || rel.color) return modelEdgeColor(rel)
+  if (ui.theme !== 'night') return rel.kind === '伏笔' ? '#347963' : '#665f77'
+  return rel.kind === '伏笔' ? '#a2d8cd' : '#d4d2e0'
+}
 const detailTarget=computed(()=>outlineWorkspace?.detailTarget.value || null)
 const work = useWorkStore()
 const ai = useAiStore()
 const ui = useUiStore()
-/* 引力书舱用设计稿的放大卡片档位；原版沿用「详细 / 紧凑」原口径 */
-const cardDensity = computed(() => work.canvasPrefs.density === 'compact' ? 'compact' : outlineWorkspace ? 'draft' : 'paper')
+const cardDensity = 'draft'
 const canvasEl = ref(null)
-const { zoom, tx, ty, innerStyle, onWheel, onPanStart, centerOn } = usePanZoom(canvasEl)
+const { zoom, tx, ty, innerStyle, onWheel, onPanStart, centerOn } = usePanZoom(canvasEl, { minZoom: 0.2 })
 const dotsVisible = computed(() => work.canvasPrefs.showDots !== false)
 const dotGridStyle = computed(() => {
   const base = 24 * zoom.value
@@ -77,7 +87,6 @@ const dotGridStyle = computed(() => {
 const dragPos = reactive(new Map()) // 拖动中的临时坐标（mouseup 统一落库）
 const dragSize = reactive(new Map()) // 拖拽调整大小时的临时尺寸
 const editText = ref(null) // { id, value } 模块内行内文本编辑
-const inlineEl = ref(null)
 const connecting = ref(null) // { fromId, x, y } 锚点拖线临时态
 const edgeEdit = ref(null) // { ownerId, relId, mx, my } 边编辑浮层
 const citePick = ref(null) // { nodeId } 引用卡目标选择浮层
@@ -172,19 +181,52 @@ function outlineCommand(e) {
   if (e.detail?.command === 'settings') updateSettings(!settingsOpen.value)
   else if (e.detail?.command === 'toggle-structure') outlineWorkspace?.toggle('left')
 }
-const draftTotals=computed(()=>scopeStats(live.value,scopeId.value))
-function relsFor(n){return relationEntries.value.filter(e=>(e.owner?.id===n.id||e.rel.toId===n.id)&&nodeById(e.owner?.id===n.id?e.rel.toId:e.owner?.id)?.kind!=='anchor')}
-function draftStatus(n){return ({done:'已完成',writing:'进行中',planned:'待展开',revise:'待修改'})[n.status]||'待展开'}
-function chapterLabel(n){
-  if(n.kind==='anchor')return chapterOf(n)?.title||n.title
-  const anchor=relationEntries.value.filter(e=>e.owner?.id===n.id||e.rel.toId===n.id)
-    .map(e=>nodeById(e.owner?.id===n.id?e.rel.toId:e.owner?.id)).find(other=>other?.kind==='anchor'&&chapterOf(other))
-  const title=(anchor&&chapterOf(anchor)?.title)||n.chapter||''
-  return /^(第\s*.+?章)/.exec(title)?.[1]||title
+const draftTotals = computed(() => scopeStats(live.value, scopeId.value))
+const chapterLabels = computed(() => {
+  const result = new Map()
+  for (const { owner, rel } of relationEntries.value) {
+    const dest = nodeById(rel.toId)
+    const chapter = owner.kind === 'anchor' ? owner : dest?.kind === 'anchor' ? dest : null
+    if (!chapter) continue
+    const id = chapter === owner ? dest?.id : owner.id
+    const title = chapterOf(chapter)?.title || chapter.title
+    if (title && id && !result.has(id)) result.set(id, title)
+  }
+  return result
+})
+function chapterLabel(n) {
+  const title = chapterLabels.value.get(n.id) || n.chapter || ''
+  return /^(第\s*.+?章)/.exec(title)?.[1] || title
+}
+const roleOptions = Object.entries(SHAPE_LABEL).map(([key, label]) => ({ key, label }))
+const statusOptions = Object.entries(STATUS).map(([key, label]) => ({ key, label }))
+const legendVisible = computed(() => work.canvasPrefs.showLegend !== false)
+function showDetails(n) {
+  if (n) work.selOlnodeId = n.id
+  outlineWorkspace?.open('right')
+}
+function changeZoom(value) {
+  const box = canvasEl.value
+  if (!box) return
+  const next = Math.max(.2, Math.min(2.2, value))
+  const scale = next / zoom.value
+  tx.value = box.clientWidth / 2 + (tx.value - box.clientWidth / 2) * scale
+  ty.value = box.clientHeight / 2 + (ty.value - box.clientHeight / 2) * scale
+  zoom.value = next
 }
 watch(drawerId,id=>{if(outlineWorkspace&&id){work.selOlnodeId=id;outlineWorkspace.open('right')}})
 const viewMulti = ref(false)
 const picked = reactive(new Set())
+const openProduction = inject('openOutlineProduction', null)
+function launchRoute(nodeId) {
+  ctxMenu.value = null
+  if (!openProduction) {
+    useAssistantTaskStore().open('outline').catch(error => window.$msg?.warning(error.message))
+    return
+  }
+  const id = nodeId || work.selOlnodeId || scopeId.value
+  openProduction(viewMulti.value && picked.size ? [...picked] : id ? [id] : [])
+}
 const searchQuery = ref('')
 const searchOpen = ref(false)
 const searchEl = ref(null)
@@ -199,59 +241,86 @@ const PALETTE = CONTAINER_COLORS.map(([color]) => color)
 const AI_UNSET_HINT = '恍然梦未配置：请先在设置中完成恍然梦配置'
 
 /* ---------- 基础几何 / 分层 ---------- */
-const live = computed(() => work.liveOlnodes())
+const live = computed(() => displayNodes(work.liveOlnodes()))
 const bookEmpty = computed(() => !live.value.length)
 const nodeIndex = computed(() => new Map(live.value.map(n=>[n.id,n])))
 const nodeById = (id) => nodeIndex.value.get(id)
-const posOf = (n) => dragPos.get(n.id) || (n.canvasX != null ? { x: n.canvasX, y: n.canvasY } : null)
-const sizeOf = (n) => dragSize.get(n.id) || effSize(n, cardDensity.value)
-const kidsOf = (n) => live.value.filter((k) => k.parentId === n.id)
+const openFrames = computed(() => expandedFrames(live.value, expandedSet.value,
+  n => n.kind === 'container' ? containerCardSize(live.value, n, expandedSet.value) : effSize(n, cardDensity)))
+const posOf = n => dragPos.get(n.id) || openFrames.value.get(n.id) || { x: n.canvasX, y: n.canvasY }
+const sizeOf = (n) => dragSize.get(n.id) || effSize(n, cardDensity)
+const childrenByParent = computed(() => {
+  const byId = new Map()
+  for (const node of live.value) {
+    if (!byId.has(node.parentId)) byId.set(node.parentId, [])
+    byId.get(node.parentId).push(node)
+  }
+  return byId
+})
+const kidsOf = n => childrenByParent.value.get(n.id) || []
 
 const scopeId = computed(() => {
   const id = work.canvasPrefs.scopeId
   if (!id) return null
   return live.value.some((n) => n.id === id && n.kind === 'container') ? id : null
 })
-const resizePreviewExpanded = reactive(new Map())
-const expandedSet = computed(() => new Set((work.canvasPrefs.expanded || []).filter((id) => live.value.some((n) => n.id === id && n.kind === 'container'))))
-const effectiveExpandedSet = computed(() => {
-  if (!resizePreviewExpanded.size) return expandedSet.value
-  const next = new Set(expandedSet.value)
-  for (const [id, show] of resizePreviewExpanded) {
-    if (show) next.add(id)
-    else next.delete(id)
+const expandedSet = computed(() => new Set((work.canvasPrefs.expanded || []).filter(id => nodeById(id)?.kind === 'container')))
+const layerLayout = computed(() => buildLayerLayout(live.value, scopeId.value, expandedSet.value))
+
+// 位置和连线共用 rectOf 的过渡帧。只在小画布短时插值，大图和减少动态直接取最终值。
+const prefersReducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+const movingRects = shallowRef(null)
+let motionFrame = 0
+function stopContainerMotion() {
+  if (motionFrame) cancelAnimationFrame(motionFrame)
+  motionFrame = 0
+  movingRects.value = null
+}
+function snapshotPositions() {
+  if (prefersReducedMotion() || renderNodes.value.length > 80 || relationEntries.value.length > 100) return null
+  return new Map(renderNodes.value.map(n => [n.id, rectOf(n)]))
+}
+function settlePositions(before) {
+  stopContainerMotion()
+  if (!before || renderNodes.value.length > 80) return
+  const moves = []
+  for (const n of renderNodes.value) {
+    const from = before.get(n.id)
+    if (!from) continue
+    const to = rectOf(n)
+    if (to && (from.x !== to.x || from.y !== to.y)) moves.push({ id: n.id, from, to })
   }
-  return next
-})
-const layerLayout = computed(() => buildLayerLayout(live.value, scopeId.value, effectiveExpandedSet.value, {
-  sizeOf: (n) => dragSize.get(n.id),
-  posOf: (n) => posOf(n)
-}))
+  if (!moves.length) return
+  const start = performance.now()
+  function tick(now) {
+    if (now - start >= 230 || document.hidden || prefersReducedMotion()) return stopContainerMotion()
+    const left = (1 - Math.max(0, now - start) / 230) ** 3
+    movingRects.value = new Map(moves.map(({ id, from, to }) => [id, {
+      ...to, x: to.x + (from.x - to.x) * left, y: to.y + (from.y - to.y) * left
+    }]))
+    motionFrame = requestAnimationFrame(tick)
+  }
+  tick(start)
+}
+
 const visNodes = computed(() => layerLayout.value.layer)
-const miniItems = computed(() => layerLayout.value.mini.items)
-const scopeEmpty = computed(() => !visNodes.value.length && !miniItems.value.length)
-const miniById = computed(() => layerLayout.value.mini.byId)
+const freeChildren = computed(() => layerLayout.value.freeChildren || [])
+const freeChildNodes = computed(() => freeChildren.value.map((i) => i.node))
+const renderNodes = computed(() => [...visNodes.value, ...freeChildNodes.value])
+const scopeEmpty = computed(() => !visNodes.value.length)
 const visibleIdSet = computed(() => layerLayout.value.visibleIds)
 const containerSizes = computed(() => layerLayout.value.sizes)
-/* 容器内容区滚动：只影响迷你卡的显示/连线几何，不改真实坐标。 */
-const scrollOffsets = reactive(new Map())
-const MINI_SCROLL_PAD = 6
-const isExpanded = (id) => effectiveExpandedSet.value.has(id)
+const isExpanded = id => expandedSet.value.has(id)
 
 const draggingId = ref(null)
 function rectOf(n) {
   if (!n) return null
-  const mini = miniById.value.get(n.id)
-  if (mini) {
-    const off = mini.clipId ? (scrollOffsets.get(mini.clipId) || 0) : 0
-    return { ...mini.rect, y: mini.rect.y - off }
-  }
+  const moving = movingRects.value?.get(n.id)
+  if (moving) return moving
   const p = posOf(n)
   if (!p) return null
-  const size = n.kind === 'container'
-    ? (containerSizes.value.get(n.id) || dragSize.get(n.id) || containerCardSize(live.value, n, effectiveExpandedSet.value))
-    : sizeOf(n)
-  return { ...p, ...size }
+  const size = dragSize.get(n.id) || openFrames.value.get(n.id) || containerSizes.value.get(n.id) || sizeOf(n)
+  return { x: p.x, y: p.y, w: size.w, h: size.h }
 }
 
 /* ---------- 连线集合与关系链接卫星 ---------- */
@@ -269,21 +338,12 @@ function isLightHexColor(hex) {
   const b = parseInt(raw.slice(4, 6), 16) / 255
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.56
 }
-const edgeLabelScale = computed(() => {
-  const z = zoom.value || 1
-  if (z >= 1) return 1
-  return Math.min(1.65, Math.max(1, 0.92 / z))
-})
-const edgeLabelActiveScale = computed(() => {
-  const z = zoom.value || 1
-  return Math.min(2.1, Math.max(1.12, 1.15 / z))
-})
 function edgeLabelStyle(e) {
   const s = {
     left: e.mid.x + 'px',
     top: e.mid.y + 'px',
-    '--elabel-scale': edgeLabelScale.value,
-    '--elabel-active-scale': edgeLabelActiveScale.value
+    '--elabel-scale': zoomDetail.value.labelScale,
+    '--elabel-active-scale': zoomDetail.value.activeLabelScale
   }
   if (e.labelBg) {
     s['--elabel-bg'] = e.labelBg
@@ -300,22 +360,21 @@ function edgeLabelStyle(e) {
 const flowMode = ref('idle') // idle / selected / create / adjust / reconnect
 const routeDraft = ref(null)
 const relationEntries = computed(() => flattenRelations(live.value))
+const relationCounts = computed(() => outlineRelationCounts(relationEntries.value, nodeIndex.value))
 const obstacleRects = computed(() => {
   const out = []
-  for (const n of visNodes.value) {
+  for (const n of renderNodes.value) {
+    // 展开的分区只划定范围，连线可以穿过外框。
+    if (isFreeContainer(n) && isExpanded(n.id)) continue
     const r = rectOf(n)
-    if (r) out.push({ ...r, id: n.id, shape: n.kind === 'event' ? n.shape : null })
-  }
-  for (const item of miniItems.value) {
-    out.push({ ...(rectOf(item.node) || item.rect), id: item.node.id, shape: item.node.kind === 'event' ? item.node.shape : null, mini: true })
+    if (r) out.push({ ...r, id: n.id })
   }
   return out
 })
 const containerIds = computed(() => new Set([
-  ...visNodes.value.filter(n => n.kind === 'container').map(n => n.id),
-  ...miniItems.value.filter(i => i.node.kind === 'container').map(i => i.node.id)
+  ...renderNodes.value.filter(n => n.kind === 'container' && !(isFreeContainer(n) && isExpanded(n.id))).map(n => n.id),
 ]))
-const portsOf = n => shapePorts(rectOf(n), n.kind === 'event' ? n.shape : null)
+const portsOf = n => shapePorts(rectOf(n))
 function insideContainer(nodeId, cid) {
   let cur = nodeById(nodeId)
   const seen = new Set()
@@ -330,15 +389,6 @@ function edgeObstacles(fromId, toId) {
   return obstacleRects.value.filter(r => {
     return !containerIds.value.has(r.id) || !(insideContainer(fromId,r.id)||insideContainer(toId,r.id)) || r.id === fromId || r.id === toId
   })
-}
-function migrateSides() {
-  for (const {owner:n,rel:r} of relationEntries.value) {
-    if (r.fromJunction || r.toJunction || (r.fromSide && r.toSide)) continue
-    const target = nodeById(r.toId), A = rectOf(n), B = target && rectOf(target)
-    if (!A || !B) continue
-    const sides = sideBetween(A,B)
-    work.olnodeRelPatchAny(n.id,r.id,{fromSide:r.fromSide||sides.from,toSide:r.toSide||sides.to})
-  }
 }
 function junctionBranchSide(pt, dx, dy, other) {
   const tangentSide = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'right' : 'left') : (dy >= 0 ? 'bottom' : 'top')
@@ -468,7 +518,9 @@ const edges = computed(() => {
     if (only && !group.projected) renderedByRelId.set(only.rel.id, g)
     const arrows = only ? (only.rel.arrows || '->') : group.arrow
     const trim = 7 * relArrowScale(rel) * Math.cos(.42) + relEdgeWidth(rel) * .4
-    const displayLabel = group.relations.length > 1 ? `${group.kind} · ${group.relations.length}` : group.label
+    const displayLabel = group.relations.length > 1
+      ? (group.projected ? group.relations.length + ' 条关联' : group.kind + ' · ' + group.relations.length)
+      : group.label
     const width = Math.max(52, Math.min(160, (displayLabel || '').length * 12 + 20))
     const mid = labelPoint(g, [...obstacleRects.value, ...labels], width, 22)
     if (displayLabel) labels.push({ x: mid.x - width / 2, y: mid.y - 28, w: width, h: 22 })
@@ -487,6 +539,7 @@ const edges = computed(() => {
       hasJunctionEndpoint: Boolean(group.fromJunction || group.toJunction),
       arrow: arrows,
       label: displayLabel,
+      summary: !only ? groupHint(group.relations, id => nodeById(id) ? labelOf(nodeById(id)) : '外部情节') : '',
       ...g,
       mid,
       dTrim: trimEdgeD(g, arrows !== '--' ? trim : 0, arrows === '<->' ? trim : 0),
@@ -527,10 +580,6 @@ const edgeDecor = computed(() => {
 })
 
 /* ---------- 层级条 / 抽屉 / 搜索 / 多选 / 关系组 ---------- */
-const scopeMetaText = computed(() => {
-  const s = scopeStatsData.value
-  return `${s.total} 个事件${s.blocks ? ` · ${s.blocks} 个容器` : ''}${s.total ? ` · 已完成 ${s.done}/${s.total}` : ' · 尚无事件'}`
-})
 const drawerNode = computed(() => nodeById(outlineWorkspace ? work.selOlnodeId : drawerId.value) || null)
 const drawerPath = computed(() => (drawerNode.value ? scopeCrumbs(live.value, drawerNode.value.parentId || null) : []))
 const drawerStats = computed(() => (drawerNode.value ? nodeStats(live.value, drawerNode.value.id) : { total: 0, done: 0, blocks: 0, depth: 0, complete: false }))
@@ -606,6 +655,30 @@ function togglePick(id) {
   if (picked.has(id)) picked.delete(id)
   else picked.add(id)
 }
+const marquee = ref(null)
+function beginPanOrSelect(e) {
+  if (!viewMulti.value || e.button !== 0 || e.target.closest('.oc-node,button,input,textarea,.oc-edge-hit,.oc-elabel')) {
+    onPanStart(e)
+    return
+  }
+  e.preventDefault()
+  const start = canvasPt(e)
+  const cancel = () => { marquee.value = null }
+  pointerGesture(e, ev => {
+    const end = canvasPt(ev)
+    marquee.value = { x: Math.min(start.x, end.x), y: Math.min(start.y, end.y),
+      w: Math.abs(end.x - start.x), h: Math.abs(end.y - start.y) }
+  }, (ev, moved) => {
+    const box = marquee.value
+    cancel()
+    if (!moved || !box) return
+    if (!ev.shiftKey) picked.clear()
+    for (const n of visNodes.value) {
+      const r = rectOf(n)
+      if (r && r.x >= box.x && r.y >= box.y && r.x+r.w <= box.x+box.w && r.y+r.h <= box.y+box.h) picked.add(n.id)
+    }
+  }, cancel)
+}
 const wrapOpen = ref(false)
 const wrapTitle = ref('')
 const wrapSummary = ref('')
@@ -615,30 +688,32 @@ function openWrap() {
   wrapSummary.value = ''
   wrapOpen.value = true
 }
-function confirmWrap() {
-  const title = wrapTitle.value.trim()
+function confirmWrap(quick = false) {
+  if (work.aiApplying || picked.size < 2) return
+  const title = quick === true ? '新容器' : wrapTitle.value.trim()
   if (!title) return
+  const nodes = [...picked].map(nodeById)
+  if (nodes.some(n => !n || (n.parentId || null) !== scopeId.value)) return
+  const frame = enclosingFrame(nodes.map(rectOf))
   const row = work.olnodeWrap([...picked], {
-    title,
-    summary: wrapSummary.value,
-    color: CONTAINER_COLORS[0][0]
+    title, summary: quick === true ? '' : wrapSummary.value, color: CONTAINER_COLORS[0][0],
+    x: frame.x, y: frame.y
   })
-  if (!row) {
-    window.$msg?.warning('请选择同一层的至少两个模块，并填写容器名称')
-    return
-  }
+  if (!row) return
+  work.olnodeSetSize(row.id, frame.w, frame.h)
   picked.clear()
   viewMulti.value = false
   wrapOpen.value = false
   work.selOlnodeId = row.id
-  drawerId.value = row.id
-  nextTick(() => {
-    const r = rectOf(row)
-    if (r) centerOn(r.x + r.w / 2, r.y + r.h / 2)
-    flashIds.add(row.id)
-    setTimeout(() => flashIds.delete(row.id), 1600)
-  })
-  window.$msg?.success('已用容器封装，全部关系保留')
+  if (quick === true) setExpanded(row.id, true)
+  else {
+    drawerId.value = row.id
+    nextTick(() => {
+      const r = rectOf(row)
+      if (r) centerOn(r.x + r.w / 2, r.y + r.h / 2)
+    })
+  }
+  window.$msg?.success('已打包为容器，双击标题可改名')
 }
 const anchorMenuOptions = computed(() => {
   const out = [{ label: '新建空白锚点', key: 'anchor' }]
@@ -656,6 +731,19 @@ const volumeMenuOptions = computed(() => {
   }
   return out
 })
+function startContainerPlacement() {
+  return startPlacement('container', {
+    title: '新容器',
+    containerLayout: 'free',
+    containerPreset: 'box',
+    w: SCOPE_METRICS.freeBoxDefaultW,
+    h: SCOPE_METRICS.freeBoxDefaultH,
+    freeW: SCOPE_METRICS.freeBoxDefaultW,
+    freeH: SCOPE_METRICS.freeBoxDefaultH,
+    manualW: true,
+    manualH: true
+  })
+}
 function onModuleSelect(kind, key) {
   if (kind === key) return startPlacement(kind)
   const prefix = kind === 'anchor' ? 'chapter:' : 'volume:'
@@ -664,365 +752,48 @@ function onModuleSelect(kind, key) {
   if (target) startPlacement(kind, { refId: target.id, title: target.title || '' })
 }
 const canvasOpacity = computed(() => normalizeCanvasOpacity(work.canvasPrefs.canvasOpacity))
-const canvasOpacityModel = computed({
-  get: () => canvasOpacity.value,
-  set: (v) => setPref('canvasOpacity', normalizeCanvasOpacity(v))
-})
 function statusLabel(n) {
   return n?.status ? STATUS[n.status] || '未标记' : '未标记'
 }
 function statusColor(n) {
   return STATUS_COLORS[n?.status] || '#b8bfa9'
 }
-function nodeIndexLabel(n) {
-  const i = Math.floor((n?.sortOrder || 0) / 1000) + 1
-  return String(Math.max(1, i)).padStart(2, '0')
-}
-function paperFor(n) {
-  if (!n) return null
-  if (n.kind === 'event') return paperStyle(n.shape)
-  if (PAPER_KINDS[n.kind]) return kindPaperStyle(n.kind)
-  return null
-}
-function paperClass(n) {
-  if (n?.kind === 'event') return `oc-paper-event sh-${n.shape || 'process'}`
-  return n ? `oc-paper-${n.kind}` : ''
-}
-/* 紧凑卡片（原版 54–76px）容不下类型行与状态脚注，只保留原来的标题/摘要；
- * 工作室的 roomy 卡与用户主动拉高的卡才显示完整纸面排版。 */
-function showCardChrome(n) {
-  if (!n) return false
-  if (cardDensity.value === 'roomy' || cardDensity.value === 'paper') return (rectOf(n)?.h || 0) >= 92
-  return (rectOf(n)?.h || 0) >= 92
-}
 function containerSummary(n) {
   const first = String(n.text || '').split('\n').find((x) => x.trim())
   if (first) return first.trim()
-  const s = nodeStats(live.value, n.id)
-  if (s.total) return `${s.total} 个事件 · 已完成 ${s.done}/${s.total}`
-  const inside = descendantsOf(live.value, n.id).length
-  return inside ? `已收纳 ${inside} 个模块` : '还没有内容，进入后继续添加'
+  const titles = kidsOf(n).map(k => k.title?.trim()).filter(Boolean)
+  return titles.length ? titles.slice(0, 3).join('  →  ') + (titles.length > 3 ? ' …' : '')
+    : kidsOf(n).length ? '已收纳 ' + kidsOf(n).length + ' 个模块' : '双击标题改名，拖入卡片开始编排'
 }
-function containerProgress(n) {
-  const s = nodeStats(live.value, n.id)
-  return { ...s, pct: s.total ? Math.round((s.done / s.total) * 100) : 0 }
-}
-/* 顶层展开容器的内容区：迷你卡在这里滚动，连线几何随 scrollOffsets 一起位移。 */
-const miniGroups = computed(() => {
-  const groups = new Map()
-  for (const item of miniItems.value) {
-    const clipId = item.clipId
-    if (!clipId) continue
-    if (!groups.has(clipId)) {
-      const cardNode = nodeById(clipId)
-      const card = cardNode ? rectOf(cardNode) : null
-      if (!card) continue
-      const top = SCOPE_METRICS.headH + SCOPE_METRICS.progressH + SCOPE_METRICS.padY
-      const bottom = SCOPE_METRICS.footH + SCOPE_METRICS.padY
-      groups.set(clipId, {
-        id: clipId,
-        rect: {
-          x: card.x + SCOPE_METRICS.miniPad,
-          y: card.y + top,
-          w: Math.max(80, card.w - SCOPE_METRICS.miniPad * 2),
-          h: Math.max(0, card.h - top - bottom)
-        },
-        items: []
-      })
-    }
-    groups.get(clipId).items.push(item)
-  }
-  const out = []
-  for (const group of groups.values()) {
-    const bottom = group.items.reduce((m, item) => Math.max(m, item.rect.y + item.rect.h - group.rect.y), 0)
-    group.contentH = Math.max(group.rect.h, bottom)
-    out.push(group)
-  }
-  return out
-})
-const enteringGroupIds = reactive(new Set())
-const enteringGroupTimers = new Map()
-const leavingGroups = reactive(new Map())
-const prefersReducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
-function clearMiniTransitions() {
-  for (const timer of enteringGroupTimers.values()) clearTimeout(timer)
-  enteringGroupTimers.clear()
-  enteringGroupIds.clear()
-  for (const entry of leavingGroups.values()) clearTimeout(entry.timer)
-  leavingGroups.clear()
-}
-watch([miniGroups, () => work.work?.id, scopeId], ([nextGroups, wId, sId], [oldGroups, oldWId, oldSId]) => {
-  if (wId !== oldWId || sId !== oldSId || prefersReducedMotion()) {
-    clearMiniTransitions()
-    return
-  }
-  const nextIds = new Set(nextGroups.map((g) => g.id))
-  const oldMap = new Map((oldGroups || []).map((g) => [g.id, g]))
-  for (const g of nextGroups) {
-    if (oldMap.has(g.id)) continue
-    const prevLeaving = leavingGroups.get(g.id)
-    if (prevLeaving) {
-      clearTimeout(prevLeaving.timer)
-      leavingGroups.delete(g.id)
-    }
-    const prevEnter = enteringGroupTimers.get(g.id)
-    if (prevEnter) clearTimeout(prevEnter)
-    enteringGroupIds.add(g.id)
-    enteringGroupTimers.set(g.id, setTimeout(() => {
-      enteringGroupTimers.delete(g.id)
-      enteringGroupIds.delete(g.id)
-    }, 380))
-  }
-  for (const [id, oldGroup] of oldMap) {
-    if (nextIds.has(id)) continue
-    const prevEnter = enteringGroupTimers.get(id)
-    if (prevEnter) {
-      clearTimeout(prevEnter)
-      enteringGroupTimers.delete(id)
-    }
-    enteringGroupIds.delete(id)
-    if (!visNodes.value.some((n) => n.id === id)) continue
-    const prevLeaving = leavingGroups.get(id)
-    if (prevLeaving) clearTimeout(prevLeaving.timer)
-    leavingGroups.set(id, {
-      group: oldGroup,
-      timer: setTimeout(() => {
-        leavingGroups.delete(id)
-      }, 190)
-    })
-  }
-})
-const renderMiniGroups = computed(() => {
-  const out = miniGroups.value.map((g) => ({ ...g, leaving: false, entering: enteringGroupIds.has(g.id) }))
-  const activeIds = new Set(out.map((g) => g.id))
-  for (const [id, entry] of leavingGroups) {
-    if (activeIds.has(id)) continue
-    const cardNode = nodeById(id)
-    const card = cardNode ? rectOf(cardNode) : null
-    let rect = entry.group.rect
-    if (card) {
-      const top = SCOPE_METRICS.headH + SCOPE_METRICS.progressH + SCOPE_METRICS.padY
-      const bottom = SCOPE_METRICS.footH + SCOPE_METRICS.padY
-      rect = {
-        x: card.x + SCOPE_METRICS.miniPad,
-        y: card.y + top,
-        w: Math.max(80, card.w - SCOPE_METRICS.miniPad * 2),
-        h: Math.max(0, card.h - top - bottom)
+// 同一轮渲染中标题、进度条和状态共用一次统计。
+const progressByContainer = computed(() => {
+  const stats = new Map()
+  function visit(n) {
+    if (stats.has(n.id)) return stats.get(n.id)
+    const s = { total: 0, done: 0, blocks: 0, pct: 0, complete: false }
+    stats.set(n.id, s)
+    for (const child of kidsOf(n)) {
+      if (child.kind === 'event') {
+        s.total++
+        if (child.status === 'done') s.done++
+      } else if (child.kind === 'container') {
+        const sub = visit(child)
+        s.total += sub.total
+        s.done += sub.done
+        s.blocks += sub.blocks + 1
       }
     }
-    out.push({ ...entry.group, rect, leaving: true, entering: false })
+    s.complete = s.total > 0 && s.total === s.done
+    if (s.total) s.pct = Math.round(s.done / s.total * 100)
+    return s
   }
-  return out
+  for (const n of live.value) if (n.kind === 'container') visit(n)
+  return stats
 })
-function miniScrollStyle(group) {
-  return {
-    left: (group.rect.x - MINI_SCROLL_PAD) + 'px',
-    top: group.rect.y + 'px',
-    width: (group.rect.w + MINI_SCROLL_PAD * 2) + 'px',
-    height: group.rect.h + 'px'
-  }
-}
-function onMiniScroll(id, e) {
-  scrollOffsets.set(id, e.target.scrollTop)
-}
-const miniScrollEls = new Map()
-function setMiniScrollEl(id, el) {
-  if (el) {
-    miniScrollEls.set(id, el)
-    scrollOffsets.set(id, el.scrollTop || 0)
-  } else {
-    miniScrollEls.delete(id)
-    scrollOffsets.delete(id)
-  }
-}
-function ensureMiniVisible(id) {
-  const item = miniById.value.get(id)
-  if (!item?.clipId) return
-  const group = miniGroups.value.find((g) => g.id === item.clipId)
-  const el = group && miniScrollEls.get(group.id)
-  if (!group || !el) return
-  const top = item.rect.y - group.rect.y
-  const bottom = top + item.rect.h
-  let next = el.scrollTop
-  if (top < next) next = top
-  else if (bottom > next + group.rect.h) next = bottom - group.rect.h
-  next = Math.max(0, next)
-  if (next !== el.scrollTop) {
-    el.scrollTop = next
-    scrollOffsets.set(group.id, next)
-  }
-}
-function miniStyle(item, group, idx = 0) {
-  return {
-    left: (item.rect.x - group.rect.x + MINI_SCROLL_PAD) + 'px',
-    top: (item.rect.y - group.rect.y) + 'px',
-    width: item.rect.w + 'px',
-    height: item.rect.h + 'px',
-    zIndex: 2 + item.depth,
-    '--mini-delay': group.entering ? `${Math.min(idx, 6) * 24}ms` : '0ms',
-    ...(item.node.kind === 'container' ? { '--bc': item.node.color || CONTAINER_COLORS[0][0] } : {})
-  }
-}
-function selectMini(n) {
-  work.selOlnodeId = n.id
-  selectedEdgeKey.value = null
-  drawerId.value = null
-}
-function onMiniDbl(item, event) {
-  const n = item?.node
-  if (!n) return
-  if (n.kind === 'anchor' && n.refId) { work.navTo('chapters', n.refId); return }
-  if (n.kind === 'volume' && n.refId) {
-    const first = work.liveChapters.find((c) => c.volumeId === n.refId)
-    if (first) work.navTo('chapters', first.id)
-    return
-  }
-  if (n.kind === 'cite' && !n.refId) { chooseCitation(n); return }
-  const hitTitle = Boolean(event?.target?.closest?.('.oc-fit-title, .oc-event-title, .oc-mini-title, h3'))
-  const hitBody = Boolean(event?.target?.closest?.('.oc-fit-summary, .oc-event-summary, .oc-mini-body, p'))
-  const focus = n.kind === 'container' ? (hitBody ? 'body' : 'title') : (hitTitle ? 'title' : 'body')
-  startInlineEdit(n, { focus })
-}
-
-/* ---------- 容器内迷你卡拖动（v1.1.8）：容器内重排 / 拖出回当前层 / 拖入其它容器 ----------
- * 迷你卡位于滚动内容区里，拖影挂到画布内层，拖出容器时不会被内容区裁剪。 */
-const miniDrag = ref(null)
-function miniDropTarget(node, pt) {
-  const desc = new Set(work.olnodeDescendants(node.id).map((d) => d.id))
-  let best = null
-  for (const id of containerIds.value) {
-    if (id === node.id || desc.has(id)) continue
-    const c = nodeById(id)
-    const r = c ? rectOf(c) : null
-    if (!r) continue
-    if (pt.x < r.x || pt.x > r.x + r.w || pt.y < r.y || pt.y > r.y + r.h) continue
-    const area = r.w * r.h
-    if (!best || area < best.area) best = { id, area }
-  }
-  return best
-}
-function miniLayerRects(excludeId) {
-  const out = []
-  for (const n of visNodes.value) if (n.id !== excludeId) { const r = rectOf(n); if (r) out.push(r) }
-  for (const it of miniItems.value) if (it.node.id !== excludeId) { const r = rectOf(it.node); if (r) out.push(r) }
-  return out
-}
-/* 落点坐标：回到当前层时按鼠标落点放置；移入其它容器时按该容器既有子模块范围追加。 */
-function miniPlacement(node, targetParentId, dropPoint) {
-  const size = effSize(node, cardDensity.value)
-  if ((targetParentId || null) === scopeId.value && dropPoint) {
-    /* 拖出容器时以落点为中心放置（只做真实重叠避让，不做大间距平移——
-     * 旧口径 24px 余量会把卡片推离鼠标几百像素）。 */
-    const start = { x: snap(dropPoint.x - size.w / 2), y: snap(dropPoint.y - size.h / 2) }
-    const occupied = miniLayerRects(node.id)
-    const clash = occupied.some((r) => start.x < r.x + r.w && start.x + size.w > r.x && start.y < r.y + r.h && start.y + size.h > r.y)
-    const spot = clash ? freeSpotFor(occupied, size, start.x, start.y) : start
-    return { x: Math.round(spot.x), y: Math.round(spot.y) }
-  }
-  const kids = work.olnodeChildren(targetParentId).filter((k) => k.id !== node.id)
-  const rects = kids.map((k) => ({ x: Number(k.canvasX) || 0, y: Number(k.canvasY) || 0, ...effSize(k, cardDensity.value) }))
-  const startX = rects.length ? Math.min(...rects.map((r) => r.x)) : 40
-  const startY = rects.length ? Math.max(...rects.map((r) => r.y + r.h)) + 40 : 40
-  const spot = freeSpotFor(rects, size, startX, startY)
-  return { x: Math.round(spot.x), y: Math.round(spot.y) }
-}
-/* 容器内重排：按落点命中最近的兄弟卡，插到它前面（第一位则用 beforeId）。 */
-function reorderMini(node, parentId, dropPoint) {
-  const sibs = work.olnodeChildren(parentId)
-    .filter((s) => s.id !== node.id)
-    .map((s) => ({ s, r: rectOf(s) }))
-    .filter((x) => x.r)
-    .sort((a, b) => a.r.y - b.r.y || a.r.x - b.r.x)
-  if (!sibs.length) return
-  let anchor = null
-  for (const it of sibs) {
-    if (dropPoint.y < it.r.y) break
-    if (dropPoint.y > it.r.y + it.r.h) { anchor = it.s.id; continue }
-    if (dropPoint.x > it.r.x + it.r.w / 2) anchor = it.s.id
-    break
-  }
-  if (anchor) work.olnodeMoveTo(node.id, parentId, anchor)
-  else work.olnodeMoveTo(node.id, parentId, null, sibs[0].s.id)
-}
-function moveMiniTo(node, targetParentId, dropPoint) {
-  const from = node.parentId || null
-  const to = targetParentId || null
-  if (to === from) {
-    /* 同一容器内的自由落点不改变父级，仅按落点重排。 */
-    if (dropPoint) { const p = miniPlacement(node, to, dropPoint); if (p) work.olnodeSetCanvas(node.id, p.x, p.y) }
-    return
-  }
-  if (!work.olnodeMoveTo(node.id, to)) return
-  const p = miniPlacement(node, to, dropPoint)
-  if (p) work.olnodeSetCanvas(node.id, p.x, p.y)
-  work.selOlnodeId = node.id
-  if (to) {
-    flashIds.add(to)
-    setTimeout(() => flashIds.delete(to), 1600)
-    window.$msg?.success(`已归入「${labelOf(nodeById(to))}」`)
-  } else {
-    window.$msg?.success('已移出容器')
-  }
-}
-function applyMiniDrop(node, item, drop) {
-  const parentId = node.parentId || null
-  const hit = miniDropTarget(node, drop)
-  if (hit) {
-    if (hit.id === parentId) reorderMini(node, parentId, drop)
-    else moveMiniTo(node, hit.id, null)
-    return
-  }
-  const clip = item.clipId && nodeById(item.clipId)
-  const clipRect = clip ? rectOf(clip) : null
-  const insideClip = clipRect && drop.x >= clipRect.x && drop.x <= clipRect.x + clipRect.w && drop.y >= clipRect.y && drop.y <= clipRect.y + clipRect.h
-  if (parentId && !insideClip) {
-    /* 拖出整块展开容器 → 回到当前层（落点即新位置）。 */
-    moveMiniTo(node, scopeId.value, drop)
-    return
-  }
-  if (parentId && clip && parentId !== clip.id) {
-    /* 拖出嵌套迷你容器、但仍在外层容器内 → 上移一层。 */
-    moveMiniTo(node, nodeById(parentId)?.parentId || scopeId.value, null)
-    return
-  }
-  reorderMini(node, parentId, drop)
-}
-function onMiniDown(e, item) {
-  if (e.button !== 0) return
-  /* 多选模式下点击用于勾选，不启动拖动。 */
-  if (viewMulti.value) return
-  /* 按钮/输入框/拖线锚点或当前卡片正在编辑时，不启动拖动。 */
-  if (editText.value && editText.value.id === item.node.id) return
-  if (e.target.closest?.('button, input, textarea, a, .oc-apt')) return
-  const n = item.node
-  const r = rectOf(n)
-  if (!r) return
-  e.stopPropagation()
-  e.preventDefault()
-  work.selOlnodeId = n.id
-  selectedEdgeKey.value = null
-  drawerId.value = null
-  const start = { mx: e.clientX, my: e.clientY }
-  miniDrag.value = { id: n.id, node: n, w: r.w, h: r.h, ghostX: r.x, ghostY: r.y, moved: false, targetId: null }
-  const state = miniDrag.value
-  pointerGesture(e, (ev) => {
-    state.ghostX = r.x + (ev.clientX - start.mx) / zoom.value
-    state.ghostY = r.y + (ev.clientY - start.my) / zoom.value
-    state.moved = true
-    const hit = miniDropTarget(n, { x: state.ghostX + r.w / 2, y: state.ghostY + r.h / 2 })
-    state.targetId = hit?.id || null
-  }, (ev, moved) => {
-    const drop = { x: state.ghostX + r.w / 2, y: state.ghostY + r.h / 2 }
-    miniDrag.value = null
-    /* 松手在画布外（侧栏/工具栏）视为取消，避免模块落到视口外的坐标。 */
-    const box = canvasEl.value?.getBoundingClientRect()
-    const outside = box && (ev.clientX < box.left || ev.clientX > box.right || ev.clientY < box.top || ev.clientY > box.bottom)
-    if (moved && !outside) applyMiniDrop(n, item, drop)
-  }, () => { miniDrag.value = null })
-}
+const containerProgress = n => progressByContainer.value.get(n.id)
 function patchGroup(field, value) {
   const edge = selectedEdge.value
-  if (!edge?.group) return
+  if (!edge?.group || edge.projected) return
   work.olnodePushUndo(true)
   for (const { owner, rel } of edge.relations) work.olnodeRelPatchAny(owner.id, rel.id, { [field]: value })
   nextTick(() => {
@@ -1042,7 +813,7 @@ function editDrawerNode(patch, nodeId = drawerNode.value?.id) {
   if (patch.title != null) work.olnodeSetTitle(n.id, patch.title)
   if (patch.body != null) work.olnodeSetRich(n.id, patch.body, null)
   if (patch.chapter != null) work.olnodeSetChapter(n.id, patch.chapter)
-  if (patch.shape != null) work.olnodeSetShape(n.id, patch.shape)
+  if (patch.shape != null) work.olnodeSetShape(n.id, patch.shape, { keepSize: true })
   if (patch.status != null) work.olnodeSetStatus(n.id, patch.status)
   if (patch.color != null) work.olnodeSetColor(n.id, patch.color)
 }
@@ -1066,7 +837,7 @@ function onDrawerMoveOut() {
   const n = drawerNode.value
   if (!n || !n.parentId) return
   const parent = nodeById(n.parentId)
-  work.olnodeMoveTo(n.id, null)
+  work.olnodeMoveTo(n.id, parent?.parentId || null)
   revealNode(n.id, { openDrawer: true })
   window.$msg?.success(`已移出「${parent?.title || '容器'}」`)
 }
@@ -1078,7 +849,7 @@ function onDrawerInlineEdit() {
 }
 const sats = computed(() => {
   const out = []
-  for (const n of visNodes.value) {
+  for (const n of renderNodes.value) {
     if (!['event', 'note', 'anchor', 'container', 'textbox'].includes(n.kind)) continue
     const p = posOf(n)
     const s = sizeOf(n)
@@ -1107,8 +878,7 @@ const bounds = computed(() => {
     x1 = Math.max(x1, r.x + r.w)
     y1 = Math.max(y1, r.y + r.h)
   }
-  for (const n of visNodes.value) eat(rectOf(n))
-  for (const item of miniItems.value) eat(rectOf(item.node) || item.rect)
+  for (const n of renderNodes.value) eat(rectOf(n))
   for (const s of sats.value) eat({ x: s.x, y: s.y, w: 150, h: 22 })
   if (x0 === Infinity) return { x: 0, y: 0, w: 600, h: 400 }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
@@ -1125,44 +895,42 @@ const svgBox = computed(() => {
 })
 
 /* ---------- 落位 / 视图 ---------- */
-function applyPositions(map) {
-  for (const [id, p] of map) work.olnodeSetCanvas(id, p.x, p.y)
-}
-function ensurePlaced() {
-  applyPositions(relayoutAll({ nodes: live.value, density: cardDensity.value, force: false }))
-}
-/* 分层相机：按当前层包围盒适配；首屏给 74% 可读下限，过宽时靠左展示开头。 */
 function fitLayer(readable = false) {
   const el = canvasEl.value
-  if (!el) return
-  const b = bounds.value
-  const vw = el.clientWidth
-  const vh = el.clientHeight
-  if (!vw || !vh) return
-  const cap = readable && vw < 760 ? 1.0 : 1.06
-  const padX = 48
-  const padTop = 44
-  const padBottom = 58
-  const fit = Math.min(cap, (vw - padX * 2) / Math.max(b.w, 1), (vh - padTop - padBottom) / Math.max(b.h, 1))
-  let z = Math.min(cap, Math.max(readable ? 0.74 : 0.3, fit))
-  z = Math.max(0.3, Math.min(2.2, z))
-  zoom.value = z
-  const contentW = b.w * z
-  const contentH = b.h * z
-  tx.value = contentW <= vw - padX * 2 ? (vw - contentW) / 2 - b.x * z : padX - b.x * z
-  ty.value = contentH <= vh - padTop - padBottom ? (vh - contentH) / 2 - b.y * z : padTop - b.y * z
+  const view = el && fitOutlineView(bounds.value, el.clientWidth, el.clientHeight, readable)
+  if (!view) return
+  zoom.value = view.zoom
+  tx.value = view.tx
+  ty.value = view.ty
 }
 function fitView() {
   fitLayer(false)
 }
+function shiftNodeTree(id, dx, dy) {
+  if (!dx && !dy) return
+  const n = nodeById(id)
+  if (!n) return
+  const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(id).map(g => nodeById(g.id))] : [n]
+  for (const g of group) {
+    if (g.canvasX == null || g.canvasY == null) continue
+    work.olnodeSetCanvas(g.id, Math.round(g.canvasX + dx), Math.round(g.canvasY + dy))
+  }
+}
 function tidyAll() {
   const width = Math.max(900, (canvasEl.value?.clientWidth || 1200) / Math.max(0.6, zoom.value) - 80)
   const packed = packLayer(live.value, scopeId.value, (n) => (
-    n.kind === 'container' ? containerCardSize(live.value, n, expandedSet.value) : effSize(n, cardDensity.value)
+    rectOf(n) || effSize(n, cardDensity)
   ), { maxWidth: width })
   if (!packed.positions.size) return
   work.olnodePushUndo(true)
-  applyPositions(packed.positions)
+  for (const [id, p] of packed.positions) {
+    const n = nodeById(id)
+    if (n && n.kind === 'container' && n.canvasX != null && n.canvasY != null) {
+      shiftNodeTree(id, p.x - n.canvasX, p.y - n.canvasY)
+    } else {
+      work.olnodeSetCanvas(id, p.x, p.y)
+    }
+  }
   dragPos.clear()
   nextTick(() => fitView())
 }
@@ -1187,8 +955,7 @@ function canvasPt(e) {
   return { x: (e.clientX - r.left - tx.value) / zoom.value, y: (e.clientY - r.top - ty.value) / zoom.value }
 }
 function hitConnTarget(pt, exclude = new Set()) {
-  // 拖线目标优先命中子模块（事件/便签/引用卡/锚点/卷），其次无子模块的容器；迷你卡也是可连接目标。
-  const nodes = [...visNodes.value, ...miniItems.value.map((i) => i.node)].reverse()
+  const nodes = [...renderNodes.value].reverse()
   for (const n of nodes) {
     if (exclude.has(n.id) || n.kind === 'container') continue
     const r = rectOf(n)
@@ -1204,8 +971,6 @@ function hitConnTarget(pt, exclude = new Set()) {
 
 /* ---------- 层级导航 / 相机 / 就地展开 ---------- */
 const scopeCrumbsList = computed(() => scopeCrumbs(live.value, scopeId.value))
-const scopeStatsData = computed(() => scopeStats(live.value, scopeId.value))
-const scopeTitle = computed(() => (scopeId.value ? (nodeById(scopeId.value)?.title || '容器') : '全书情节'))
 const scopeParent = computed(() => (scopeId.value ? (nodeById(scopeId.value)?.parentId || null) : null))
 const scopeColor = computed(() => {
   const n = scopeId.value ? nodeById(scopeId.value) : null
@@ -1221,7 +986,7 @@ function saveCamera(id = scopeId.value) {
 function restoreCamera(id) {
   const c = work.canvasPrefs.cameras?.[scopeKey(id)]
   if (!c || !Number.isFinite(c.zoom)) return false
-  zoom.value = Math.max(0.3, Math.min(2.2, c.zoom))
+  zoom.value = Math.max(0.2, Math.min(2.2, c.zoom))
   tx.value = Number(c.tx) || 0
   ty.value = Number(c.ty) || 0
   return true
@@ -1251,6 +1016,7 @@ function focusScope(id, { animate = true, restore = true } = {}) {
   const target = id || null
   if (target && !live.value.some((n) => n.id === target && n.kind === 'container')) return
   if (target === scopeId.value) return
+  const leavingScopeId = scopeId.value
   const sourceEl = target ? canvasEl.value?.querySelector(`[data-node-id="${target}"]`) : null
   const sourceRect = sourceEl?.getBoundingClientRect()
   const direction = target && scopePathIds(live.value, target).length > scopePathIds(live.value, scopeId.value).length ? 'enter' : 'return'
@@ -1264,6 +1030,10 @@ function focusScope(id, { animate = true, restore = true } = {}) {
   picked.clear()
   drawerId.value = null
   closeFloaters()
+  if (leavingScopeId && direction === 'return') {
+    const returned = nodeById(leavingScopeId)
+    if (returned && (returned.parentId || null) === target) work.selOlnodeId = returned.id
+  }
   nextTick(() => {
     const restored = restore ? restoreCamera(target) : false
     if (!restored) fitLayer(true)
@@ -1286,7 +1056,6 @@ function revealNode(id, { openDrawer = false } = {}) {
     if (!nodeById(id)) return
     work.selOlnodeId = id
     if (openDrawer) drawerId.value = id
-    ensureMiniVisible(id)
     const r = rectOf(n)
     if (r) centerOn(r.x + r.w / 2, r.y + r.h / 2)
     flashIds.add(id)
@@ -1302,189 +1071,392 @@ function setExpanded(id, open) {
   work.saveCanvasPrefs()
 }
 
-function topLevelAncestor(id) {
-  let cur = nodeById(id)
-  const seen = new Set()
-  while (cur && !seen.has(cur.id)) {
-    seen.add(cur.id)
-    if ((cur.parentId || null) === scopeId.value) return cur.id
-    cur = cur.parentId ? nodeById(cur.parentId) : null
-  }
-  return null
+function toggleInline(id) {
+  const node = nodeById(id)
+  if (!isFreeContainer(node)) return
+  setExpanded(id, !isExpanded(id))
 }
 
-function collisionShift(anchorId, before, after) {
-  const delta = after.h - before.h
-  if (delta <= 0) return []
-  const moved = []
-  const left = Math.min(before.x, after.x)
-  const right = Math.max(before.x + before.w, after.x + after.w)
-  for (const sib of visNodes.value) {
-    if (sib.id === anchorId) continue
-    const r = rectOf(sib)
+const nodeDrag = ref(null)
+const laneSnapGuides = ref([])
+const dropMessage = computed(() => nodeDrag.value?.locked ? '保持原归属' : '')
+
+function persistFrame(id, before, after) {
+  if (before.x !== after.x || before.y !== after.y) work.olnodeSetCanvas(id, after.x, after.y)
+  if (before.w !== after.w || before.h !== after.h) work.olnodeSetSize(id, after.w, after.h)
+}
+
+function ensureLaneFitsChild(id, childId) {
+  const parent = nodeById(id)
+  const child = nodeById(childId)
+  if (!parent || !child || !isExpanded(id)) return
+  const base = { x: parent.canvasX, y: parent.canvasY, ...freeExpandedSize(parent) }
+  persistFrame(id, base, growFrame(base, rectOf(child)))
+}
+
+function laneChildBounds(laneId) {
+  const kids = kidsOf({ id: laneId })
+  if (!kids.length) return null
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const k of kids) {
+    const r = rectOf(k)
     if (!r) continue
-    const overlapsX = r.x < right + 10 && left < r.x + r.w + 10
-    if (!overlapsX) continue
-    if (r.y < before.y + before.h - 8) continue
-    moved.push(sib.id)
+    minX = Math.min(minX, r.x)
+    minY = Math.min(minY, r.y)
+    maxX = Math.max(maxX, r.x + r.w)
+    maxY = Math.max(maxY, r.y + r.h)
   }
-  if (!moved.length) return []
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null
+}
+
+function fitContainerToChildren(id) {
+  const lane = nodeById(id)
+  if (!lane) return
+  if (!isExpanded(id)) setExpanded(id, true)
+  const frame = enclosingFrame(kidsOf(lane).map(rectOf))
   work.olnodePushUndo(true)
-  for (const id of moved) {
-    const n = nodeById(id)
-    if (n) work.olnodeSetCanvas(id, n.canvasX ?? 0, (n.canvasY ?? 0) + delta)
+  if (!frame) {
+    work.olnodeSetSize(id, SCOPE_METRICS.freeBoxDefaultW, SCOPE_METRICS.freeBoxDefaultH)
+    return
   }
+  work.olnodeSetCanvas(id, frame.x, frame.y)
+  work.olnodeSetSize(id, frame.w, frame.h)
+}
+
+function beginNewEvent(row) {
+  if (!row) return
   nextTick(() => {
-    for (const id of moved) {
-      canvasEl.value?.querySelector(`[data-node-id="${id}"]`)?.animate(
-        [{ transform: `translateY(${-delta}px)` }, { transform: 'none' }],
-        { duration: 220, easing: 'cubic-bezier(.2,.7,.2,1)' }
-      )
+    if (visibleIdSet.value.has(row.id)) {
+      startInlineEdit(row, { focus: 'title' })
+      nextTick(() => canvasEl.value?.querySelector('.editing .oc-inplace-title')?.select())
     }
   })
-  return moved
 }
 
-function toggleInline(id) {
-  const n = nodeById(id)
-  if (!n || n.kind !== 'container') return
-  const nextOpen = !isExpanded(id)
-  const anchorId = topLevelAncestor(id) || id
-  const anchor = nodeById(anchorId)
-  const before = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value) } : null
-  work.olnodeClearSize(id)
-  setExpanded(id, nextOpen)
-  nextTick(() => {
-    const after = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value) } : null
-    if (before && after) collisionShift(anchorId, before, after)
-    nextTick(() => fitIfTinyDelta(after, before))
+function addEventInContainer(id) {
+  const lane = nodeById(id)
+  if (!lane || lane.kind !== 'container') return
+  if (!isExpanded(lane.id)) setExpanded(lane.id, true)
+  const lr = rectOf(lane) || { x: Number(lane.canvasX) || 0, y: Number(lane.canvasY) || 0, ...freeExpandedSize(lane) }
+  const cb = freeContentBox(lane, lr) || lr
+  const s = effSize({ kind: 'event' }, cardDensity)
+  const occupied = kidsOf(lane).map((k) => rectOf(k)).filter(Boolean)
+  const spot = freeSpotFor(occupied, s, cb.x + 20, cb.y + 18)
+  const row = work.olnodeAdd(lane.id, {
+    kind: 'event',
+    title: '新事件',
+    canvasX: Math.round(spot.x),
+    canvasY: Math.round(spot.y)
   })
-}
-function fitIfTinyDelta(after, before) {
-  if (!after || !before) return
-  /* 展开不主动改变相机；只有内容已超出视口下沿时才轻微下移，保持上下文。 */
-  const el = canvasEl.value
-  if (!el) return
-  const bottom = ty.value + (after.y + after.h) * zoom.value
-  if (bottom > el.clientHeight - 24 && before.h < after.h) {
-    ty.value -= Math.min(160, (bottom - el.clientHeight + 40)) * .42
+  if (row) {
+    ensureLaneFitsChild(lane.id, row.id)
+    beginNewEvent(row)
   }
 }
 
+const arrangeId = ref(null)
+const arrangementLanes = computed(() => {
+  const active = nodeById(arrangeId.value)
+  if (!active || !isFreeContainer(active)) return []
+  const lanes = [active, ...live.value.filter(n => n.id !== active.id &&
+    (n.parentId || null) === (active.parentId || null) && isFreeContainer(n) && kidsOf(n).length)]
+  return lanes.map(node => ({
+    node,
+    cards: kidsOf(node).map(k => ({
+      id: k.id, title: String(labelOf(k) || '未命名'), pin: k.pin,
+      x: k.canvasX ?? 0, y: k.canvasY ?? 0,
+      ...(openFrames.value.get(k.id) || (k.kind === 'container' ? containerCardSize(live.value, k, expandedSet.value) : effSize(k, cardDensity)))
+    }))
+  }))
+})
+const arrangementRanks = computed(() => chapterRanks(live.value, work.liveChapters, relationEntries.value))
+function applyArrangement(frames) {
+  const lanes = arrangementLanes.value
+  if (work.aiApplying || !frames?.length || !lanes.length) return
+  const original = new Map()
+  for (const frame of frames) {
+    const lane = lanes.find(l => l.node.id === frame.id)
+    if (!lane || frame.cards.length !== lane.cards.length || frame.cards.some(c => nodeById(c.id)?.parentId !== frame.id)) return
+    for (const card of lane.cards) original.set(card.id, card)
+  }
+  const positions = snapshotPositions()
+  work.olnodePushUndo(true)
+  const expanded = new Set(expandedSet.value)
+  for (const frame of frames) {
+    const n = nodeById(frame.id)
+    expanded.add(n.id)
+    if (n.canvasX !== frame.x || n.canvasY !== frame.y) work.olnodeSetCanvas(n.id, frame.x, frame.y)
+    work.olnodeSetSize(n.id, frame.w, frame.h)
+    for (const c of frame.cards) {
+      const child = nodeById(c.id)
+      if (child.pin) continue
+      if (child.canvasX == null || child.canvasY == null) work.olnodeSetCanvas(c.id, c.x, c.y)
+      else {
+        const origin = original.get(c.id)
+        shiftNodeTree(c.id, c.x - origin.x, c.y - origin.y)
+      }
+    }
+  }
+  work.canvasPrefs.expanded = [...expanded]
+  settlePositions(positions)
+  work.saveCanvasPrefs()
+  arrangeId.value = null
+  window.$msg?.success('已整理，按 Ctrl+Z 可撤销')
+}
+
+// 悬浮工具条按屏幕像素定位，独立于画布缩放。
+const zoomDetail = computed(() => outlineZoomDetail(zoom.value))
+const selectionTools = ref(null)
+const toolBounds = ref(null)
+watch([canvasEl, selectionTools], ([canvas, tools], _, onCleanup) => {
+  if (!canvas || !tools) return
+  const measure = () => {
+    toolBounds.value = {
+      viewport: { width: canvas.clientWidth, height: canvas.clientHeight },
+      tools: { width: tools.offsetWidth, height: tools.offsetHeight }
+    }
+  }
+  measure()
+  const observer = new ResizeObserver(measure)
+  observer.observe(canvas)
+  observer.observe(tools)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
+const selectedObject = computed(() => {
+  const id = work.selOlnodeId
+  if (!id || !visibleIdSet.value.has(id) || viewMulti.value || placementDraft.value ||
+      draggingId.value || resizing.value || connecting.value ||
+      editText.value || editTitle.value || ctxMenu.value || blankCtx.value || wrapOpen.value ||
+      tagPop.value || citePick.value || selectedEdgeKey.value || selectedJunctionKey.value) return null
+  return nodeById(id)
+})
+const selectionToolsStyle = computed(() => {
+  const rect = rectOf(selectedObject.value)
+  const bounds = toolBounds.value
+  if (!rect || !bounds) return { visibility: 'hidden' }
+  const camera = { zoom: zoom.value, tx: tx.value, ty: ty.value }
+  const { viewport, tools } = bounds
+  const point = outlineToolPosition(rect, camera, viewport, tools)
+  if (!point) return { visibility: 'hidden' }
+
+  // 紧贴分区顶部的子卡会让工具条盖住进入和折叠按钮。优先放到标题条外侧。
+  const parent = openFrames.value.get(selectedObject.value.parentId)
+  const below = camera.ty + (rect.y + rect.h) * camera.zoom + 8
+  if (parent) {
+    const head = camera.ty + parent.y * camera.zoom
+    if (point.top < head + SCOPE_METRICS.headH * camera.zoom && point.top + tools.height > head) {
+      point.top = head - tools.height - 8
+    }
+  }
+  if (point.top < 55 && below + tools.height <= viewport.height - 60) point.top = below
+  return { left: point.left + 'px', top: Math.max(5, point.top) + 'px' }
+})
+
+function digestTitle(n) {
+  return cardTitleOf(n) || plainText(n).trim().split('\n', 1)[0] || '（空模块）'
+}
 function scopeSubtreeNodes() {
   return scopeId.value ? descendantsOf(live.value, scopeId.value) : live.value.slice()
 }
 function expandAllDeep() {
-  const ids = scopeSubtreeNodes().filter((n) => n.kind === 'container' && kidsOf(n).length).map((n) => n.id)
+  const ids = scopeSubtreeNodes().filter((n) => n.kind === 'container' && (kidsOf(n).length || isFreeContainer(n))).map((n) => n.id)
   if (!ids.length) return
-  const list = new Set(work.canvasPrefs.expanded || [])
-  for (const id of ids) {
-    work.olnodeClearSize(id)
-    list.add(id)
-  }
-  work.canvasPrefs.expanded = [...list]
+  work.canvasPrefs.expanded = [...new Set([...(work.canvasPrefs.expanded || []), ...ids])]
   work.saveCanvasPrefs()
   nextTick(() => fitLayer(false))
 }
 function collapseAllDeep() {
-  const ids = new Set(scopeSubtreeNodes().filter((n) => n.kind === 'container').map((n) => n.id))
-  if (!ids.size) return
-  const list = new Set(work.canvasPrefs.expanded || [])
-  for (const id of ids) {
-    work.olnodeClearSize(id)
-    list.delete(id)
-  }
-  work.canvasPrefs.expanded = [...list]
+  work.canvasPrefs.expanded = collapseContainers(scopeSubtreeNodes(), work.canvasPrefs.expanded || [])
   work.saveCanvasPrefs()
   nextTick(() => fitLayer(false))
 }
-function overview() {
-  const list = new Set(work.canvasPrefs.expanded || [])
-  for (const n of visNodes.value) {
-    if (n.kind === 'container') {
-      work.olnodeClearSize(n.id)
-      list.delete(n.id)
-    }
-  }
-  work.canvasPrefs.expanded = [...list]
+const canCollapseLayer = computed(() => visNodes.value.some(n => n.kind === 'container' && isExpanded(n.id)))
+function collapseLayer() {
+  if (!canCollapseLayer.value) return
+  work.canvasPrefs.expanded = collapseContainers(visNodes.value, work.canvasPrefs.expanded || [])
   work.saveCanvasPrefs()
-  nextTick(() => fitLayer(false))
+  nextTick(fitView)
 }
 
-/* ---------- 节点拖动（容器连带后代；落点几何归组） ---------- */
+/* 分区对齐辅助 */
+function snapFreeLane(n, nextX, nextY, size) {
+  const threshold = 12 / Math.max(0.4, zoom.value)
+  const gap = 12
+  const siblings = visNodes.value.filter((x) => x.id !== n.id && isFreeContainer(x))
+  let bestDx = null
+  let bestDy = null
+  let guideV = null
+  let guideH = null
+  const testX = (delta, lineX, o) => {
+    const abs = Math.abs(delta)
+    if (abs <= threshold && (bestDx === null || abs < Math.abs(bestDx))) {
+      bestDx = delta
+      guideV = { orientation: 'v', pos: lineX, from: Math.min(nextY, o.y) - 24, to: Math.max(nextY + size.h, o.y + o.h) + 24 }
+    }
+  }
+  const testY = (delta, lineY, o) => {
+    const abs = Math.abs(delta)
+    if (abs <= threshold && (bestDy === null || abs < Math.abs(bestDy))) {
+      bestDy = delta
+      guideH = { orientation: 'h', pos: lineY, from: Math.min(nextX, o.x) - 24, to: Math.max(nextX + size.w, o.x + o.w) + 24 }
+    }
+  }
+  for (const sib of siblings) {
+    const o = rectOf(sib)
+    if (!o) continue
+    testX(o.x - nextX, o.x, o)
+    testX(o.x + o.w - (nextX + size.w), o.x + o.w, o)
+    testX(o.x + o.w + gap - nextX, o.x + o.w + gap, o)
+    testX(o.x - gap - (nextX + size.w), o.x - gap, o)
+    testY(o.y - nextY, o.y, o)
+    testY(o.y + o.h - (nextY + size.h), o.y + o.h, o)
+    testY(o.y + o.h + gap - nextY, o.y + o.h + gap, o)
+    testY(o.y - gap - (nextY + size.h), o.y - gap, o)
+  }
+  const guides = []
+  if (guideV) guides.push(guideV)
+  if (guideH) guides.push(guideH)
+  laneSnapGuides.value = guides
+  return {
+    x: nextX + (bestDx || 0),
+    y: nextY + (bestDy || 0)
+  }
+}
+
+/* ---------- 节点拖动（整框刚性拖带、框内卡片按实际框尺寸自由调位与干脆拖出归组） ---------- */
+const linkStart = ref(null)
 function onNodeDown(e, n) {
   if (e.button !== 0) return
   if (editText.value && editText.value.id === n.id) return
-  if (e.target.closest('button, input, textarea, a, .oc-apt, .oc-mini, .oc-rs')) return
+  if (e.target.closest('button, input, textarea, a, .oc-apt, .oc-rs')) return
+  if (linkStart.value) {
+    e.stopPropagation()
+    const source = nodeById(linkStart.value)
+    linkStart.value = null
+    if (!source || source.id === n.id) return
+    const { from, to } = sideBetween(rectOf(source), rectOf(n))
+    const res = work.olnodeRelGesture({
+      type: 'connect', source: { nodeId: source.id, side: from }, target: { nodeId: n.id, side: to }
+    })
+    if (!res.ok) window.$msg?.warning(res.error)
+    return
+  }
   if (viewMulti.value) {
     e.stopPropagation()
     if ((n.parentId || null) === scopeId.value) togglePick(n.id)
     return
   }
   e.stopPropagation()
-  selectedEdgeKey.value=null;flowMode.value='idle'
+  selectedEdgeKey.value = null
+  selectedJunctionKey.value = null
+  flowMode.value = 'idle'
   work.selOlnodeId = n.id
   closeFloaters()
-  const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(n.id)] : [n]
+  if (isFreeContainer(n) && isExpanded(n.id) && e.target.closest('.oc-cbody')) {
+    onPanStart(e)
+    return
+  }
+
+  const group = isFreeContainer(n) ? [n, ...work.olnodeDescendants(n.id).map(item => nodeById(item.id))] : [n]
+  const origins = group.map(item => ({ id: item.id, ...posOf(item) }))
+  const origin = origins[0]
+  const size = rectOf(n) || sizeOf(n)
+  const current = n.parentId !== scopeId.value ? nodeById(n.parentId) : null
+  const parent = isFreeContainer(current) && isExpanded(current.id) ? current : null
+  const candidates = isFreeContainer(n) ? [] : renderNodes.value
+    .filter(item => isFreeContainer(item) && isExpanded(item.id) && !insideContainer(item.id, n.id))
+    .map(item => ({ id: item.id, ...rectOf(item) }))
+    .sort((a, b) => a.w * a.h - b.w * b.h)
+  const startFrame = candidates.find(frame => frame.id === parent?.id)
   draggingId.value = n.id
-  const start = { mx: e.clientX, my: e.clientY, origins: group.map(g => ({ id: g.id, x: g.canvasX ?? 0, y: g.canvasY ?? 0 })) }
-  const finish=()=>{dragPos.clear();draggingId.value=null}
-  pointerGesture(e,ev=>{
-    const dx=(ev.clientX-start.mx)/zoom.value,dy=(ev.clientY-start.my)/zoom.value
-    for(const o of start.origins) dragPos.set(o.id,{x:snap(o.x+dx),y:snap(o.y+dy)})
-  },(ev,moved)=>{
-    if(moved) {
+
+  function finish() {
+    dragPos.clear()
+    dragSize.clear()
+    draggingId.value = null
+    nodeDrag.value = null
+    laneSnapGuides.value = []
+  }
+  pointerGesture(e, ev => {
+    let x = snap(origin.x + (ev.clientX - e.clientX) / zoom.value)
+    let y = snap(origin.y + (ev.clientY - e.clientY) / zoom.value)
+    if (isFreeContainer(n)) {
+      const snapped = snapFreeLane(n, x, y, size)
+      x = snapped.x
+      y = snapped.y
+    }
+    dragPos.clear()
+    dragSize.clear()
+    for (const item of origins) {
+      dragPos.set(item.id, { x: Math.round(item.x + x - origin.x), y: Math.round(item.y + y - origin.y) })
+    }
+    if (isFreeContainer(n)) return
+
+    const card = { ...size, ...dragPos.get(n.id) }
+    const staying = startFrame && (ev.altKey || containsCardCenter(startFrame, card, SCOPE_METRICS.detach))
+    const frame = staying ? startFrame : !ev.altKey && candidates.find(f => f !== startFrame && containsCardCenter(f, card))
+    const preview = frame ? growFrame(frame, card) : null
+    if (frame) {
+      dragPos.set(frame.id, { x: preview.x, y: preview.y })
+      dragSize.set(frame.id, { w: preview.w, h: preview.h })
+    }
+    nodeDrag.value = {
+      locked: ev.altKey, frame, preview,
+      targetLaneId: frame && !staying ? frame.id : null,
+      detachingLaneId: startFrame && !staying ? startFrame.id : null
+    }
+  }, (ev, moved) => {
+    const viewport = canvasEl.value?.getBoundingClientRect()
+    const outside = viewport && (ev.clientX < viewport.left || ev.clientX > viewport.right ||
+      ev.clientY < viewport.top || ev.clientY > viewport.bottom)
+    if (moved && !outside) {
       work.olnodePushUndo(true)
-      const undoLength=work.olUndo.length
-      for(const o of start.origins) {const p=dragPos.get(o.id);if(p) work.olnodeSetCanvas(o.id,p.x,p.y)}
-      if(n.kind!=='container') reparentAfterDrop(n,canvasPt(ev))
-      // Reparent uses the normal store command; collapse its snapshot into this gesture.
-      work.olUndo.splice(undoLength)
+      const drop = nodeDrag.value
+      for (const item of origins) {
+        const p = dragPos.get(item.id)
+        if (p) work.olnodeSetCanvas(item.id, p.x, p.y)
+      }
+      if (drop?.targetLaneId || drop?.detachingLaneId) {
+        work.olnodeMoveTo(n.id, drop.targetLaneId || scopeId.value, null, null, { recordUndo: false })
+      }
+      if (drop?.frame) persistFrame(drop.frame.id, drop.frame, drop.preview)
     }
     finish()
-  },finish)
+  }, finish)
 }
-/* 拖入即归组：落点中心命中当前层的容器卡 → 改父。
- * 分层视图里“拖出容器”不再自动回根——子节点只在容器内部可见，移出请走抽屉/右键「移出上一层」。 */
-function reparentAfterDrop(n, pt) {
-  const p = posOf(n)
-  if (!p) return
-  const cx = p.x + sizeOf(n).w / 2
-  const cy = p.y + sizeOf(n).h / 2
-  const desc = new Set(work.olnodeDescendants(n.id).map((d) => d.id))
-  const curParent = n.parentId || null
-  const inBox = (box) => box && cx >= box.x && cx <= box.x + box.w && cy >= box.y && cy <= box.y + box.h
-  let landed = null
-  for (const c of [...visNodes.value].reverse()) {
-    if (c.kind !== 'container' || c.id === n.id || desc.has(c.id)) continue
-    if (inBox(rectOf(c))) {
-      landed = c
-      break
-    }
+function findFreeContainerAt(pt, excludeIds = new Set()) {
+  if (!pt) return null
+  let best = null
+  for (const c of renderNodes.value) {
+    if (!isFreeContainer(c) || !isExpanded(c.id) || excludeIds.has(c.id)) continue
+    const r = rectOf(c)
+    if (!r || !containsCardCenter(r, { ...pt, w: 0, h: 0 })) continue
+    const area = r.w * r.h
+    if (!best || area < best.area) best = { node: c, area }
   }
-  if (landed && landed.id !== curParent) {
-    work.olnodeMoveTo(n.id, landed.id)
-    flashIds.add(landed.id)
-    setTimeout(() => flashIds.delete(landed.id), 1600)
-    window.$msg?.success(`已归入「${landed.title || '容器'}」，可就地展开或进入编辑`)
-  }
+  return best?.node || null
 }
 
-/* ---------- 模块八向边缘拖拽调整大小（n/w 方向同步移动原点；拖拽中短过渡实时跟手，落库取整） ---------- */
+/* 拖动边框只调整大小，收起和展开由按钮控制。 */
 const resizing = ref(false)
-const resizeSmooth = ref(false) // 容器大盒子：调整过程用过渡动画平滑跟随鼠标
 function startResize(e, n, dir) {
   if (e.button !== 0) return
   e.stopPropagation()
   e.preventDefault()
+  const isFree = isFreeContainer(n)
+  if (isFree && !isExpanded(n.id)) return
   resizing.value = n.id
-  resizeSmooth.value = n.kind === 'container'
-  const current = rectOf(n) || effSize(n, cardDensity.value)
+  const current = rectOf(n) || sizeOf(n)
   const base = { w: current.w, h: current.h }
-  const p0 = dragPos.get(n.id) || { x: n.canvasX ?? 0, y: n.canvasY ?? 0 }
-  const minW = n.kind === 'container' ? SCOPE_METRICS.cardMinW : 96
-  const maxW = n.kind === 'container' ? SCOPE_METRICS.cardMaxW : Infinity
-  const minH = n.kind === 'container' ? SCOPE_METRICS.collapsedH : 36
+  const p0 = posOf(n)
+  const minW = isFree ? SCOPE_METRICS.freeMinW : 96
+  const maxW = isFree ? Math.max(base.w, SCOPE_METRICS.freeMaxW) : Infinity
+  const minH = isFree ? SCOPE_METRICS.freeMinH : 36
+  const maxH = isFree ? Math.max(base.h, SCOPE_METRICS.freeMaxH) : Infinity
+  const childBox = isFree ? laneChildBounds(n.id) : null
+  const childPad = SCOPE_METRICS.padding
+  const hx = 0, hy = SCOPE_METRICS.headH, hb = 0
   const mx = e.clientX
   const my = e.clientY
   /* 拖拽方向决定可变轴：未拖的轴保持原值不落库（否则横拖会把高度钉死在当前值） */
@@ -1497,37 +1469,49 @@ function startResize(e, n, dir) {
     let h = base.h
     let x = p0.x
     let y = p0.y
-    if (dir.includes('e')) w = Math.min(maxW, Math.max(minW, base.w + dx))
-    if (dir.includes('s')) h = Math.max(minH, base.h + dy)
-    if (dir.includes('w')) {
-      w = Math.min(maxW, Math.max(minW, base.w - dx))
-      x = p0.x + (base.w - w)
+    if (canW && dir.includes('e')) {
+      const floorW = childBox ? Math.max(minW, childBox.maxX + childPad - p0.x) : minW
+      const rawW = base.w + dx
+      w = Math.min(maxW, Math.max(floorW, rawW))
     }
-    if (dir.includes('n')) {
-      h = Math.max(minH, base.h - dy)
-      y = p0.y + (base.h - h)
+    if (canH && dir.includes('s')) {
+      const floorH = childBox ? Math.max(minH, childBox.maxY + hb + childPad - p0.y) : minH
+      const rawH = base.h + dy
+      h = Math.min(maxH, Math.max(floorH, rawH))
+    }
+    if (canW && dir.includes('w')) {
+      const rightEdge = p0.x + base.w
+      const floorW = childBox ? Math.max(minW, rightEdge - (childBox.minX - hx - childPad)) : minW
+      const rawW = base.w - dx
+      w = Math.min(maxW, Math.max(floorW, rawW))
+      x = rightEdge - w
+    }
+    if (canH && dir.includes('n')) {
+      const bottomEdge = p0.y + base.h
+      const floorH = childBox ? Math.max(minH, bottomEdge - (childBox.minY - hy - childPad)) : minH
+      const rawH = base.h - dy
+      h = Math.min(maxH, Math.max(floorH, rawH))
+      y = bottomEdge - h
     }
     dragSize.set(n.id, { w, h })
-    if (dir.includes('w') || dir.includes('n')) dragPos.set(n.id, { x: Math.round(x), y: Math.round(y) })
-    if (n.kind === 'container' && kidsOf(n).length) {
-      resizePreviewExpanded.set(n.id, shouldShowContainerContent(live.value, n, w, h, expandedSet.value))
-    }
+    if ((canW && dir.includes('w')) || (canH && dir.includes('n'))) dragPos.set(n.id, { x: Math.round(x), y: Math.round(y) })
   }
-  const finish=()=>{dragSize.delete(n.id);dragPos.delete(n.id);resizePreviewExpanded.delete(n.id);resizing.value=false;resizeSmooth.value=false}
-  pointerGesture(e,apply,(ev,moved)=>{
-    const size=dragSize.get(n.id),pos=dragPos.get(n.id)
-    if(moved) {
+  const finish = () => {
+    dragSize.delete(n.id)
+    dragPos.delete(n.id)
+    resizing.value = false
+  }
+  pointerGesture(e, apply, (ev, moved) => {
+    const size = dragSize.get(n.id), pos = dragPos.get(n.id)
+    if (moved) {
       work.olnodePushUndo(true)
-      if(pos) work.olnodeSetCanvas(n.id,pos.x,pos.y)
-      if(size) {
-        work.olnodeSetSize(n.id,canW?size.w:null,canH?size.h:null)
-        if(n.kind==='container' && kidsOf(n).length) {
-          setExpanded(n.id, shouldShowContainerContent(live.value, n, size.w, size.h, expandedSet.value))
-        }
+      if (pos) work.olnodeSetCanvas(n.id, pos.x, pos.y)
+      if (size) {
+        work.olnodeSetSize(n.id, canW ? size.w : null, canH ? size.h : null)
       }
     }
     finish()
-  },finish)
+  }, finish)
 }
 
 /* ---------- 容器右键色彩快捷栏（v0.4.2） ---------- */
@@ -1572,20 +1556,80 @@ function onCanvasCtx(e) {
   }
   if (e.target.closest?.('.oc-node, .oc-elabel, .oc-edge-hit, .oc-eedit, .rg-eedit, .oc-ctx, .oc-junc-hit, .oc-junc-label, .oc-junc-tools, .oc-branch-drop')) return // 节点/连线/连接点/标签/浮层/菜单上不弹创建菜单
   const pt = canvasPt(e)
-  blankCtx.value = { x: e.clientX, y: e.clientY, px: pt.x, py: pt.y }
+  blankCtx.value = { x: e.clientX, y: e.clientY, px: pt.x, py: pt.y, laneId: null }
+}
+function onLaneBodyCtx(e, n) {
+  const pt = canvasPt(e)
+  blankCtx.value = { x: e.clientX, y: e.clientY, px: pt.x, py: pt.y, laneId: n.id }
+}
+function openLaneCtxFromBlank() {
+  const st = blankCtx.value
+  blankCtx.value = null
+  if (!st?.laneId) return
+  work.selOlnodeId = st.laneId
+  ctxMenu.value = { x: st.x, y: st.y, nodeId: st.laneId }
 }
 function onWheelC(e) {
   blankCtx.value = null
   onWheel(e)
 }
-function createAt(kind) {
+function createAt(kind, extra = {}) {
   const st = blankCtx.value
   blankCtx.value = null
   if (!st) return
-  addNodeAt(kind, { x: st.px, y: st.py }, kind === 'note' ? { title: '新便签' } : {})
+  const defaults = kind === 'note'
+    ? { title: '新便签' }
+    : kind === 'container' && !extra.containerLayout
+      ? {
+          title: '新容器',
+          containerLayout: 'free',
+          containerPreset: 'box',
+          w: SCOPE_METRICS.freeBoxDefaultW,
+          h: SCOPE_METRICS.freeBoxDefaultH,
+          freeW: SCOPE_METRICS.freeBoxDefaultW,
+          freeH: SCOPE_METRICS.freeBoxDefaultH,
+          manualW: true,
+          manualH: true
+        }
+      : {}
+  const fields = { ...defaults, ...extra }
+  const row = addNodeAt(kind, { x: st.px, y: st.py }, fields)
+  if (row && row.kind === 'container' && row.containerLayout !== 'compact') setExpanded(row.id, true)
+  else if (row && row.parentId) ensureLaneFitsChild(row.parentId, row.id)
+  if (row?.kind === 'event') beginNewEvent(row)
 }
+function applyCanvasHistory(direction) {
+  stopContainerMotion()
+  if (work.aiApplying) return
+  placement.cancel()
+  cancelGesture?.()
+  const changed = direction === 'undo' ? work.olnodeUndo() : work.olnodeRedo()
+  if (!changed) return
+  selectedEdgeKey.value = null
+  selectedJunctionKey.value = null
+  branchDropMenu.value = null
+  flowMode.value = 'idle'
+  closeFloaters()
+  if (drawerId.value && !nodeById(drawerId.value)) drawerId.value = null
+  for (const id of picked) if (!nodeById(id)) picked.delete(id)
+}
+
 /* Delete 键删除选中模块（输入态不劫持） */
 function onKey(e) {
+  if (e.key === 'Escape') {
+    stopContainerMotion()
+    linkStart.value = null
+  }
+  if (arrangeId.value || e.isComposing || e.keyCode === 229) return
+  if (wrapOpen.value) {
+    if (e.key === 'Escape') wrapOpen.value = false
+    return
+  }
+  if (e.key === 'Escape' && cancelGesture) {
+    cancelGesture()
+    return
+  }
+  if (document.querySelector('.outline-production')) return
   if (e.defaultPrevented) return
   if (settingsOpen.value && e.key === 'Escape') {
     e.preventDefault()
@@ -1612,6 +1656,7 @@ function onKey(e) {
     drawerId.value = null
     searchOpen.value = false
     groupDetailsOpen.value = false
+    if (selectedObject.value) work.selOlnodeId = null
     return
   }
   const t = e.target
@@ -1625,14 +1670,14 @@ function onKey(e) {
   }
   if (t?.closest?.('.latent-canvas-settings, .oc-tag-pop, .oc-junc-tools, .oc-branch-drop') || (t && (t.matches?.('input, textarea, [contenteditable="true"]') || t.isContentEditable))) return
   if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (e.repeat || work.aiApplying || cancelGesture) return
     if (editTitle.value || editText.value || edgeEdit.value || tagPop.value || connecting.value || citePick.value || branchDropMenu.value) return
     if (selectedJunction.value) { e.preventDefault(); removeSelectedJunction(); return }
     if (selectedEdge.value) {e.preventDefault();deleteSelectedEdge();return}
     if (work.selOlnodeId && visibleIdSet.value.has(work.selOlnodeId)) {
       e.preventDefault()
-      work.olnodeRemove(work.selOlnodeId)
-      work.selOlnodeId = null
-      drawerId.value = null
+      const node = nodeById(work.selOlnodeId)
+      if (node) onRemove(node)
     }
     return
   }
@@ -1644,23 +1689,39 @@ function onKey(e) {
     const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
     const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
     work.olnodePushUndo()
-    work.olnodeSetCanvas(n.id, (n.canvasX ?? 0) + dx, (n.canvasY ?? 0) + dy)
+    shiftNodeTree(n.id, dx, dy)
     return
   }
-  if (!(e.ctrlKey || e.metaKey)) return
-  cancelGesture?.()
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing || e.defaultPrevented) return
+  if (t?.closest?.('select, [role="textbox"], [role="dialog"], .n-modal')) return
   const k = e.key.toLowerCase()
-  if (k === 'z' && !e.shiftKey) {
-    e.preventDefault()
-    work.olnodeUndo()
-  } else if (k === 'y' || (k === 'z' && e.shiftKey)) {
-    e.preventDefault()
-    work.olnodeRedo()
+  if (k === 'g' && !work.aiApplying && !cancelGesture && !editText.value && !placementDraft.value) {
+    if (e.shiftKey && selectedObject.value?.kind === 'container') {
+      e.preventDefault()
+      if (!e.repeat) dissolveContainer(selectedObject.value)
+    } else if (!e.shiftKey && viewMulti.value && picked.size >= 2) {
+      e.preventDefault()
+      if (!e.repeat) confirmWrap(true)
+    }
+    return
   }
-}function onNodeCtx(e, n) {
+  if (k !== 'z' && k !== 'y') return
+  e.preventDefault()
+  applyCanvasHistory(k === 'z' && !e.shiftKey ? 'undo' : 'redo')
+}
+const nodeMenuEl = ref(null)
+function onNodeCtx(e, n) {
   e.preventDefault()
   work.selOlnodeId = n.id
-  ctxMenu.value = { x: e.clientX, y: e.clientY, nodeId: n.id }
+  const btn = e.type === 'click' && e.currentTarget?.getBoundingClientRect()
+  ctxMenu.value = { x: btn ? btn.left : e.clientX, y: btn ? btn.bottom + 4 : e.clientY, nodeId: n.id }
+  nextTick(() => {
+    const menu = nodeMenuEl.value
+    if (!menu || ctxMenu.value?.nodeId !== n.id) return
+    ctxMenu.value.x = Math.max(6, Math.min(ctxMenu.value.x, window.innerWidth - menu.offsetWidth - 6))
+    ctxMenu.value.y = Math.max(6, Math.min(ctxMenu.value.y, window.innerHeight - menu.offsetHeight - 6))
+    if (e.type === 'click' && !e.detail) menu.querySelector('button')?.focus()
+  })
 }
 function applyColor(c) {
   if (ctxMenu.value) work.olnodeSetColor(ctxMenu.value.nodeId, c)
@@ -1669,7 +1730,7 @@ const ctxNode = computed(() => (ctxMenu.value ? nodeById(ctxMenu.value.nodeId) :
 function ctxAct(kind) {
   const n = ctxNode.value
   if (!n) return
-  if (kind === 'shape') work.olnodeSetShape(n.id, nextShape(n.shape))
+  if (kind === 'shape') editDrawerNode({ shape: nextShape(n.shape) }, n.id)
   else if (kind === 'tags') {
     const pos = ctxMenu.value ? { clientX: ctxMenu.value.x, clientY: ctxMenu.value.y } : null
     ctxMenu.value = null
@@ -1681,13 +1742,13 @@ function ctxAct(kind) {
   else if (kind === 'fold') work.olnodeToggleFold(n.id)
   else if (kind === 'settings') {
     ctxMenu.value = null
-    drawerId.value = n.id
+    showDetails(n)
     return
   } else if (kind === 'moveout') {
     ctxMenu.value = null
     if (n.parentId) {
       const parent = nodeById(n.parentId)
-      work.olnodeMoveTo(n.id, null)
+      work.olnodeMoveTo(n.id, parent?.parentId || null)
       revealNode(n.id, { openDrawer: true })
       window.$msg?.success(`已移出「${parent?.title || '容器'}」`)
     }
@@ -1731,7 +1792,7 @@ function startInlineEdit(n, opts = {}) {
   const hasTitle = Boolean(origTitle.trim())
   const isContainer = n.kind === 'container'
   const isTextbox = n.kind === 'textbox'
-  const showTitle = isContainer ? true : isTextbox ? false : (hasTitle || opts.focus === 'title')
+  const showTitle = !isTextbox
   const focus = opts.focus || (isContainer ? 'title' : (hasTitle && !origText.trim() ? 'title' : 'body'))
   work.selOlnodeId = n.id
   selectedEdgeKey.value = null
@@ -1739,12 +1800,6 @@ function startInlineEdit(n, opts = {}) {
   closeFloaters()
   editText.value = { id: n.id, title: origTitle, text: origText, showTitle, focus, origTitle, origText }
   focusInlineField(n.id, focus)
-}
-function revealInlineTitle() {
-  if (!editText.value) return
-  editText.value.showTitle = true
-  editText.value.focus = 'title'
-  focusInlineField(editText.value.id, 'title')
 }
 function commitInline() {
   const st = editText.value
@@ -1767,10 +1822,6 @@ function onEditFocusOut(event, nodeId) {
   const next = event?.relatedTarget
   if (next && next.closest?.(`[data-node-id="${nodeId}"]`)) return
   commitInline()
-}
-function onInlineWheel(e) {
-  const el = e.currentTarget
-  if (el && el.scrollHeight > el.clientHeight + 1) e.stopPropagation()
 }
 
 /* ---------- 锚点拖线建边（从拖出的接口出发，fromSide 随边存储） ---------- */
@@ -1917,8 +1968,8 @@ function junctionLabelStyle(j) {
   return {
     left: j.x + 'px',
     top: j.y + 'px',
-    '--elabel-scale': edgeLabelScale.value,
-    '--elabel-active-scale': edgeLabelActiveScale.value,
+    '--elabel-scale': zoomDetail.value.labelScale,
+    '--elabel-active-scale': zoomDetail.value.activeLabelScale,
     '--junc-color': j.color || 'var(--accent)'
   }
 }
@@ -2019,6 +2070,7 @@ function pointerGesture(event,onMove,onEnd,onCancel=()=>{}) {
 }
 function selectEdge(edge) {
   selectedEdgeKey.value=edge.key;selectedJunctionKey.value=null;branchDropMenu.value=null;work.selOlnodeId=null;drawerId.value=null;flowMode.value='selected';closeFloaters()
+  if (edge.group && edge.projected) groupDetailsOpen.value = true
 }
 function startEdgeShape(e,edge) {
   if(e.button!==0) return
@@ -2044,7 +2096,7 @@ function hostAllowed(endpoint,exclude) {
 }
 function snapEndpoint(pt,exclude) {
   const radius=12/zoom.value
-  const nodes=[...visNodes.value, ...miniItems.value.map(i=>i.node)].reverse().sort((a,b)=>(a.kind==='container')-(b.kind==='container'))
+  const nodes=[...renderNodes.value].reverse().sort((a,b)=>(a.kind==='container')-(b.kind==='container'))
   let best=null
   for(const n of nodes) for(const [side,p] of Object.entries(portsOf(n))) {
     const d=Math.hypot(p.x-pt.x,p.y-pt.y)
@@ -2132,7 +2184,6 @@ function beginConnection(e,source,edge=null,end='target',opts={}) {
   },finish)
 }
 function startConnect(e,n) {beginConnection(e,{nodeId:n.id,side:e.currentTarget?.dataset?.side||'right'})}
-function startConnectFromJunction(e,j) {beginConnection(e,{ownerId:j.ownerId,relId:j.relId,junctionId:j.junctionId})}
 function startReconnect(e,edge,end) {beginConnection(e,edge.source,edge,end)}
 const connGeometry=computed(()=>{
   const c=connecting.value
@@ -2225,6 +2276,8 @@ function deleteSelectedEdge() {
   const edge=selectedEdge.value
   if(!edge) return
   if(edge.group) {
+    if (edge.projected) { groupDetailsOpen.value = true; return }
+    if (!window.confirm('删除这组 ' + edge.relations.length + ' 条连线？')) return
     const start=work.olUndo.length
     for(const {owner,rel} of edge.relations) work.olnodeRelRemove(owner.id,rel.id)
     if(work.olUndo.length>start+1) work.olUndo.splice(start+1)
@@ -2323,13 +2376,19 @@ function closeFloaters() {
   editTitle.value = null
 }
 function onWinDown(e) {
+  if (arrangeId.value) return
+  if (!e.target.closest?.('.oc-node,.oc-selection-tools')) linkStart.value = null
+  if (e.target.closest?.('.oc-selection-tools')) return
   if (editText.value && !e.target.closest?.(`[data-node-id="${editText.value.id}"]`)) commitInline()
   if (settingsOpen.value && !e.target.closest?.('.latent-canvas-settings,.draft-settings-toggle')) updateSettings(false)
   if (scopeMenuOpen.value && !e.target.closest?.('.draft-scope-menu,.draft-scope-switch-btn')) scopeMenuOpen.value = false
   if (searchOpen.value && !e.target.closest?.('.oc-search-wrap')) searchOpen.value = false
   if (tagPop.value && !e.target.closest?.('.oc-tag-pop,.oc-card-tags,.oc-card-tag-add,.draft-card-tags')) tagPop.value = null
+  if (selectedObject.value && e.target.closest?.('.oc-canvas') && !e.target.closest?.('.oc-node, .oc-ctx, .oc-edge-hit, .oc-elabel, .oc-junc-hit, .oc-junc-label')) {
+    work.selOlnodeId = null
+  }
   if (branchDropMenu.value && !e.target.closest?.('.oc-branch-drop')) branchDropMenu.value = null
-  if (e.target.closest?.('.ow-resizer,.ow-rail,.ow-mobile-controls,.draft-canvas-head,.creation,.draft-zoom,.latent-canvas-settings,.oc-tag-pop,.oc-junc-tools,.oc-branch-drop')) return
+  if (e.target.closest?.('.ow-resizer,.ow-rail,.ow-mobile-controls,.map-top,.map-create,.map-zoom,.latent-canvas-settings,.oc-tag-pop,.oc-junc-tools,.oc-branch-drop,.oc-lane-toolbar')) return
   if (!e.target.closest?.('.oc-edge-hit,.oc-elabel,.oc-route-handle,.oc-endpoint,.oc-endpoint-control,.oc-edge-tools,.oc-eedit,.oc-apt,.oc-junc,.oc-junc-label,.oc-junc-tools,.oc-branch-handle')) {
     selectedEdgeKey.value = null
     selectedJunctionKey.value = null
@@ -2344,19 +2403,33 @@ function onWinDown(e) {
   if (citePick.value && !e.target.closest?.('.oc-pick')) citePick.value = null
   if (editTitle.value && !e.target.closest?.('.oc-title-edit')) commitTitle()
   if (groupDetailsOpen.value && !e.target.closest?.('.oc-relations-panel, .oc-group-inspector, .oc-edge-hit, .oc-elabel')) groupDetailsOpen.value = false
-  if (drawerId.value && !e.target.closest?.('.oc-drawer, .oc-node, .oc-mini, .oc-ctx')) drawerId.value = null
+  if (drawerId.value && !e.target.closest?.('.oc-drawer, .oc-node, .oc-ctx')) drawerId.value = null
   if (ctxMenu.value && !e.target.closest?.('.oc-ctx')) ctxMenu.value = null
   if (blankCtx.value && !e.target.closest?.('.oc-ctx')) blankCtx.value = null
   if (juncCtx.value && !e.target.closest?.('.oc-ctx, .oc-junc-hit, .oc-junc-label')) juncCtx.value = null
 }
 
 /* ---------- 节点操作 ---------- */
+function dissolveContainer(n) {
+  if (!n || n.kind !== 'container' || work.aiApplying) return
+  const plan = work.olnodeDissolvePlan(n.id)
+  if (!plan) return
+  const note = plan.keepNote ? '摘要或容器自身的连线会保留在同名便签中。' : ''
+  if (!window.confirm('解散「' + (n.title || '容器') + '」？内部 ' + plan.count + ' 个模块将移到上一层，保留原有连线。' + note)) return
+  if (!work.olnodeDissolve(n.id)) return
+  drawerId.value = null
+  ctxMenu.value = null
+  work.selOlnodeId = null
+  window.$msg?.success('已解散，可撤销')
+}
+
 function onRemove(n) {
-  const kids = work.olnodeChildren(n.id).length
+  const descendants = work.olnodeDescendants(n.id)
   const label = n.title || KIND_META[n.kind]?.label || '模块'
-  if (kids && !window.confirm(`删除「${label}」及其全部 ${kids} 个子模块？`)) return
-  const removedScope = scopeId.value && (scopeId.value === n.id || work.olnodeDescendants(n.id).some((d) => d.id === scopeId.value))
-  if (work.selOlnodeId === n.id || work.olnodeDescendants(n.id).some((d) => d.id === work.selOlnodeId)) work.selOlnodeId = null
+  if (descendants.length && !window.confirm(containerRemovalText(label, descendants.length))) return
+  const contains = id => id === n.id || descendants.some(d => d.id === id)
+  const removedScope = scopeId.value && contains(scopeId.value)
+  if (contains(work.selOlnodeId)) work.selOlnodeId = null
   drawerId.value = null
   work.olnodeRemove(n.id)
   if (removedScope) nextTick(() => focusScope(n.parentId || null, { animate: false, restore: false }))
@@ -2381,15 +2454,30 @@ function onDblNode(n, event) {
     chooseCitation(n)
     return
   }
-  const hitTitle = Boolean(event?.target?.closest?.('.oc-fit-title, .oc-event-title, .oc-ctitle, .oc-chead, h3'))
+  if (n.kind === 'container') {
+    if (isFreeContainer(n) && isExpanded(n.id) && event?.target?.closest?.('.oc-cbody')) {
+      if (event) {
+        const row = addNodeAt('event', canvasPt(event))
+        if (row?.parentId === n.id) {
+          ensureLaneFitsChild(n.id, row.id)
+          beginNewEvent(row)
+        }
+      }
+      return
+    }
+    const hitBody = Boolean(event?.target?.closest?.('.oc-csummary, p'))
+    startInlineEdit(n, { focus: hitBody ? 'body' : 'title' })
+    return
+  }
+  const hitTitle = Boolean(event?.target?.closest?.('.oc-fit-title, .oc-event-title, .oc-ctitle, .oc-lane-title, .oc-chead, .oc-lane-head, h3'))
   const hitBody = Boolean(event?.target?.closest?.('.oc-fit-summary, .oc-event-summary, .oc-csummary, p'))
   const focus = n.kind === 'container' ? (hitBody ? 'body' : 'title') : (hitTitle ? 'title' : 'body')
   startInlineEdit(n, { focus })
 }
 const chapterOf = (n) => (n.kind === 'anchor' ? work.chapters.find((c) => c.id === n.refId && !c.deletedAt) : null)
 function labelOf(n) {
-  if (n.kind === 'anchor') return chapterOf(n)?.title || n.title || '（已删章节）'
-  if (n.kind === 'volume') return work.volumes.find((v) => v.id === n.refId && !v.deletedAt)?.title || n.title || '（已删卷）'
+  if (n.kind === 'anchor') return chapterOf(n)?.title || n.title || (n.refId ? '（已删章节）' : '未关联章节')
+  if (n.kind === 'volume') return work.volumes.find((v) => v.id === n.refId && !v.deletedAt)?.title || n.title || (n.refId ? '（已删卷）' : '未关联卷')
   if (n.kind === 'cite') {
     const parsed = parseTarget(n.refId)
     const t = parsed ? targetById(parsed.kind, parsed.id) : null
@@ -2417,13 +2505,14 @@ function chooseCitation(n) {
   const rect = rectOf(n)
   if (rect) citePick.value = { nodeId: n.id, x: rect.x, y: rect.y }
 }
-/* 放大模块（自定义高度超出默认 30px+）显示正文全文；文本框模块始终全文 */
-function showFullText(n) {
-  if (n.kind === 'textbox') return true
-  if (n.h == null) return false
-  const base = effSize({ kind: n.kind, shape: n.shape }, cardDensity.value).h
-  if (cardDensity.value === 'paper') return (n.text || '').trim().length > 0 && (rectOf(n)?.h || 0) >= 110
-  return n.h >= base + 30 && (n.text || '').trim().length > 0
+function cardSummary(n) {
+  if (n.kind === 'cite' && n.refId) {
+    const ref = parseTarget(n.refId)
+    const item = ref && targetById(ref.kind, ref.id)
+    return plainText(n) || String(item?.summary || item?.intro || item?.desc || item?.text || '').slice(0,220)
+  }
+  if (n.kind === 'volume') return plainText(n) || subOf(n)
+  return plainText(n)
 }
 function plainText(n) {
   return String(n.text || '').replace(/\[\[([^\[\]\n]+?)\|?([^\[\]\n]*?)\]\]/g, (m, t, d) => d || t).slice(0, 600)
@@ -2447,11 +2536,15 @@ function nodeStyle(n) {
     left: r.x + 'px',
     top: r.y + 'px',
     width: r.w + 'px',
-    // 非容器一律显式高度：与 rectOf（连线锚点/容器派生盒）一致，高度拖拽才能生效；
-    // 编辑态给足最小编辑区（否则 absolute 编辑器撑不开节点，内容不可见）
-    height: n.kind === 'container' ? r.h + 'px' : editing ? Math.max(r.h, 96) + 'px' : Math.max(r.h, 36) + 'px',
-    zIndex: editing ? 8 : n.kind === 'container' ? 1 : work.selOlnodeId === n.id ? 6 : 3,
-    ...(n.kind === 'container' ? { '--bc': branchColor(n) } : {})
+    height: r.h + 'px',
+    zIndex: editing ? 9 : draggingId.value === n.id ? 8 :
+      isFreeContainer(n) && isExpanded(n.id) ? (n.parentId ? 1 : 0) : work.selOlnodeId === n.id ? 6 : 3,
+    '--card-lines': Math.max(1, Math.floor((r.h - 64) / 17)),
+    ...(n.kind === 'container' ? { '--bc': branchColor(n) } : {}),
+    ...(n.kind === 'event' ? {
+      '--role-dark': EVENT_ROLES[n.shape]?.dark || EVENT_ROLES.process.dark,
+      '--role-light': EVENT_ROLES[n.shape]?.light || EVENT_ROLES.process.light
+    } : {})
   }
 }
 function cardTitleOf(n) {
@@ -2549,71 +2642,14 @@ const activeTagHasCustomColor = computed(() => {
   if (tagColorTarget.value) return Boolean(work.olTagColors?.[tagColorTarget.value])
   return Boolean(tagDraftColor.value)
 })
-function draftCardLayout(n) {
-  const r = rectOf(n) || { w: 240, h: 160 }
-  const editing = editText.value && editText.value.id === n.id
-  const title = editing ? (editText.value.showTitle ? editText.value.title : '') : cardTitleOf(n)
-  const summary = editing ? editText.value.text : (plainText(n).trim() || (n.kind !== 'note' ? subOf(n) : ''))
-  return outlineDraftCardLayout(r, {
-    kind: n.kind,
-    title,
-    summary,
-    hasTitle: editing ? Boolean(editText.value.showTitle || String(title).trim()) : Boolean(title),
-    hasSummary: editing ? true : Boolean(summary)
-  })
-}
-function draftCardStyle(n) {
-  const l = draftCardLayout(n)
-  return {
-    '--draft-pad-y': `${l.padY}px`,
-    '--draft-pad-x': `${l.padX}px`,
-    '--draft-gap-top': `${l.gapTop}px`,
-    '--draft-gap-body': `${l.gapBody}px`,
-    '--draft-meta-font': `${l.metaFont}px`,
-    '--draft-meta-line': `${l.metaLine}px`,
-    '--draft-title-font': `${l.titleFont}px`,
-    '--draft-title-line': `${l.titleLine}px`,
-    '--draft-title-lines': l.titleLines || 2,
-    '--draft-body-font': `${l.bodyFont}px`,
-    '--draft-body-line': `${l.bodyLine}px`,
-    '--draft-body-lines': l.bodyLines,
-    '--draft-justify': l.justify || 'flex-start'
-  }
-}
-function draftIconSize(n) {
-  return Math.round(Math.max(11, Math.min(18, 13 * draftCardLayout(n).scale)))
-}
-
-/* 形状描边多边形（viewBox 0 0 100 100，preserveAspectRatio=none 拉伸铺满节点）：
- * 菱形/平行四边形顶点恰好落在连线锚点（边界中点）上，边框与连线端点贴合 */
-const SW = 1.6
-function shapePoly(n) {
-  if (n.shape === 'diamond') {
-    return [
-      [50, SW],
-      [100 - SW, 50],
-      [50, 100 - SW],
-      [SW, 50]
-    ]
-      .map((p) => p.join(','))
-      .join(' ')
-  }
-  const sk = 12
-  return [
-    [sk, SW],
-    [100 - SW, SW],
-    [100 - sk, 100 - SW],
-    [SW, 100 - SW]
-  ]
-    .map((p) => p.join(','))
-    .join(' ')
-}
 
 /* ---------- 新建与骨架模板 ---------- */
 function newNodeSize(node) {
-  const size = node.kind === 'container'
-    ? { w: SCOPE_METRICS.cardW, h: SCOPE_METRICS.collapsedH }
-    : effSize(node, cardDensity.value)
+  if (node.kind === 'container') {
+    const exp = freeExpandedSize(node)
+    return { w: exp.w, h: exp.h }
+  }
+  const size = effSize(node, cardDensity)
   return { w: size.w, h: Math.max(36, size.h) }
 }
 function newNodeFields(kind) {
@@ -2625,9 +2661,16 @@ function createPlacedNode(node, rect) {
     window.$msg?.warning('关联的章节或卷已不存在，请重新选择')
     return
   }
-  const row = work.olnodeAdd(scopeId.value, { ...node, canvasX: rect.x, canvasY: rect.y })
+  const lane = node.kind !== 'container' ? findFreeContainerAt({ x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 }) : null
+  const row = work.olnodeAdd(lane ? lane.id : scopeId.value, { ...node, canvasX: rect.x, canvasY: rect.y })
+  if (row?.kind === 'container') {
+    setExpanded(row.id, true)
+  } else if (row && lane) {
+    ensureLaneFitsChild(lane.id, row.id)
+  }
   work.selOlnodeId = row.id
   if (row.kind === 'cite') chooseCitation(row)
+  if (row.kind === 'event') beginNewEvent(row)
 }
 const placement = useOutlinePlacement({ canvasPoint: canvasPt, nodeSize: newNodeSize, snap, create: createPlacedNode })
 const { draft: placementDraft, ghost: placementGhost } = placement
@@ -2646,35 +2689,24 @@ function startPlacement(kind, fields = {}) {
   placement.start({ ...newNodeFields(kind), ...fields })
 }
 watch([scopeId, () => work.work?.id], placement.cancel, { flush: 'sync' })
-function onCanvasDoubleClick() {
-  if (!placementDraft.value && !placement.consumePlacementDoubleClick()) addNode('event')
+function onCanvasDoubleClick(event) {
+  if (!placementDraft.value && !placement.consumePlacementDoubleClick()) beginNewEvent(addNodeAt('event', canvasPt(event)))
 }
 function addNodeAt(kind, pt, fields = {}) {
-  const s = newNodeSize({ kind })
-  const spot = freeSpotFor(
-    [...visNodes.value.map((n) => rectOf(n)).filter(Boolean), ...miniItems.value.map((i) => rectOf(i.node)).filter(Boolean)],
-    s,
-    pt.x - s.w / 2,
-    pt.y - s.h / 2
-  )
-  const row = work.olnodeAdd(scopeId.value, {
+  const s = newNodeSize({ kind, ...fields })
+  const lane = kind !== 'container' ? findFreeContainerAt(pt) : null
+  const occupied = [
+    ...renderNodes.value.filter((n) => kind === 'container' || !(isFreeContainer(n) && isExpanded(n.id))).map((n) => rectOf(n)).filter(Boolean),
+  ]
+  const spot = freeSpotFor(occupied, s, pt.x - s.w / 2, pt.y - s.h / 2)
+  const row = work.olnodeAdd(lane ? lane.id : scopeId.value, {
     kind,
     title: kind === 'event' ? '新事件' : kind === 'container' ? '新容器' : '',
-    canvasX: spot.x,
-    canvasY: spot.y,
+    canvasX: Math.round(spot.x),
+    canvasY: Math.round(spot.y),
     ...fields
   })
   work.selOlnodeId = row.id
-  return row
-}
-function addNode(kind, fields = {}) {
-  const el = canvasEl.value
-  const pt = el ? { x: (el.clientWidth / 2 - tx.value) / zoom.value, y: (el.clientHeight / 2 - ty.value) / zoom.value } : { x: 120, y: 120 }
-  const row = addNodeAt(kind, pt, kind === 'note' ? { title: '新便签' } : kind === 'cite' ? { title: '' } : { ...fields })
-  if (kind === 'cite') {
-    const p = posOf(row)
-    if (p) citePick.value = { nodeId: row.id, x: p.x, y: p.y }
-  }
   return row
 }
 function onCitePick(t) {
@@ -2697,23 +2729,84 @@ function applyTemplate(t) {
   nextTick(fitView)
 }
 
-/* ---------- 断线定位 / 闪烁 ---------- */
-const brokenCycle = ref(0)
+const exportMenuOptions = [
+  { label: '导出 PNG 图片（2×）', key: 'png' },
+  { label: '导出矢量 SVG', key: 'svg' },
+  { label: '导出 PDF 文档', key: 'pdf' }
+]
+function isDarkCanvasTheme() {
+  return document.body.dataset.nsPanelTheme !== 'light'
+}
+async function onExportSelect(format) {
+  if (!renderNodes.value.length) {
+    window.$msg?.warning('当前画布暂无可导出的内容')
+    return
+  }
+  try {
+    const mapExportNode = (n, rect) => ({
+      id: n.id,
+      kind: n.kind,
+      shape: n.shape || 'process',
+      title: n.kind === 'container' ? (n.title || '容器') : cardTitleOf(n),
+      summary: n.kind === 'container'
+        ? containerSummary(n)
+        : cardSummary(n).trim(),
+      chapter: n.chapter || '',
+      status: n.kind === 'anchor' ? chapterOf(n)?.status : n.status || '',
+      mtype: n.mtype || '',
+      association: n.kind === 'event' ? chapterLabel(n) : '',
+      tags: n.tags?.slice(0, 2) || [],
+      color: n.kind === 'container' ? branchColor(n) : '',
+      expanded: n.kind === 'container' ? isExpanded(n.id) : false,
+      progress: n.kind === 'container' ? containerProgress(n) : null,
+      rect
+    })
+    const exportNodes = renderNodes.value.map(n => mapExportNode(n, rectOf(n))).filter(x => x.rect)
+    const exportEdges = edges.value.map((e) => ({
+      d: e.d,
+      dTrim: e.dTrim,
+      color: e.color,
+      dashed: e.dashed,
+      width: relEdgeWidth(e.rel),
+      arrow: e.arrow,
+      a: e.a,
+      b: e.b,
+      pts: e.pts,
+      samples: e.samples,
+      c1: e.c1,
+      c2: e.c2,
+      mid: e.mid,
+      label: e.label,
+      labelBg: e.labelBg,
+      labelLight: e.labelLight,
+      status: e.status
+    }))
+    const workTitle = work.work?.title || '大纲'
+    const layerName = scopeId.value ? (nodeById(scopeId.value)?.title || '容器') : '全书大纲'
+    const res = await exportOutlineCanvas({
+      format,
+      fileName: `${workTitle}-${layerName}`,
+      title: `${workTitle} · ${layerName}`,
+      nodes: exportNodes,
+      edges: exportEdges,
+      decor: edgeDecor.value,
+      junctions: junctionItems.value,
+      theme: { dark: isDarkCanvasTheme(), skin: 'latent', showDots: dotsVisible.value }
+    })
+    if (!res?.canceled) {
+      window.$msg?.success(`已导出 ${format.toUpperCase()} 文件`)
+    }
+  } catch (err) {
+    console.error('[outline-export]', err)
+    window.$msg?.error(`导出失败：${err?.message || err}`)
+  }
+}
 const arrowsGlyph = (a) => ({ '->': '→', '<->': '↔', '--': '—' }[a] || '→')
-const edgeStyleLabel = computed(() => (work.canvasPrefs.edgeStyle === 'ortho' ? '折线' : '曲线'))
 /* 自定义模块类型（8.8.2-G2）：mtype 循环赋值（无 → 类型1 → … → 无） */
-const mtypeColorOf = (name) => work.olTypes.find((t) => t.name === name)?.color || 'var(--text-dim)'
 function cycleMtype(n) {
   const names = work.olTypes.map((t) => t.name)
   const i = names.indexOf(n.mtype || '')
   work.olnodeSetMtype(n.id, names[(i + 1) % (names.length + 1)] || '')
-}
-function locateBroken(list) {
-  if (!list.length) return
-  const n = list[brokenCycle.value % list.length]
-  brokenCycle.value++
-  work.selOlnodeId = n.id
-  revealNode(n.id)
 }
 watch(
   () => work.canvasFocusTick,
@@ -2724,6 +2817,8 @@ watch(
 )
 /* 撤销/删除导致当前层容器失效时，回到根层，避免停在一个不存在的画布。 */
 watch(scopeId, (id) => {
+  stopContainerMotion()
+  arrangeId.value = null
   if ((work.canvasPrefs.scopeId || null) !== id) {
     work.canvasPrefs.scopeId = id
     work.saveCanvasPrefs()
@@ -2756,8 +2851,6 @@ function unbindCanvasActive() {
 onMounted(() => {
   bindCanvasActive()
   if (!ai.loaded) ai.loadSettings() // 保障入口置灰判定基于已装载的配置（幂等）
-  migrateSides()
-  ensurePlaced()
   // v0.4.2：容器内嵌 textboxes（上一实现）迁移为独立文本框子节点（可拖拽/连线/缩放）
   const legacy = live.value.filter((x) => x.kind === 'container' && (Array.isArray(x.textboxes) && x.textboxes.length))
   if (legacy.length) {
@@ -2785,12 +2878,15 @@ onActivated(() => {
   bindCanvasActive()
 })
 onDeactivated(() => {
+  stopContainerMotion()
+  arrangeId.value = null
   saveCamera()
   cancelGesture?.()
-  clearMiniTransitions()
   unbindCanvasActive()
 })
 watch(() => work.work?.id, () => {
+  stopContainerMotion()
+  arrangeId.value = null
   settingsOpen.value = false
   scopeMenuOpen.value = false
   searchOpen.value = false
@@ -2801,44 +2897,57 @@ watch(() => work.work?.id, () => {
   connecting.value=null
   flowMode.value='idle'
   drawerId.value=null
-  nextTick(() => { if (!restoreCamera(scopeId.value)) fitLayer(true) })
+  nextTick(() => {
+    if (!restoreCamera(scopeId.value)) fitLayer(true)
+  })
 })
 onBeforeUnmount(() => {
+  stopContainerMotion()
   unbindCanvasActive()
   saveCamera()
   cancelGesture?.()
-  clearMiniTransitions()
   routeCache.clear()
 })
 </script>
 
 <template>
-  <div class="om-wrap" :class="{ 'oc-compact': work.canvasPrefs.density === 'compact', 'oc-root-scope': !scopeId, 'oc-empty-scope': scopeEmpty, 'oc-background-visible': canvasOpacity < 100 }">
-
-    <div v-if="outlineWorkspace" class="draft-canvas-head">
-     <div class="draft-head-copy">
-     <div class="bookline">
-       <span>{{work.work?.title}}</span>
-       <Glyph name="chevron" :size="11"/>
-       <button type="button" :class="{ current: !scopeId }" @click="focusScope(null)">全书情节</button>
-       <template v-for="c in scopeCrumbsList.filter(x=>x.id)" :key="c.id"><Glyph name="chevron" :size="11"/><button type="button" :class="{ current: c.id === scopeId }" @click="focusScope(c.id)">{{c.title}}</button></template>
-       <div v-if="scopeMenuItems.length" class="draft-scope-switch">
-         <button ref="scopeSwitchBtn" type="button" class="draft-scope-switch-btn" aria-haspopup="menu" :aria-expanded="scopeMenuOpen" @click.stop="updateScopeMenu(!scopeMenuOpen)">切换层级 <Glyph name="chevron" :size="10"/></button>
-       </div>
-     </div>
+  <div class="om-wrap story-map" :data-linking="!!linkStart" :class="{ 'oc-root-scope': !scopeId, 'oc-empty-scope': scopeEmpty }">
+    <div v-if="outlineWorkspace" class="map-top">
+      <div class="map-island map-path">
+        <button type="button" title="故事目录" :aria-expanded="outlineWorkspace.leftVisible.value" @click="outlineWorkspace.toggle('left')">
+          <Glyph name="tree" :size="15"/><span>目录</span><small>{{ live.length }}</small>
+        </button>
+        <i class="map-rule" />
+        <button v-if="scopeId" type="button" class="map-back" title="返回上一层" aria-label="返回上一层" @click="goBack"><OIcon name="back" :size="15"/></button>
+        <button type="button" class="map-root" :class="{ current: !scopeId }" @click="focusScope(null)">全书情节</button>
+        <template v-for="c in scopeCrumbsList.filter(x=>x.id).slice(-2)" :key="c.id">
+          <Glyph name="chevron" :size="10"/>
+          <button class="map-crumb" type="button" :title="c.title" :class="{ current: c.id === scopeId }" @click="focusScope(c.id)">{{ c.title }}</button>
+        </template>
+        <button v-if="scopeMenuItems.length" ref="scopeSwitchBtn" type="button" class="draft-scope-switch-btn"
+          title="切换层级" aria-label="切换层级" aria-haspopup="menu" :aria-expanded="scopeMenuOpen" @click.stop="updateScopeMenu(!scopeMenuOpen)">
+          <Glyph name="chevron" :size="12"/>
+        </button>
+        <span v-if="!scopeId && !bookEmpty" class="map-count">{{ draftTotals.total }} 事件 · {{ draftTotals.blocks }} 容器</span>
+      </div>
      <Teleport to=".app-root">
        <div v-if="scopeMenuOpen" ref="scopeMenuEl" class="draft-scope-menu" :style="scopeMenuPosition" role="menu" aria-label="大纲层级切换" @mousedown.stop>
          <button type="button" role="menuitem" class="draft-scope-item" :class="{ active: !scopeId }" @click="pickScopeFromMenu(null)"><span>全书情节</span><small>{{ rootLayerCount }} 项</small></button>
          <button v-for="item in scopeMenuItems" :key="item.id" type="button" role="menuitem" class="draft-scope-item" :class="{ active: item.id === scopeId }" :style="{ '--depth': item.depth }" @click="pickScopeFromMenu(item.id)"><span>{{ item.title }}</span><small>{{ item.count }} 项</small></button>
        </div>
      </Teleport>
-     <h1>故事大纲</h1><p v-if="!bookEmpty" class="subtitle">{{draftTotals.total}} 个事件 · {{draftTotals.blocks}} 个容器 · {{draftTotals.done}} 个事件已完成</p>
-     </div>
-     <div class="draft-head-tools">
-       <button v-if="!scopeEmpty" type="button" class="btn light" @click="startPlacement('event')"><Glyph name="plus" :size="13"/>新建事件</button>
-       <button v-if="!scopeEmpty" type="button" class="btn" @click="tidyAll"><Glyph name="tidy" :size="13"/>整理</button>
-       <button v-if="!bookEmpty" type="button" class="btn" @click="overview"><Glyph name="expand" :size="13"/>总览</button>
-       <button ref="settingsTrigger" type="button" class="btn draft-settings-toggle" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="updateSettings(!settingsOpen)"><Glyph name="gear" :size="13"/>画布设置</button>
+      <div class="map-island map-commands">
+        <button type="button" aria-label="撤销" title="撤销 (Ctrl+Z)" :disabled="work.aiApplying || !work.olUndo.length" @click="applyCanvasHistory('undo')"><Glyph name="undo" :size="15"/></button>
+        <button type="button" aria-label="重做" title="重做 (Ctrl+Y)" :disabled="work.aiApplying || !work.olRedo.length" @click="applyCanvasHistory('redo')"><Glyph name="undo" :size="15" style="transform:scaleX(-1)"/></button>
+        <i class="map-rule"/>
+        <button v-if="!scopeEmpty" type="button" title="多选与框选" :aria-pressed="viewMulti" @click="toggleMulti"><Glyph name="container" :size="15"/><span>{{ viewMulti ? '退出多选' : '多选' }}</span></button>
+        <button v-if="!scopeEmpty" type="button" title="整理当前层" @click="tidyAll"><Glyph name="tidy" :size="15"/><span>整理</span></button>
+        <NDropdown v-if="!scopeEmpty" trigger="click" :options="exportMenuOptions" placement="bottom-end" @select="onExportSelect">
+          <button type="button" class="draft-export-toggle" title="导出画布为 PNG / SVG / PDF"><Glyph name="download" :size="15"/><span>导出</span><Glyph name="chevron" :size="10" style="transform:rotate(90deg)"/></button>
+        </NDropdown>
+        <button ref="settingsTrigger" type="button" class="draft-settings-toggle" title="画布设置" aria-label="画布设置" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="updateSettings(!settingsOpen)"><Glyph name="gear" :size="16"/></button>
+        <button v-if="!bookEmpty" type="button" title="节点详情" :aria-expanded="outlineWorkspace.rightVisible.value" @click="outlineWorkspace.toggle('right')"><OIcon name="edit" :size="15"/><span>详情</span></button>
+        <button v-if="ui.experimentalAiEnabled" type="button" title="大纲协同" @click="launchRoute()"><OIcon name="star" :size="14"/><span>大纲协同</span></button>
        <Teleport to="body">
          <section v-if="settingsOpen" ref="settingsPanel" class="latent-canvas-settings" :style="settingsPosition" role="dialog" aria-label="画布设置" tabindex="-1">
            <header><h2>画布设置</h2><button type="button" class="latent-canvas-settings-close" aria-label="关闭画布设置" @click="updateSettings(false)"><Glyph name="close" :size="16"/></button></header>
@@ -2861,27 +2970,47 @@ onBeforeUnmount(() => {
              <span>显示点阵</span>
              <button type="button" class="latent-canvas-settings-switch" role="switch" aria-label="显示点阵" :aria-checked="dotsVisible" @click="setPref('showDots', !dotsVisible)"></button>
            </div>
-         </section>
+          <div class="latent-canvas-settings-row">
+            <span>显示图例</span>
+            <button type="button" class="latent-canvas-settings-switch" role="switch" aria-label="显示图例" :aria-checked="legendVisible" @click="setPref('showLegend', !legendVisible)"></button>
+          </div>
+          <div v-if="draftTotals.blocks" class="map-bulk-fold">
+            <button type="button" @click="expandAllDeep();updateSettings(false)">展开全部</button>
+            <button type="button" @click="collapseAllDeep();updateSettings(false)">收起全部</button>
+          </div>
+          <button v-if="canCollapseLayer" class="map-collapse" type="button" @click="collapseLayer();updateSettings(false)">收起当前层容器并适应画布</button>
+        </section>
        </Teleport>
-       <div class="viewtoggle"><button type="button" class="on">画布</button><button type="button" @click="work.outlineView='text'">文本</button></div>
-     </div>
+        <div class="map-switch"><button type="button" class="on" aria-pressed="true">画布</button><button type="button" @click="work.outlineView='text'">文本</button></div>
+      </div>
     </div>
-    <template v-if="outlineWorkspace">
-     <div class="draft-create creation glass oc-module-tools"><button type="button" class="tool" :class="{chosen:!viewMulti&&!placementDraft}" aria-label="选择" title="退出放置或多选" @click="placement.cancel(); viewMulti&&toggleMulti()"><Glyph name="pointer"/><span>选择</span></button><i></i><template v-for="tool in ADD_TOOLS" :key="tool.kind"><NDropdown v-if="tool.kind==='anchor'||tool.kind==='volume'" trigger="click" :options="tool.kind==='anchor'?anchorMenuOptions:volumeMenuOptions" @select="onModuleSelect(tool.kind,$event)"><button type="button" class="tool" :title="'添加'+(tool.kind==='anchor'?'章节':tool.label)" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }"><Glyph :name="tool.kind==='anchor'?'anchor':'volume'"/><span>{{tool.kind==='anchor'?'章节':tool.label}}</span></button></NDropdown><button v-else type="button" class="tool" :title="'添加'+tool.label" :aria-pressed="placementDraft?.kind === tool.kind" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }" @click="startPlacement(tool.kind)"><Glyph :name="tool.kind==='cite'?'link':tool.kind==='textbox'?'text':tool.kind"/><span>{{tool.label}}</span></button></template></div>
-     <div class="draft-zoom zoom glass"><button type="button" class="btn" aria-label="缩小" @click="zoom=Math.max(.3,zoom-.15)">−</button><button type="button" class="draft-percent" title="恢复 100%" @click="zoom=1">{{Math.round(zoom*100)}}%</button><button type="button" class="btn" aria-label="放大" @click="zoom=Math.min(2.2,zoom+.15)">+</button><i></i><button type="button" class="btn" @click="fitView"><Glyph name="expand" :size="13"/>总览</button></div>
-     <div v-if="!scopeEmpty" class="draft-legend legend"><span><i></i>情节推进</span><span><i class="dashed"></i>关联与伏笔</span></div>
-    </template>
-
-    <div v-if="!outlineWorkspace" class="oc-workspace-head"><div><div class="oc-eyebrow">OUTLINE · 故事大纲</div><h1>{{ scopeTitle }}<small v-if="scopeId">容器内部</small></h1><p>{{ scopeMetaText }}</p></div><div class="oc-head-actions"><button type="button" @click="overview">总览</button><button type="button" @click="expandAllDeep">展开全部</button><button type="button" @click="collapseAllDeep">收起全部</button><button type="button" @click="tidyAll">整理布局</button><button type="button" @click="work.outlineView='text'">文本视图</button><TaskLauncher module="outline" /></div></div>
-    <div v-if="!outlineWorkspace || searchOpen" :class="outlineWorkspace ? 'draft-canvas-search' : 'oc-scopebar'">
-      <button v-if="!outlineWorkspace && scopeId" class="oc-back" type="button" title="返回上一级" @click="goBack"><OIcon name="back" :size="12" /> 上一级</button>
-      <nav v-if="!outlineWorkspace" class="oc-crumbs" aria-label="大纲层级">
-        <template v-for="(c, i) in scopeCrumbsList" :key="c.id || 'root'">
-          <i v-if="i">›</i>
-          <button type="button" :aria-current="c.id === scopeId ? 'page' : undefined" @click="focusScope(c.id)">{{ c.title }}</button>
-        </template>
-      </nav>
-      <span v-if="!outlineWorkspace" class="oc-scope-meta">{{ scopeMetaText }}</span>
+    <div class="map-island map-create">
+      <button type="button" :aria-pressed="!viewMulti && !placementDraft" aria-label="选择" title="选择" @click="placement.cancel(); viewMulti && toggleMulti()">
+        <Glyph name="pointer" :size="15"/><span>选择</span>
+      </button>
+      <i class="map-rule"/>
+      <template v-for="tool in ADD_TOOLS" :key="tool.kind">
+        <NDropdown v-if="tool.kind==='anchor'||tool.kind==='volume'" trigger="click" placement="top"
+          :options="tool.kind==='anchor'?anchorMenuOptions:volumeMenuOptions" @select="onModuleSelect(tool.kind,$event)">
+          <button type="button" :title="'添加'+(tool.kind==='anchor'?'章节':tool.label)" :aria-pressed="placementDraft?.kind === tool.kind">
+            <Glyph :name="tool.kind" :size="15"/><span>{{tool.kind==='anchor'?'章节':tool.label}}</span>
+          </button>
+        </NDropdown>
+        <button v-else type="button" :title="'添加'+tool.label" :aria-pressed="placementDraft?.kind === tool.kind"
+          @click="tool.kind==='container'?startContainerPlacement():startPlacement(tool.kind)">
+          <Glyph :name="tool.kind==='cite'?'link':tool.kind==='textbox'?'text':tool.kind" :size="15"/><span>{{tool.label}}</span>
+        </button>
+      </template>
+    </div>
+    <div class="map-island map-zoom">
+      <button type="button" aria-label="缩小" @click="changeZoom(zoom-.1)">−</button>
+      <button type="button" class="map-percent" title="恢复 100%" @click="changeZoom(1)">{{ Math.round(zoom*100) }}%</button>
+      <button type="button" aria-label="放大" @click="changeZoom(zoom+.1)">+</button>
+      <i class="map-rule"/>
+      <button type="button" title="适应画布" aria-label="适应画布" @click="fitView"><Glyph name="expand" :size="15"/></button>
+    </div>
+    <div v-if="legendVisible && !scopeEmpty" class="map-legend"><i/>情节推进<i class="dashed"/>关联与伏笔</div>
+    <div v-if="searchOpen" class="draft-canvas-search">
       <div class="oc-scope-tools">
         <div class="oc-search-wrap">
           <label class="oc-search">
@@ -2899,53 +3028,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <div v-if="!outlineWorkspace" class="om-toolbar oc-toolbar">
-      <div class="oc-module-tools">
-        <template v-for="tool in ADD_TOOLS" :key="tool.kind">
-          <NDropdown v-if="tool.kind === 'anchor' || tool.kind === 'volume'" trigger="click" :options="tool.kind === 'anchor' ? anchorMenuOptions : volumeMenuOptions" @select="onModuleSelect(tool.kind, $event)">
-            <button type="button" :title="'添加'+tool.label" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }"><OIcon :name="tool.icon" :size="14" />{{ tool.label }}</button>
-          </NDropdown>
-          <button v-else type="button" :title="'添加'+tool.label" :aria-pressed="placementDraft?.kind === tool.kind" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }" @click="startPlacement(tool.kind)"><OIcon :name="tool.icon" :size="14" />{{ tool.label }}</button>
-        </template>
-      </div>
-      <button class="oc-chip" type="button" :class="{on:viewMulti}" :aria-pressed="viewMulti" @click="toggleMulti">多选</button>
-      <span class="oc-count">{{ visNodes.length }} 模块 · {{ edges.length }} 连线</span>
-      <div class="oc-line-modes" aria-label="连线样式"><button type="button" :aria-pressed="work.canvasPrefs.edgeStyle !== 'ortho'" @click="setPref('edgeStyle','bezier')">流畅曲线</button><button type="button" :aria-pressed="work.canvasPrefs.edgeStyle === 'ortho'" @click="setPref('edgeStyle','ortho')">圆角折线</button></div>
-      <NPopover trigger="click" :show-arrow="false">
-        <template #trigger>
-          <span class="oc-chip" title="画布设置：连线粗细等"><OIcon name="gear" :size="12" /> 设置</span>
-        </template>
-        <div class="oc-settings"><div class="oc-settings-options"><button type="button" class="oc-chip" :class="{on:work.canvasPrefs.snap}" @click="setPref('snap',!work.canvasPrefs.snap)">网格吸附</button><button class="oc-chip" type="button" @click="setPref('density',work.canvasPrefs.density==='compact'?'detail':'compact')">{{ work.canvasPrefs.density==='compact'?'切换详细卡片':'切换紧凑卡片' }}</button><button v-if="work.olBroken.tails.length" class="oc-chip" type="button" @click="locateBroken(work.olBroken.tails)">烂尾 {{ work.olBroken.tails.length }}</button><button v-if="work.olBroken.missing.length" class="oc-chip" type="button" @click="locateBroken(work.olBroken.missing)">缺铺垫 {{ work.olBroken.missing.length }}</button></div>
-          <div class="oc-settings-row">
-            <span class="oc-settings-label">画布透明度</span>
-            <NSlider v-model:value="canvasOpacityModel" :min="0" :max="100" :step="1" style="width: 150px" />
-            <span class="oc-settings-val">{{ canvasOpacity }}%</span>
-          </div>
-          <div class="oc-settings-row">
-            <span class="oc-settings-label">连线粗细</span>
-            <NSlider v-model:value="edgeWidthModel" :min="0.8" :max="5" :step="0.2" style="width: 150px" />
-            <span class="oc-settings-val">{{ (work.canvasPrefs.edgeWidth || 1.6).toFixed(1) }}px</span>
-          </div>
-          <div class="oc-settings-row">
-            <span class="oc-settings-label">箭头大小</span>
-            <NSlider v-model:value="arrowSizeModel" :min="0.5" :max="3" :step="0.1" style="width: 150px" />
-            <span class="oc-settings-val">{{ (work.canvasPrefs.arrowSize || 1).toFixed(1) }}×</span>
-          </div>
-          <div class="oc-settings-tip">画布透明度只影响底色与点阵，模块和连线保持不透明；线型与箭头方向在连线编辑浮层中按条设置。</div>
-        </div>
-      </NPopover>
-      <button class="om-btn" title="撤销 (Ctrl+Z)" @click="work.olnodeUndo()">↶</button>
-      <button class="om-btn" title="重做 (Ctrl+Y)" @click="work.olnodeRedo()">↷</button>
-      <div class="oc-zoom-controls"><button class="om-btn" title="缩小" @click="zoom = Math.max(0.3, zoom - 0.15)"><OIcon name="minus" :size="13" /></button>
-      <button class="oc-zoom" title="恢复 100% 缩放" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
-      <button class="om-btn" title="放大" @click="zoom = Math.min(2.2, zoom + 0.15)"><OIcon name="plus" :size="13" /></button>
-      <button class="om-btn text" title="适应当前层" @click="fitView">适应</button></div>
-    </div>
-
     <div v-if="outlineWorkspace&&(scopedRelations.external.in.size||scopedRelations.external.out.size)" class="draft-cross-lanes" aria-label="跨层故事关系">
       <template v-for="[direction,label] in [['in','前接'],['out','后续']]" :key="direction"><button v-for="id in [...scopedRelations.external[direction]]" :key="direction+id" type="button" @click="revealNode(id)"><small>{{label}}</small><span>{{nodeById(id)?labelOf(nodeById(id)):'外部情节'}}</span><Glyph name="chevron" :size="11"/></button></template>
     </div>
-    <div ref="canvasEl" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="placement.onCanvasMouseDown" @mousedown="onPanStart" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
+    <div ref="canvasEl" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="stopContainerMotion(); placement.onCanvasMouseDown($event)" @mousedown="beginPanOrSelect" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
+      <div v-if="dropMessage" class="oc-drop-message" role="status">{{ dropMessage }}</div>
       <div
         v-if="placementDraft"
         class="oc-placement-surface"
@@ -2960,7 +3047,9 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="!outlineWorkspace" class="oc-canvas-surface" :style="{ opacity: canvasOpacity / 100 }" aria-hidden="true"></div>
       <div v-else-if="dotsVisible" class="draft-canvas-dots" :style="dotGridStyle" aria-hidden="true"></div>
-      <div class="om-inner" :style="innerStyle">
+      <div class="om-inner" :data-level="zoomDetail.level" :class="{ 'oc-condensed': zoomDetail.condensed, 'oc-zoomed-out': zoom < .55 }"
+           :style="[innerStyle, { '--oc-digest-title': zoomDetail.titleSize + 'px', '--oc-digest-meta': zoomDetail.metaSize + 'px', '--oc-hit': 24 / zoom + 'px' }]">
+        <div v-if="marquee" class="oc-marquee" aria-hidden="true" :style="{ left: marquee.x+'px', top: marquee.y+'px', width: marquee.w+'px', height: marquee.h+'px' }"></div>
         <OutlinePlacementGhost
           v-if="placementGhost"
           :kind="placementGhost.node.kind"
@@ -2968,7 +3057,6 @@ onBeforeUnmount(() => {
           :icon="placementTool?.icon"
           :title="placementGhost.node.title"
           :rect="placementGhost.rect"
-          :paper="paperFor(placementGhost.node)"
         />
         <svg
           class="om-edges oc-edges"
@@ -2983,7 +3071,7 @@ onBeforeUnmount(() => {
             <circle v-if="e.projectedTo" :cx="e.b.x" :cy="e.b.y" r="2.8" fill="var(--bg-panel, #fffef9)" :stroke="e.color" stroke-width="1.2" />
             <circle v-if="e.projectedFrom" :cx="e.a.x" :cy="e.a.y" r="2.4" fill="var(--bg-panel, #fffef9)" :stroke="e.color" stroke-width="1.1" />
             <path class="oc-edge-hit" :d="e.d" vector-effect="non-scaling-stroke" :data-edge-key="e.key" :data-owner="e.ownerId || ''" :data-rel="e.rel?.id || ''" @mouseenter="hoveredEdgeKey = e.key" @mousemove="onEdgeHoverMove($event, e)" @mouseleave="onEdgeHoverLeave($event, e)" @mousedown.stop="startEdgeShape($event, e)" @dblclick.stop="onEdgeDbl(e)" @contextmenu.prevent.stop="openEdgeCtxFromEvent($event, e)">
-              <title>{{ e.group ? `合并关系 · ${e.relations.length} 条真实连线` : e.status === 'blocked' ? '路径受阻 · 请移动模块或调整路径' : '单击选中 · 悬停「＋」拖出分支 · 双击编辑' }}</title>
+              <title>{{ e.group ? e.summary : e.status === 'blocked' ? '路径受阻 · 请移动模块或调整路径' : '单击选中 · 悬停「＋」拖出分支 · 双击编辑' }}</title>
             </path>
           </g>
           <polygon v-for="(h, i) in edgeDecor.heads" :key="'a' + i" :points="h" :fill="edgeDecor.fills[i]" />
@@ -3010,442 +3098,110 @@ onBeforeUnmount(() => {
             <circle v-for="end in ['source', 'target']" :key="end" class="oc-endpoint" :data-end="end" :cx="end === 'source' ? selectedEdge.a.x : selectedEdge.b.x" :cy="end === 'source' ? selectedEdge.a.y : selectedEdge.b.y" :r="5 / zoom" vector-effect="non-scaling-stroke" @mousedown.stop="startReconnect($event, selectedEdge, end)"><title>拖动以重连{{ end === 'source' ? '起点' : '终点' }}</title></circle>
             <circle v-for="h in routeHandles" :key="h.key" class="oc-route-handle" :class="{ horizontal: h.horizontal, curve: h.curve }" :cx="h.point.x" :cy="h.point.y" :r="4 / zoom" vector-effect="non-scaling-stroke" @mousedown.stop="startRouteAdjust($event, h)"><title>{{ h.curve ? '拖动调整曲线路径' : '沿垂直方向拖动线段' }}</title></circle>
           </g>
+          <line
+            v-for="(g, i) in laneSnapGuides"
+            :key="'sg-' + i"
+            class="oc-lane-snap-guide"
+            :x1="g.orientation === 'v' ? g.pos : g.from"
+            :y1="g.orientation === 'v' ? g.from : g.pos"
+            :x2="g.orientation === 'v' ? g.pos : g.to"
+            :y2="g.orientation === 'v' ? g.to : g.pos"
+            vector-effect="non-scaling-stroke"
+          />
         </svg>
 
-        <!-- 容器 / 节点层 -->
+        <!-- 容器 / 节点层（含自由泳道容器及其内部完整子节点） -->
         <div
-          v-for="n in visNodes"
+          v-for="n in renderNodes"
           :key="n.id"
           class="oc-node"
           :data-node-id="n.id"
-          :class="['oc-' + n.kind, 'sh-' + (n.shape || 'process'), { node:!!outlineWorkspace && !['container','textbox'].includes(n.kind), event:!!outlineWorkspace && n.kind==='event', note:!!outlineWorkspace && n.kind==='note', cite:!!outlineWorkspace && n.kind==='cite', anchor:!!outlineWorkspace && n.kind==='anchor', selected:!!outlineWorkspace && work.selOlnodeId===n.id, sel: work.selOlnodeId === n.id, flash: flashIds.has(n.id), pinned: n.pin, resizing: resizing === n.id, 'oc-small-card': n.kind !== 'container' && (rectOf(n)?.h ?? Infinity) < 92, 'resize-smooth': resizeSmooth && resizing === n.id, editing: editText && editText.id === n.id, 'drop-target': miniDrag && miniDrag.moved && miniDrag.targetId === n.id }]"
+          :class="['oc-' + n.kind, {
+            'oc-container-open': isFreeContainer(n) && isExpanded(n.id),
+            'oc-lane-drop-in': nodeDrag?.targetLaneId === n.id,
+            'oc-lane-drop-out': nodeDrag?.detachingLaneId === n.id,
+            'map-moving': dragPos.has(n.id), 'map-small': rectOf(n)?.h < 70,
+            sel: work.selOlnodeId === n.id, flash: flashIds.has(n.id),
+            pinned: n.pin, resizing: resizing === n.id, editing: editText?.id === n.id
+          }]"
           :style="nodeStyle(n)"
           :data-outline-citation="n.kind === 'cite' && n.refId ? '' : null"
           :data-dl-target="n.kind === 'cite' && n.refId ? n.refId : null"
           :data-dl-title="n.kind === 'cite' ? labelOf(n) : null"
           @mousedown="onNodeDown($event, n)"
           @dblclick.stop="onDblNode(n, $event)"
-          @click.stop="n.kind === 'cite' && !viewMulti && selectMini(n)"
+          @click.stop
           @contextmenu.prevent="onNodeCtx($event, n)"
         >
           <template v-if="n.kind === 'container'">
-            <button class="oc-inline-toggle" type="button" :aria-expanded="isExpanded(n.id)" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @dblclick.stop @click.stop="toggleInline(n.id)">{{ isExpanded(n.id) ? '折叠 −' : '展开 ＋' }}</button>
-            <div class="oc-cmeta"><span class="oc-container-kind">容器</span>
-              <span class="oc-cchapter">{{ n.chapter || '故事片段' }}</span>
-              <span v-if="containerProgress(n).blocks">{{ containerProgress(n).blocks }} 个子容器</span>
+            <div class="section-head">
+              <i class="section-dot" />
+              <input v-if="editText?.id===n.id && isExpanded(n.id)" v-model="editText.title" class="oc-inplace-ctitle"
+                placeholder="容器名称" maxlength="60" @mousedown.stop @dblclick.stop
+                @keydown.enter.prevent="!$event.isComposing && commitInline()" @keydown.esc.stop.prevent="cancelInline" @blur="commitInline"/>
+              <strong v-else-if="isExpanded(n.id)" class="section-name" :title="n.title">{{ n.title || '容器' }}</strong>
+              <Glyph v-else name="container" :size="14"/>
+              <small class="section-count">{{containerProgress(n).done}}/{{containerProgress(n).total}}</small>
+              <span v-if="nodeDrag?.targetLaneId===n.id" class="section-drop">松手加入容器</span>
+              <span v-else-if="nodeDrag?.detachingLaneId===n.id" class="section-drop">移出容器</span>
+              <div v-else class="section-actions" @mousedown.stop @dblclick.stop>
+                <button type="button" :title="isExpanded(n.id)?'收起容器':'展开容器'" :aria-expanded="isExpanded(n.id)" @click.stop="toggleInline(n.id)"><Glyph name="chevron" :size="14"/></button>
+                <button v-if="isExpanded(n.id)" type="button" title="贴合内容" @click.stop="fitContainerToChildren(n.id)"><Glyph name="expand" :size="13"/></button>
+                <button type="button" title="进入子画布" @click.stop="focusScope(n.id)"><Glyph name="arrow" :size="15" style="transform:rotate(-45deg)"/></button>
+                <button v-if="isExpanded(n.id)" type="button" title="更多" @click.stop="onNodeCtx($event,n)">⋯</button>
+              </div>
             </div>
-            <div class="oc-chead" @focusout="editText && editText.id === n.id && onEditFocusOut($event, n.id)">
-              <button class="oc-caret" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @dblclick.stop @click.stop="toggleInline(n.id)"><OIcon :name="isExpanded(n.id) ? 'caret-down' : 'caret-right'" :size="11" /></button>
-              <input
-                v-if="editText && editText.id === n.id"
-                v-model="editText.title"
-                class="oc-ctitle oc-inplace-ctitle"
-                type="text"
-                maxlength="60"
-                placeholder="容器名称"
-                spellcheck="false"
-                @mousedown.stop
-                @dblclick.stop
-                @keydown.enter.prevent="focusInlineField(n.id, 'body')"
-                @keydown.ctrl.enter.prevent="commitInline"
-                @keydown.meta.enter.prevent="commitInline"
-                @keydown.esc.stop.prevent="cancelInline"
-              />
-              <span v-else class="oc-ctitle">{{ n.title || '容器' }}</span>
+            <div v-if="isExpanded(n.id)" class="oc-cbody" @contextmenu.prevent.stop="onLaneBodyCtx($event,n)">
+              <span v-if="!kidsOf(n).length">拖入卡片，或双击此处新建事件</span>
             </div>
-            <div v-if="editText && editText.id === n.id" class="oc-csummary oc-csummary-editing" @mousedown.stop @dblclick.stop @focusout="onEditFocusOut($event, n.id)">
-              <textarea
-                v-model="editText.text"
-                class="oc-inplace-csummary"
-                placeholder="这一段情节的一句话摘要…"
-                spellcheck="false"
-                @wheel="onInlineWheel"
-                @keydown.ctrl.enter.prevent="commitInline"
-                @keydown.meta.enter.prevent="commitInline"
-                @keydown.esc.stop.prevent="cancelInline"
-              ></textarea>
-            </div>
-            <p v-else class="oc-csummary">{{ containerSummary(n) }}</p>
-            <div class="oc-cprogress">
-              <span class="oc-state-dot" :style="{ '--state-color': containerProgress(n).complete ? '#78977b' : containerProgress(n).done ? '#b29a65' : '#b8bfa9' }" />
-              <span>{{ containerProgress(n).complete ? '已完成' : containerProgress(n).done ? '进行中' : '待展开' }}</span>
-              <div class="bar"><i :style="{ width: containerProgress(n).pct + '%' }" /></div>
-              <span class="done">{{ containerProgress(n).total ? containerProgress(n).done + ' / ' + containerProgress(n).total : '待添加事件' }}</span>
-            </div>
-            <div class="oc-cfoot">
-              <button class="enter" type="button" @dblclick.stop @click.stop="focusScope(n.id)">进入容器 ↗</button>
-              <button class="inspect" type="button" @dblclick.stop @click.stop="drawerId = n.id">设置</button>
+            <div v-else-if="editText?.id!==n.id" class="section-digest">
+              <strong>{{ n.title || '容器' }}</strong>
+              <p class="oc-csummary">{{ containerSummary(n) }}</p>
+              <div><i :style="{width:containerProgress(n).pct+'%'}"/></div>
             </div>
           </template>
-          <template v-else>
-            <span v-if="paperFor(n)" class="oc-paper" :class="paperClass(n)" :style="paperFor(n)" aria-hidden="true" />
-            <!-- 菱形/平行四边形：SVG 描边代替 clip-path（clip 会裁掉边框、锚点与手柄） -->
-            <svg v-if="n.kind === 'event' && (n.shape === 'diamond' || n.shape === 'para')" class="oc-shape" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-              <polygon :points="shapePoly(n)" />
-            </svg>
-            <span v-if="n.kind === 'anchor' && chapterOf(n)" class="ol-dot" :data-s="chapterOf(n).status" :title="STATUS_LABEL[chapterOf(n).status]" />
-            <OutlineCardText
-              v-if="['cite', 'volume', 'event'].includes(n.kind)"
-              :kind="n.kind"
-              :shape="n.shape"
-              :rect="rectOf(n)"
-              :title="cardTitleOf(n)"
-              :summary="n.kind === 'volume' ? subOf(n) : plainText(n).trim() || (n.kind === 'cite' ? subOf(n) : '')"
-              :status="n.kind === 'event' ? statusLabel(n) : ''"
-              :status-color="n.kind === 'event' ? statusColor(n) : ''"
-              :taggable="n.kind === 'event'"
-              :tags="n.kind === 'event' ? nodeTagBadges(n) : []"
-              :subtype="n.mtype"
-              :association="n.kind === 'event' ? chapterLabel(n) || '未关联章节' : ''"
-              :relation-count="n.kind === 'event' ? relsFor(n).length : 0"
-              :needs-target="n.kind === 'cite' && !n.refId"
-              :editing="Boolean(editText && editText.id === n.id)"
-              :edit-title="editText && editText.id === n.id ? editText.title : ''"
-              :edit-body="editText && editText.id === n.id ? editText.text : ''"
-              :show-edit-title="Boolean(editText && editText.id === n.id && editText.showTitle)"
-              :allow-add-title="n.kind === 'event' || n.kind === 'cite'"
-              :edit-focus="editText && editText.id === n.id ? editText.focus : 'body'"
-              @update:edit-title="editText && editText.id === n.id && (editText.title = $event)"
-              @update:edit-body="editText && editText.id === n.id && (editText.text = $event)"
-              @add-edit-title="revealInlineTitle"
-              @commit-edit="commitInline"
-              @cancel-edit="cancelInline"
-              @edit-focusout="onEditFocusOut($event, n.id)"
-              @choose-target="chooseCitation(n)"
-              @open-tags="openTagPopover(n, $event)"
-            >
-              <template #actions>
-                <button class="gv-more" title="模块操作（与右键菜单相同）" aria-label="模块操作" @mousedown.stop.prevent @dblclick.stop @click.stop="onNodeCtx($event, n)">⋯</button>
+          <template v-else-if="editText?.id!==n.id">
+            <div class="map-card-content" :title="labelOf(n)">
+              <div v-if="n.kind!=='textbox'" class="map-meta">
+                <span v-if="n.kind==='event'" class="role-name">{{ SHAPE_LABEL[n.shape] || '普通' }}</span>
+                <template v-else>
+                  <Glyph :name="n.kind==='cite'?'link':n.kind" :size="13"/>
+                  <span>{{ n.kind === 'cite' && n.refId ? subOf(n) : KIND_META[n.kind]?.label }}</span>
+                </template>
+                <i v-if="n.kind==='event' || n.kind==='anchor'" class="map-status"
+                  :title="n.kind==='anchor'?subOf(n):statusLabel(n)" :style="{background:statusColor(n.kind==='anchor'?chapterOf(n):n)}"/>
+                <small v-if="n.kind==='event'">{{ chapterLabel(n) || n.mtype || (n.outlineNature==='written'?'已写':'') }}</small>
+                <small v-else-if="n.kind==='anchor'">{{ STATUS_LABEL[chapterOf(n)?.status] }}</small>
+                <OIcon v-if="n.pin" name="pin" :size="11"/>
+              </div>
+              <button v-if="n.kind==='cite' && !n.refId" type="button" class="map-cite" @click.stop="chooseCitation(n)">选择引用目标</button>
+              <template v-else-if="n.kind!=='textbox'">
+                <strong v-if="cardTitleOf(n) || zoomDetail.level==='overview'" class="map-title oc-fit-title">{{ digestTitle(n) }}</strong>
+                <p v-if="n.kind!=='anchor' && cardSummary(n)" class="map-summary oc-fit-summary">{{ cardSummary(n) }}</p>
               </template>
-            </OutlineCardText>
-            <div v-else-if="outlineWorkspace && n.kind!=='textbox'" class="draft-card-body" :class="{ 'is-body-only': !(editText && editText.id === n.id ? editText.showTitle : cardTitleOf(n)) }" :style="draftCardStyle(n)">
-              <div class="node-meta">
-                <span><Glyph :name="n.kind==='cite'?'link':n.kind" :size="draftIconSize(n)"/>{{({event:'事件',note:'便签',cite:'引用',anchor:'章节',volume:'卷'})[n.kind]||'模块'}}<em v-if="n.mtype"> / {{n.mtype}}</em></span>
-                <div v-if="n.kind === 'note'" class="draft-card-tags">
-                  <button
-                    v-if="nodeTagBadges(n).length"
-                    type="button"
-                    class="oc-card-tags"
-                    :title="nodeTagBadges(n).map((t) => t.name).join(' · ') + '（点击编辑标签）'"
-                    @mousedown.stop
-                    @dblclick.stop
-                    @click.stop="openTagPopover(n, $event)"
-                  >
-                    <span v-for="t in nodeTagBadges(n).slice(0, 2)" :key="t.name" class="oc-card-tag" :style="tagPillStyle(t)">{{ t.name }}</span>
-                    <span v-if="nodeTagBadges(n).length > 2" class="oc-card-tag-more">+{{ nodeTagBadges(n).length - 2 }}</span>
-                  </button>
-                  <button
-                    v-else
-                    type="button"
-                    class="oc-card-tag-add"
-                    title="添加自定义标签"
-                    @mousedown.stop
-                    @dblclick.stop
-                    @click.stop="openTagPopover(n, $event)"
-                  >+ 标签</button>
-                </div>
+              <p v-else class="map-annotation">{{ plainText(n) || n.title || '双击输入文字' }}</p>
+              <div v-if="n.kind==='event' && (n.tags?.length || relationCounts.get(n.id))" class="map-card-foot">
+                <span v-for="tag in nodeTagBadges(n).slice(0,2)" :key="tag.name" :style="{'--tag-color':tag.color}">{{ tag.name }}</span>
+                <small v-if="relationCounts.get(n.id)"><Glyph name="link" :size="11"/>{{relationCounts.get(n.id)}}</small>
               </div>
-              <div
-                v-if="editText && editText.id === n.id"
-                class="draft-card-main draft-card-editing"
-                @mousedown.stop
-                @dblclick.stop
-                @focusout="onEditFocusOut($event, n.id)"
-              >
-                <input
-                  v-if="editText.showTitle"
-                  v-model="editText.title"
-                  class="oc-inplace-title draft-inplace-title"
-                  type="text"
-                  placeholder="标题（留空隐藏）"
-                  spellcheck="false"
-                  @keydown.enter.prevent="focusInlineField(n.id, 'body')"
-                  @keydown.ctrl.enter.prevent="commitInline"
-                  @keydown.meta.enter.prevent="commitInline"
-                  @keydown.esc.stop.prevent="cancelInline"
-                />
-                <button
-                  v-else
-                  type="button"
-                  class="oc-inplace-add-title"
-                  tabindex="-1"
-                  title="为此卡片添加标题"
-                  @mousedown.prevent
-                  @click.stop="revealInlineTitle"
-                >+ 添加标题</button>
-                <textarea
-                  v-model="editText.text"
-                  class="oc-inplace-body draft-inplace-body"
-                  :class="{ 'is-body-only': !editText.showTitle }"
-                  placeholder="输入便签内容…"
-                  spellcheck="false"
-                  @wheel="onInlineWheel"
-                  @keydown.ctrl.enter.prevent="commitInline"
-                  @keydown.meta.enter.prevent="commitInline"
-                  @keydown.esc.stop.prevent="cancelInline"
-                ></textarea>
-              </div>
-              <div v-else class="draft-card-main">
-                <h3 v-if="cardTitleOf(n)">{{ cardTitleOf(n) }}</h3>
-                <p v-if="plainText(n).trim() || (n.kind !== 'note' && subOf(n))">{{ plainText(n).trim() || subOf(n) }}</p>
-                <p v-else-if="!cardTitleOf(n)" class="draft-card-empty">{{ n.kind === 'note' ? '（空便签）' : '（空模块）' }}</p>
-              </div>
-            </div>
-            <div v-else class="oc-body" :class="{ 'oc-textbody': n.kind === 'textbox' }">
-              <div v-if="n.kind !== 'textbox' && showCardChrome(n)" class="oc-kicker">
-                <span>{{ KIND_LABEL_DESIGN[n.kind] || '模块' }}</span>
-                <span v-if="n.kind === 'event'" class="oc-index">{{ nodeIndexLabel(n) }}</span>
-                <button class="gv-more" title="模块操作（与右键菜单相同）" @mousedown.stop.prevent @dblclick.stop @click.stop="onNodeCtx($event, n)">⋯</button>
-              </div>
-              <template v-if="editText && editText.id === n.id">
-                <textarea
-                  v-model="editText.text"
-                  class="oc-inplace-body oc-inplace-textbox"
-                  placeholder="输入文本内容…"
-                  spellcheck="false"
-                  @mousedown.stop
-                  @dblclick.stop
-                  @wheel="onInlineWheel"
-                  @focusout="onEditFocusOut($event, n.id)"
-                  @keydown.ctrl.enter.prevent="commitInline"
-                  @keydown.meta.enter.prevent="commitInline"
-                  @keydown.esc.stop.prevent="cancelInline"
-                ></textarea>
-              </template>
-              <template v-else>
-                <div class="oc-label">{{ labelOf(n) }}</div>
-                <div v-if="showFullText(n)" class="oc-fulltext">{{ plainText(n) }}</div>
-                <div v-else class="om-sub">{{ plainText(n).split('\n')[0].slice(0, 40) || subOf(n) || '&nbsp;' }}</div>
-                <span v-if="!showFullText(n) && n.mtype && cardDensity !== 'compact'" class="om-mtype" :style="{ color: mtypeColorOf(n.mtype), borderColor: mtypeColorOf(n.mtype) }">{{ n.mtype }}</span>
-                <div v-if="n.kind === 'event' && showCardChrome(n)" class="oc-status-text oc-foot-status">
-                  <i class="oc-state-dot" :style="{ '--state-color': statusColor(n) }" />
-                  {{ statusLabel(n) }}
-                </div>
-              </template>
             </div>
           </template>
+          <div v-if="editText?.id===n.id && !(isFreeContainer(n) && isExpanded(n.id))" class="map-edit"
+              @focusout="onEditFocusOut($event,n.id)" @mousedown.stop @dblclick.stop @wheel.stop
+              @keydown.ctrl.enter.prevent="!$event.isComposing && commitInline()" @keydown.meta.enter.prevent="commitInline" @keydown.esc.stop.prevent="cancelInline">
+            <input v-if="n.kind!=='textbox'" class="oc-inplace-title" v-model="editText.title" placeholder="标题"
+              @keydown.enter.exact.prevent="!$event.isComposing && focusInlineField(n.id, 'body')"/>
+            <textarea class="oc-inplace-body" v-model="editText.text" :placeholder="n.kind==='textbox'?'输入文字':'一句话摘要'"></textarea>
+          </div>
           <button v-if="viewMulti && n.parentId === scopeId" class="oc-pick-toggle" :class="{ on: picked.has(n.id) }" type="button" title="选择此模块" @mousedown.stop @click.stop="togglePick(n.id)">{{ picked.has(n.id) ? '✓' : '+' }}</button>
 
-          <span v-for="sd in ['top', 'right', 'bottom', 'left']" :key="sd" class="oc-apt" :class="{ 'snap-target': connecting?.candidate?.nodeId === n.id && connecting?.candidate?.side === sd }" :style="n.shape === 'para' && (sd === 'left' || sd === 'right') ? { [sd]: 'calc(6.8% - 4.5px)' } : null" :data-side="sd" :title="'拖到目标模块或连接点建立连线'" @mousedown="startConnect($event, n)" />
-          <span class="oc-rs" data-dir="e" title="拖拽调整宽度" @mousedown="startResize($event, n, 'e')" />
-          <span class="oc-rs" data-dir="w" title="拖拽调整宽度" @mousedown="startResize($event, n, 'w')" />
-          <span class="oc-rs" data-dir="s" title="拖拽调整高度" @mousedown="startResize($event, n, 's')" />
-          <span class="oc-rs" data-dir="n" title="拖拽调整高度" @mousedown="startResize($event, n, 'n')" />
-          <span class="oc-rs oc-rs-corner" data-dir="se" title="拖拽调整大小" @mousedown="startResize($event, n, 'se')" />
-          <span class="oc-rs oc-rs-corner" data-dir="sw" title="拖拽调整大小" @mousedown="startResize($event, n, 'sw')" />
-          <span class="oc-rs oc-rs-corner" data-dir="ne" title="拖拽调整大小" @mousedown="startResize($event, n, 'ne')" />
-          <span class="oc-rs oc-rs-corner" data-dir="nw" title="拖拽调整大小" @mousedown="startResize($event, n, 'nw')" />
-        </div>
-
-        <!-- 就地展开的迷你卡：按顶层容器分组，内容区可滚动；连线矩形随 scrollOffsets 位移 -->
-        <div
-          v-for="group in renderMiniGroups"
-          :key="'mini-scroll-' + group.id"
-          class="oc-mini-scroll"
-          :class="{ 'oc-mini-entering': group.entering, 'oc-mini-leaving': group.leaving }"
-          :style="miniScrollStyle(group)"
-          :data-mini-scroll="group.id"
-          :ref="(el) => setMiniScrollEl(group.id, el)"
-          @scroll="onMiniScroll(group.id, $event)"
-          @mousedown.stop
-          @click.stop
-          @wheel.stop
-        >
-          <div class="oc-mini-content" :style="{ height: group.contentH + 'px' }">
-            <div
-              v-for="(item, idx) in group.items"
-              :key="'mini-' + item.node.id"
-              class="oc-mini"
-              :class="[
-                'oc-mini-' + item.node.kind,
-                'sh-' + (item.node.shape || 'process'),
-                {
-                  sel: work.selOlnodeId === item.node.id,
-                  flash: flashIds.has(item.node.id),
-                  editing: editText && editText.id === item.node.id,
-                  'oc-mini-event': item.node.kind === 'event',
-                  'oc-mini-container': item.node.kind === 'container',
-                  dragging: miniDrag && miniDrag.moved && miniDrag.id === item.node.id,
-                  'drop-target': miniDrag && miniDrag.moved && miniDrag.targetId === item.node.id
-                }
-              ]"
-              :style="miniStyle(item, group, idx)"
-              :data-node-id="item.node.id"
-              :data-mini-id="item.node.id"
-              :data-outline-citation="item.node.kind === 'cite' && item.node.refId ? '' : null"
-              :data-dl-target="item.node.kind === 'cite' && item.node.refId ? item.node.refId : null"
-              :data-dl-title="item.node.kind === 'cite' ? labelOf(item.node) : null"
-              @mousedown="onMiniDown($event, item)"
-              @click.stop="selectMini(item.node)"
-              @dblclick.stop="onMiniDbl(item, $event)"
-              @contextmenu.prevent="onNodeCtx($event, item.node)"
-            >
-              <span v-if="paperFor(item.node)" class="oc-paper" :class="paperClass(item.node)" :style="paperFor(item.node)" aria-hidden="true" />
-              <div class="oc-mini-content" :class="{ 'oc-mini-fitted': ['cite', 'volume', 'event'].includes(item.node.kind) }">
-                <div v-if="!['cite', 'volume', 'event'].includes(item.node.kind)" class="oc-mini-top">
-                  <span class="oc-mini-kind">{{ KIND_LABEL_DESIGN[item.node.kind] || '模块' }}</span>
-                  <div v-if="item.node.kind === 'note'" class="draft-card-tags">
-                    <button
-                      v-if="nodeTagBadges(item.node).length"
-                      type="button"
-                      class="oc-card-tags"
-                      :title="nodeTagBadges(item.node).map((t) => t.name).join(' · ') + '（点击编辑标签）'"
-                      @mousedown.stop
-                      @dblclick.stop
-                      @click.stop="openTagPopover(item.node, $event)"
-                    >
-                      <span v-for="t in nodeTagBadges(item.node).slice(0, 2)" :key="t.name" class="oc-card-tag" :style="tagPillStyle(t)">{{ t.name }}</span>
-                      <span v-if="nodeTagBadges(item.node).length > 2" class="oc-card-tag-more">+{{ nodeTagBadges(item.node).length - 2 }}</span>
-                    </button>
-                    <button
-                      v-else
-                      type="button"
-                      class="oc-card-tag-add"
-                      title="添加自定义标签"
-                      @mousedown.stop
-                      @dblclick.stop
-                      @click.stop="openTagPopover(item.node, $event)"
-                    >+ 标签</button>
-                  </div>
-                  <span v-else-if="item.node.kind === 'container'" class="oc-mini-state">
-                    {{ `${containerProgress(item.node).done}/${containerProgress(item.node).total}` }}
-                  </span>
-                </div>
-                <template v-if="item.node.kind === 'container'">
-                  <template v-if="editText && editText.id === item.node.id">
-                    <div class="oc-mini-edit-stack" @mousedown.stop @dblclick.stop @focusout="onEditFocusOut($event, item.node.id)">
-                      <input
-                        v-model="editText.title"
-                        class="oc-inplace-title oc-mini-inplace-title"
-                        type="text"
-                        placeholder="容器名称"
-                        spellcheck="false"
-                        @keydown.enter.prevent="focusInlineField(item.node.id, 'body')"
-                        @keydown.ctrl.enter.prevent="commitInline"
-                        @keydown.meta.enter.prevent="commitInline"
-                        @keydown.esc.stop.prevent="cancelInline"
-                      />
-                      <textarea
-                        v-model="editText.text"
-                        class="oc-inplace-body oc-mini-inplace-body"
-                        placeholder="容器摘要…"
-                        spellcheck="false"
-                        @wheel="onInlineWheel"
-                        @keydown.ctrl.enter.prevent="commitInline"
-                        @keydown.meta.enter.prevent="commitInline"
-                        @keydown.esc.stop.prevent="cancelInline"
-                      ></textarea>
-                    </div>
-                  </template>
-                  <template v-else>
-                    <h3 class="oc-mini-title">{{ item.node.title || '容器' }}</h3>
-                    <p class="oc-mini-body">{{ containerSummary(item.node) }}</p>
-                  </template>
-                  <div class="oc-mini-actions">
-                    <button class="enter" type="button" @dblclick.stop @click.stop="focusScope(item.node.id)">进入 ↗</button>
-                    <button type="button" @dblclick.stop @click.stop="toggleInline(item.node.id)">{{ isExpanded(item.node.id) ? '收起' : '展开' }}</button>
-                    <button class="more" type="button" @dblclick.stop @click.stop="drawerId = item.node.id">设置</button>
-                  </div>
-                </template>
-                <template v-else>
-                  <OutlineCardText
-                    v-if="['cite', 'volume', 'event'].includes(item.node.kind)"
-                    :kind="item.node.kind"
-                    :shape="item.node.shape"
-                    :rect="item.rect"
-                    :title="cardTitleOf(item.node)"
-                    :summary="item.node.kind === 'volume' ? subOf(item.node) : plainText(item.node).trim() || (item.node.kind === 'cite' ? subOf(item.node) : '')"
-                    :status="item.node.kind === 'event' ? statusLabel(item.node) : ''"
-                    :status-color="item.node.kind === 'event' ? statusColor(item.node) : ''"
-                    :taggable="item.node.kind === 'event'"
-                    :tags="item.node.kind === 'event' ? nodeTagBadges(item.node) : []"
-                    :subtype="item.node.mtype"
-                    :association="item.node.kind === 'event' ? chapterLabel(item.node) || '未关联章节' : ''"
-                    :relation-count="item.node.kind === 'event' ? relsFor(item.node).length : 0"
-                    :needs-target="item.node.kind === 'cite' && !item.node.refId"
-                    :editing="Boolean(editText && editText.id === item.node.id)"
-                    :edit-title="editText && editText.id === item.node.id ? editText.title : ''"
-                    :edit-body="editText && editText.id === item.node.id ? editText.text : ''"
-                    :show-edit-title="Boolean(editText && editText.id === item.node.id && editText.showTitle)"
-                    :allow-add-title="item.node.kind === 'event' || item.node.kind === 'cite'"
-                    :edit-focus="editText && editText.id === item.node.id ? editText.focus : 'body'"
-                    @update:edit-title="editText && editText.id === item.node.id && (editText.title = $event)"
-                    @update:edit-body="editText && editText.id === item.node.id && (editText.text = $event)"
-                    @add-edit-title="revealInlineTitle"
-                    @commit-edit="commitInline"
-                    @cancel-edit="cancelInline"
-                    @edit-focusout="onEditFocusOut($event, item.node.id)"
-                    @choose-target="chooseCitation(item.node)"
-                    @open-tags="openTagPopover(item.node, $event)"
-                  >
-                    <template v-if="item.node.kind === 'event'" #actions>
-                      <button class="gv-more" type="button" aria-label="模块操作" title="模块操作" @mousedown.stop.prevent @dblclick.stop @click.stop="onNodeCtx($event, item.node)">⋯</button>
-                    </template>
-                  </OutlineCardText>
-                  <template v-else-if="editText && editText.id === item.node.id">
-                    <div class="oc-mini-edit-stack" @mousedown.stop @dblclick.stop @focusout="onEditFocusOut($event, item.node.id)">
-                      <input
-                        v-if="editText.showTitle"
-                        v-model="editText.title"
-                        class="oc-inplace-title oc-mini-inplace-title"
-                        type="text"
-                        placeholder="标题（留空隐藏）"
-                        spellcheck="false"
-                        @keydown.enter.prevent="focusInlineField(item.node.id, 'body')"
-                        @keydown.ctrl.enter.prevent="commitInline"
-                        @keydown.meta.enter.prevent="commitInline"
-                        @keydown.esc.stop.prevent="cancelInline"
-                      />
-                      <button
-                        v-else-if="item.node.kind !== 'textbox'"
-                        type="button"
-                        class="oc-inplace-add-title"
-                        tabindex="-1"
-                        title="为此卡片添加标题"
-                        @mousedown.prevent
-                        @click.stop="revealInlineTitle"
-                      >+ 添加标题</button>
-                      <textarea
-                        v-model="editText.text"
-                        class="oc-inplace-body oc-mini-inplace-body"
-                        :class="{ 'is-body-only': !editText.showTitle }"
-                        placeholder="输入内容…"
-                        spellcheck="false"
-                        @wheel="onInlineWheel"
-                        @keydown.ctrl.enter.prevent="commitInline"
-                        @keydown.meta.enter.prevent="commitInline"
-                        @keydown.esc.stop.prevent="cancelInline"
-                      ></textarea>
-                    </div>
-                  </template>
-                  <template v-else>
-                    <h3 v-if="cardTitleOf(item.node)" class="oc-mini-title">{{ cardTitleOf(item.node) }}</h3>
-                    <p v-if="item.node.kind !== 'textbox'" class="oc-mini-body" :class="{ 'is-body-only': !cardTitleOf(item.node) }">
-                      {{ plainText(item.node).trim() || (item.node.kind !== 'note' ? subOf(item.node) : '') || (!cardTitleOf(item.node) ? '（空便签）' : '') }}
-                    </p>
-                  </template>
-                  <div class="oc-mini-actions">
-                    <button type="button" @click.stop="drawerId = item.node.id">编辑</button>
-                    <button v-if="item.node.kind !== 'event'" class="more" type="button" @click.stop="onNodeCtx($event, item.node)">⋯</button>
-                  </div>
-                </template>
-              </div>
-              <span v-for="sd in ['top', 'right', 'bottom', 'left']" :key="sd" class="oc-apt" :data-side="sd" title="拖到目标模块或连接点建立连线" @mousedown.stop="startConnect($event, item.node)" />
-            </div>
-          </div>
-        </div>
-
-        <!-- 迷你卡拖影：挂在画布内层，拖出容器内容区时不裁剪 -->
-        <div
-          v-if="miniDrag && miniDrag.moved"
-          class="oc-mini-ghost"
-          :class="'oc-mini-' + miniDrag.node.kind"
-          :style="{ left: miniDrag.ghostX + 'px', top: miniDrag.ghostY + 'px', width: miniDrag.w + 'px', height: miniDrag.h + 'px' }"
-        >
-          <div class="oc-mini-top">
-            <span class="oc-mini-kind">{{ KIND_LABEL_DESIGN[miniDrag.node.kind] || '模块' }}</span>
-          </div>
-          <h3 class="oc-mini-title">{{ labelOf(miniDrag.node) }}</h3>
+          <template v-if="!(isFreeContainer(n) && isExpanded(n.id))">
+            <span v-for="sd in ['top', 'right', 'bottom', 'left']" :key="sd" class="oc-apt" :class="{ 'snap-target': connecting?.candidate?.nodeId === n.id && connecting?.candidate?.side === sd }" :data-side="sd" :title="'拖到目标模块或连接点建立连线'" @mousedown="startConnect($event, n)" />
+          </template>
+          <template v-if="!isFreeContainer(n) || isExpanded(n.id)">
+            <span v-for="dir in ['e','w','s','n','se','sw','ne','nw']" :key="dir" class="oc-rs" :class="{'oc-rs-corner':dir.length===2}"
+              :data-dir="dir" title="拖拽调整大小" @mousedown="startResize($event,n,dir)"/>
+          </template>
         </div>
 
         <template v-if="selectedEdge && !connecting && !selectedEdge.group && !selectedEdge.projected">
@@ -3473,6 +3229,7 @@ onBeforeUnmount(() => {
           v-for="e in edges.filter((x) => x.label || x.status === 'blocked')"
           :key="'l' + e.key"
           class="oc-elabel" :class="{ selected: selectedEdgeKey === e.key, hovered: hoveredEdgeKey === e.key, 'light-bg': e.labelLight, blocked: e.status === 'blocked', projected: e.projected, grouped: e.group }"
+          :title="e.summary || undefined"
           @mouseenter="hoveredEdgeKey = e.key"
           @mouseleave="hoveredEdgeKey === e.key && (hoveredEdgeKey = null)"
           @mousedown.stop="startEdgeShape($event, e)"
@@ -3500,9 +3257,10 @@ onBeforeUnmount(() => {
             <button v-if="!selectedEdge.group && !selectedEdge.projected && selectedEdge.status !== 'blocked'" title="在连线上创建剧情分叉连接点" @click="addJunctionOnSelectedEdge">＋ 分叉点</button>
             <button :title="selectedEdge.group ? '查看真实关系' : '编辑连线属性与标签'" @click="onEdgeDbl(selectedEdge)">{{ selectedEdge.group ? '详情' : '编辑' }}</button>
             <button v-if="!selectedEdge.group && !selectedEdge.projected" title="清除手动路径偏好并重新布线" @click="resetRoute()">恢复自动路径</button>
-            <button class="danger" title="删除连线（Delete）" @click="deleteSelectedEdge">删除</button>
+            <button v-if="!selectedEdge.group || !selectedEdge.projected" class="danger" title="删除连线（Delete）" @click="deleteSelectedEdge">删除</button>
           </div>
         </Teleport>
+
 
         <!-- 选中连接点轻量悬浮条：沿线滑动调位 / 编辑抉择短标签 / 删除 -->
         <Teleport to=".app-root" v-if="selectedJunction && !connecting && !branchDropMenu && !juncSlideDraft">
@@ -3726,6 +3484,44 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- 不进入缩放层，保留节点原有拖动、端口和原位编辑行为。 -->
+      <div v-if="selectedObject" ref="selectionTools" class="oc-selection-tools"
+           :class="{ 'oc-lane-toolbar': selectedObject.kind === 'container' }"
+           :style="selectionToolsStyle" role="group" :aria-label="labelOf(selectedObject) + '的操作'"
+           @mousedown.stop @dblclick.stop @contextmenu.prevent.stop @wheel.stop>
+        <template v-if="selectedObject.kind === 'container'">
+          <NPopover trigger="click" placement="top">
+            <template #trigger><button type="button" title="容器配色"><i class="map-swatch" :style="{background:branchColor(selectedObject)}"/>配色</button></template>
+            <div class="section-colors">
+              <button v-for="[color,name] in CONTAINER_COLORS" :key="color" :title="name" :style="{background:color}" @click="work.olnodeSetColor(selectedObject.id,color)"></button>
+              <button type="button" @click="work.olnodeSetColor(selectedObject.id,'')">自动</button>
+            </div>
+          </NPopover>
+          <button type="button" @click="fitContainerToChildren(selectedObject.id)">贴合内容</button>
+          <button v-if="kidsOf(selectedObject).length" type="button" @click="arrangeId = selectedObject.id">内部整理</button>
+          <button type="button" :aria-expanded="isExpanded(selectedObject.id)" @click="toggleInline(selectedObject.id)">{{ isExpanded(selectedObject.id) ? '收起' : '展开' }}</button>
+          <button type="button" @click="focusScope(selectedObject.id)">进入 ↗</button>
+        </template>
+        <template v-else>
+          <template v-if="selectedObject.kind==='event'">
+            <NDropdown trigger="click" :options="roleOptions" :value="selectedObject.shape || 'process'" @select="onDrawerShape">
+              <button type="button" title="事件角色">{{ SHAPE_LABEL[selectedObject.shape] || '普通' }} ▾</button>
+            </NDropdown>
+            <NDropdown trigger="click" :options="statusOptions" :value="selectedObject.status" @select="onDrawerStatus">
+              <button type="button" title="事件状态">{{ statusLabel(selectedObject) }} ▾</button>
+            </NDropdown>
+          </template>
+          <button v-else-if="selectedObject.kind === 'anchor' || selectedObject.kind === 'volume'" type="button" @click="onDblNode(selectedObject)">打开</button>
+          <button v-else-if="selectedObject.kind === 'cite'" type="button" @click="chooseCitation(selectedObject)">选择引用</button>
+          <button v-else type="button" @click="startInlineEdit(selectedObject)">编辑</button>
+          <button v-if="isTaggableKind(selectedObject)" type="button" @click="openTagPopover(selectedObject, $event)">标签</button>
+          <button type="button" title="点击后选择目标卡片" :aria-pressed="!!linkStart"
+            @click="linkStart=linkStart?null:selectedObject.id">{{ linkStart ? '选择目标' : '连线' }}</button>
+        </template>
+        <button type="button" @click="showDetails(selectedObject)">详情</button>
+        <button type="button" title="更多" aria-label="更多" aria-haspopup="true" @click="onNodeCtx($event, selectedObject)">⋯</button>
+      </div>
+
       <!-- 跨层接续卡 -->
       <div v-if="!outlineWorkspace&&scopedRelations.external.in.size" class="oc-external-lane in">
         <div v-for="id in [...scopedRelations.external.in]" :key="'in-' + id" class="oc-external-card">
@@ -3743,13 +3539,15 @@ onBeforeUnmount(() => {
       <!-- 多选封装 -->
       <div v-if="viewMulti" class="oc-selection-bar">
         <span>已选择 <b>{{ multiCount }}</b> 个模块</span>
-        <span style="color: var(--text-dim)">选择当前层至少 2 个模块</span>
-        <button class="oc-quiet primary" type="button" :disabled="picked.size < 2" @click="openWrap">用容器封装</button>
+        <button v-if="openProduction && ui.experimentalAiEnabled" class="oc-quiet" type="button" :disabled="!picked.size" @click="launchRoute()">沿此路线创作</button>
+        <span v-if="picked.size < 2" class="oc-multi-hint">点选或框选同层模块</span>
+        <button class="oc-quiet primary" type="button" title="分组并展开（Ctrl+G）" :disabled="picked.size < 2" @click="confirmWrap(true)">打包为容器</button>
+        <button class="oc-quiet" type="button" :disabled="picked.size < 2" @click="openWrap">命名并收起</button>
         <button class="oc-quiet" type="button" @click="toggleMulti">取消</button>
       </div>
 
       <!-- 合并关系浮层 -->
-      <div v-if="selectedEdge?.group && !connecting" class="oc-group-inspector" @mousedown.stop>
+      <div v-if="selectedEdge?.group && !selectedEdge.projected && !connecting" class="oc-group-inspector" @mousedown.stop>
         <span style="color: var(--text-dim)">合并关系</span>
         <span v-for="k in REL_KINDS" :key="k.key" class="oc-kind" :class="{ on: selectedEdge.rel.kind === k.key }" :style="{ '--kc': k.color }" @click="patchGroup('kind', k.key)">{{ k.key }}</span>
         <select :value="selectedEdge.arrow" @change="patchGroup('arrows', $event.target.value)">
@@ -3763,7 +3561,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="groupDetailsOpen && selectedEdge?.group" class="oc-relations-panel" @mousedown.stop>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-          <h3>这条线连接的真实事件 · {{ selectedEdge.relations.length }}</h3>
+          <h3>{{ selectedEdge.relations.length }} 条关联 · 点击事件定位</h3>
           <button class="oc-quiet" type="button" @click="groupDetailsOpen = false">关闭</button>
         </div>
         <div v-for="{ owner, rel } in selectedEdge.relations" :key="rel.id" class="oc-relation-row">
@@ -3805,7 +3603,7 @@ onBeforeUnmount(() => {
         :stats="drawerStats"
         :connections="drawerConnections"
         :parent="drawerParent"
-        :is-mini="drawerNode.kind === 'container' ? isExpanded(drawerNode.id) : !!miniById.get(drawerNode.id)"
+        :expanded="isExpanded(drawerNode.id)"
         @close="outlineWorkspace ? outlineWorkspace.close('right') : drawerId = null"
         @title="onDrawerTitle"
         @body="onDrawerBody"
@@ -3816,6 +3614,8 @@ onBeforeUnmount(() => {
         @color="onDrawerColor"
         @enter="onDrawerEnter"
         @toggle-inline="onDrawerToggle"
+        @fit="drawerNode && fitContainerToChildren(drawerNode.id)"
+        @arrange="drawerNode && (arrangeId=drawerNode.id)"
         @move-out="onDrawerMoveOut"
         @remove="onDrawerRemove"
         @reveal="revealNode"
@@ -3830,7 +3630,7 @@ onBeforeUnmount(() => {
          关闭仍由 window 捕获阶段 mousedown + closest('.oc-ctx') 判定，与挂载位置无关。 -->
     <Teleport to="body">
     <!-- 模块右键操作栏（v0.4.19：mini 工具栏改右键触发，可 Esc / 点空白关闭；fixed 定位须在 transform 层外） -->
-    <div v-if="ctxMenu" class="oc-ctx" :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }" @mousedown.stop @contextmenu.prevent.stop>
+    <div v-if="ctxMenu" ref="nodeMenuEl" class="oc-ctx oc-node-menu" :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }" @mousedown.stop @contextmenu.prevent.stop>
       <div class="oc-ctx-title">{{ ctxNode?.title || KIND_META[ctxNode?.kind]?.label || '模块' }}</div>
       <template v-if="ctxNode && ctxNode.kind === 'container'">
         <div class="oc-ctx-swatches">
@@ -3843,23 +3643,35 @@ onBeforeUnmount(() => {
       <div class="oc-ctx-actions oc-ctx-ops">
         <button v-if="ctxNode" class="oc-ctx-item" title="打开右侧设置" @click="ctxAct('settings')"><OIcon name="gear" :size="13" /> 设置 / 详情</button>
         <button v-if="ctxNode && isTaggableKind(ctxNode)" class="oc-ctx-item" title="添加或管理自定义标签" @click="ctxAct('tags')"><OIcon name="tag" :size="13" /> 编辑标签</button>
-        <button v-if="ctxNode && ctxNode.kind === 'event'" class="oc-ctx-item" :title="'形状：' + SHAPE_LABEL[ctxNode.shape || 'process'] + '（点击切换）'" @click="ctxAct('shape')"><OIcon name="shape" :size="13" /> {{ SHAPE_LABEL[ctxNode.shape || 'process'] }} ▸</button>
+        <button v-if="ctxNode && ctxNode.kind === 'event'" class="oc-ctx-item" :title="'事件角色为' + SHAPE_LABEL[ctxNode.shape || 'process'] + '（点击切换）'" @click="ctxAct('shape')"><OIcon name="shape" :size="13" /> {{ SHAPE_LABEL[ctxNode.shape || 'process'] }} ▸</button>
         <button v-if="ctxNode && !['anchor', 'volume'].includes(ctxNode.kind)" class="oc-ctx-item" title="在卡片上原位编辑内容（也可双击卡片直接编辑）" @click="ctxAct('edit')"><OIcon name="edit" :size="13" /> 画布内编辑</button>
         <button v-if="ctxNode && work.olTypes.length" class="oc-ctx-item" :title="'自定义类型：' + (ctxNode.mtype || '无') + '（点击切换）'" @click="ctxAct('mtype')"><OIcon name="tag" :size="13" /> {{ ctxNode.mtype || '自定义类型' }} ▸</button>
         <button v-if="ctxNode" class="oc-ctx-item" :title="ctxNode.pin ? '取消固定（「整理」时将参与重排）' : '固定位置（「整理」时不动）'" @click="ctxAct('pin')"><OIcon name="pin" :size="13" /> {{ ctxNode.pin ? '取消固定' : '固定位置' }}</button>
+        <template v-if="ctxNode?.kind === 'container'">
+          <button class="oc-ctx-item" type="button" @click="addEventInContainer(ctxNode.id); ctxMenu=null">添加事件</button>
+          <button class="oc-ctx-item" type="button" @click="fitContainerToChildren(ctxNode.id); ctxMenu=null">贴合内容</button>
+          <button v-if="kidsOf(ctxNode).length" class="oc-ctx-item" type="button" @click="arrangeId=ctxNode.id; ctxMenu=null">内部整理</button>
+          <button class="oc-ctx-item" type="button" @click="focusScope(ctxNode.id)">进入子画布 ↗</button>
+        </template>
         <button v-if="ctxNode?.kind === 'container' && ctxNode.parentId" class="oc-ctx-item" title="把容器移到上一层" @click="ctxAct('moveout')"><OIcon name="arrow-up" :size="13" /> 移出上一层</button>
         <button v-if="ctxNode?.kind === 'container'" class="oc-ctx-item" title="折叠/展开侧栏与文本视图中的子模块" @click="ctxAct('fold')"><OIcon name="caret-right" :size="13" /> {{ ctxNode.fold ? '展开侧栏子项' : '折叠侧栏子项' }}</button>
+        <button v-if="ctxNode && openProduction && ui.experimentalAiEnabled && ctxNode.outlineNature !== 'written'" class="oc-ctx-item" @click="launchRoute(ctxNode.id)">沿此路线创作</button>
         <button v-if="ctxNode && ui.experimentalAiEnabled" class="oc-ctx-item" :disabled="!ai.ready" :title="ai.ready ? '附带此节点，在对话中描述需求后发送' : AI_UNSET_HINT" @click="ctxAct('ai')"><OIcon name="star" :size="13" /> 发送给恍然梦</button>
+        <button v-if="ctxNode?.kind === 'container'" title="解散容器（Ctrl+Shift+G）" class="oc-ctx-item" @click="dissolveContainer(ctxNode)">解散容器，保留内容</button>
         <button v-if="ctxNode" class="oc-ctx-item oc-ctx-danger" title="删除模块（容器会连同子模块）" @click="ctxAct('remove')"><OIcon name="close" :size="13" /> 删除</button>
       </div>
     </div>
 
     <!-- 画布空白右键：选建模块（连接点必须在连线上右键创建） -->
     <div v-if="blankCtx" class="oc-ctx oc-blankctx" :style="{ left: blankCtx.x + 'px', top: blankCtx.y + 'px' }" @mousedown.stop>
-      <div class="oc-ctx-title">在此处新建模块</div>
+      <div class="oc-ctx-title">{{ blankCtx.laneId ? '在容器内新建模块' : '在此处新建模块' }}</div>
       <button v-for="(m, k) in CREATE_KINDS" :key="k" class="oc-ctx-item" @click="createAt(k)">
         <OIcon :name="m.icon" :size="13" /> {{ m.label }}
       </button>
+      <template v-if="blankCtx.laneId">
+        <div class="oc-ctx-sep" />
+        <button class="oc-ctx-item" @click="openLaneCtxFromBlank"><OIcon name="gear" :size="13" /> 容器操作与设置</button>
+      </template>
     </div>
 
     <!-- 连接点右键：编辑抉择标签 / 删除 -->
@@ -3873,11 +3685,13 @@ onBeforeUnmount(() => {
     </div>
     </Teleport>
 
+    <ContainerLayoutDialog v-if="arrangeId && arrangementLanes.length" :lanes="arrangementLanes"
+      :entries="relationEntries" :ranks="arrangementRanks" @close="arrangeId=null" @apply="applyArrangement" />
     <!-- 多选封装 -->
     <div v-if="wrapOpen" class="oc-modal-backdrop" @mousedown.self="wrapOpen = false">
       <div class="oc-modal" role="dialog" aria-modal="true" aria-label="用容器封装">
         <h2>用容器封装</h2>
-        <p>把选中的 <b>{{ multiCount }}</b> 个模块归入同一个容器，内容与全部连线保留；容器会收起为一段故事摘要。</p>
+        <p>将选中的 {{ multiCount }} 个模块收进容器，保留位置和连线。</p>
         <label class="oc-field">容器名称<input v-model="wrapTitle" maxlength="40" placeholder="如：灯塔疑云" @keydown.enter="confirmWrap" /></label>
         <label class="oc-field">摘要<textarea v-model="wrapSummary" rows="3" maxlength="160" placeholder="这一段情节的一句话摘要" /></label>
         <div class="oc-dialog-actions">

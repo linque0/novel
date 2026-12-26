@@ -1,3 +1,4 @@
+import * as outlineHistory from '../db/outline-history.js'
 import { mergeMemoryIntent } from './ai/memory-queue-core.js'
 import { useUiStore } from '../stores/ui'
 import { putRow, addRevision, addWordLog } from '../db/repo'
@@ -45,8 +46,18 @@ async function flushBatch() {
   pending.clear()
   ui().autosave.pending = 0
   try {
+    // 大纲撤销可同时恢复父子关系、连线和被撤销的新节点，须在同一事务提交。
+    const historyWorks = new Set(items.filter(it => it.outlineHistory).map(it => it.row.workId))
+    const snapshot = items.filter(it => it.table === 'olnodes' && historyWorks.has(it.row.workId))
+    if (snapshot.length) await outlineHistory.saveSnapshot(snapshot)
     for (const it of items) {
       const row = JSON.parse(JSON.stringify(it.row))
+      if (it.table === 'olnodes' && historyWorks.has(row.workId)) {
+        const data = { workId: row.workId, table: it.table, id: row.id, origin: autosave.origin }
+        window.dispatchEvent(new CustomEvent('ai-source-changed', { detail: data }))
+        window.native?.appBroadcast?.({ kind: 'ai-source-changed', data })
+        continue
+      }
       await autosave.hooks.beforePut?.(it.table, row)
       row.updatedAt = Date.now()
       const saved = await putRow(it.table, row, { memoryIntent: it.memoryIntent })
@@ -102,6 +113,11 @@ function maybeSnapshot(row, force) {
 export const autosave = {
   origin: crypto.randomUUID(),
   hasPending(table, id) { return pending.has(`${table}:${id}`) || flushing.has(`${table}:${id}`) },
+  restoreOutlineSnapshot(put, remove) {
+    for (const row of put) this.mark('olnodes', row, { outlineHistory: 'put' })
+    for (const row of remove) this.mark('olnodes', { ...row, deletedAt: Date.now() }, { outlineHistory: 'delete' })
+    void doFlush()
+  },
   hooks: { beforePut: null },
 
   mark(table, row, opts = {}) {

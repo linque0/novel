@@ -1595,7 +1595,30 @@ html body[data-skin='dsh'][data-ns-panel-theme='light'] .snip-mobile-groups butt
   }
 }
 
-/* ==================== §6 大纲工作区（侧栏 / 详情 / 文本视图 / 浮层；保留画布舞台深玻璃） ==================== */
+/* 大纲工作区，暖霜玻璃与画布共用文字和高亮色。 */
+html body[data-skin='dsh'][data-ns-panel-theme='light'] .outline-strict .ow-workspace {
+  --map-ink: #2d2a36;
+  --map-muted: #514d5c;
+  --map-subtle: #686373;
+  --map-rule: rgb(56 48 38 / .14);
+  --map-hover: rgb(56 48 38 / .075);
+  --map-strong: rgb(56 48 38 / .28);
+  --map-controls: rgb(255 252 248 / .93);
+  --map-card: rgb(252 250 246 / .94);
+  --map-shadow: 0 4px 14px rgb(42 34 24 / .08);
+  --map-mint: #2b7665;
+  --map-selected: rgb(66 142 124 / .26);
+  --map-ground: rgb(249 246 240 / .81);
+  --map-dots: rgb(56 48 38 / .15);
+  --map-section: rgb(255 253 248 / .48);
+  --map-note: #96621a;
+  --map-ref: #4b6396;
+  --map-anchor: #36735a;
+  --map-volume: #796345;
+}
+html body[data-skin='dsh'][data-ns-panel-theme='light'] .outline-strict .ow-workspace .ow-main .om-wrap.story-map .oc-canvas .om-inner .oc-node.oc-event {
+  --card-accent: var(--role-light);
+}
 html body[data-skin='dsh'][data-ns-panel-theme='light'] .outline-strict.outline-strict.outline-strict.outline-strict :is(.ow-left, .ow-right) {
   border: 1px solid var(--panel-glass-border);
   background: var(--panel-glass-sheen), var(--panel-glass-side);

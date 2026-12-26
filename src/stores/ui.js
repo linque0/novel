@@ -130,8 +130,10 @@ export const useUiStore = defineStore('ui', {
     pageTransitions: 'mist', // 界面切换转场模式：'mist'（流雾粒子，默认）| 'ink'（原版融墨）| 'off'（关闭）
     experimentalFeatures: false, // 实验性功能总开关（默认关闭；控制恍然梦 Agent 入口、助手、模型与知识库设置）
     flowBackground: normalizeFlowBackground(),
-    outlineLeftWidth: 220, // 隐现大纲左栏宽度（故事结构）
-    outlineRightWidth: 318, // 隐现大纲右栏宽度（节点详情）
+    outlineLeftPinned: false,
+    outlineRightPinned: false,
+    outlineLeftWidth: 260, // 隐现大纲左栏宽度（故事结构）
+    outlineRightWidth: 320, // 隐现大纲右栏宽度（节点详情）
     outlineDetailOpen: true, // 隐现大纲节点详情开合
     outlineSideOpen: true, // 大纲侧栏开合（收起后左缘标签恢复，appconfig 记忆）
     focusMode: false,
@@ -287,6 +289,8 @@ export const useUiStore = defineStore('ui', {
         if (!flowPreferenceWrites.has(this.$state) && !this.prefsDirty.flowBackground && this.flowBackground === flowBackgroundAtLoad) {
           this.flowBackground = normalizeFlowBackground(map.flowBackground)
         }
+        this.outlineLeftPinned = map.outlineLeftPinned === true
+        this.outlineRightPinned = map.outlineRightPinned === true
         this.outlineLeftWidth = normalizeOutlineWidth('left', map.outlineLeftWidth)
         this.outlineRightWidth = normalizeOutlineWidth('right', map.outlineRightWidth)
         if (map.outlineDetailOpen !== undefined) this.outlineDetailOpen = !!map.outlineDetailOpen

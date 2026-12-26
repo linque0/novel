@@ -19,4 +19,5 @@ export const outlineGlyphs = {
   close:'<path d="m6 6 12 12M18 6 6 18"/>',
   check:'<path d="m5 12 4 4L19 6"/>',
   arrow:'<path d="M4 12h16m-6-6 6 6-6 6"/>',
+  download:'<path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/>',
 }

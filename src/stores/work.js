@@ -1,3 +1,4 @@
+import { stepOutlineHistory } from '../services/outline-history.js'
 /**
  * 作品核心状态 Pinia Store（useWorkStore）：
  * 统一托管当前打开作品的卷/章、旧大纲、自由画布节点（olnodes）、人物与关系、
@@ -1229,6 +1230,41 @@ export const useWorkStore = defineStore('work', {
       autosave.mark('olnodes', n)
     },
 
+    // 仅提升直接子项。关系指向外框或外框有摘要时，沿用原 ID 作为便签，避免断线。
+    olnodeDissolvePlan(id) {
+      const nodes = this.liveOlnodes()
+      const shell = nodes.find(n => n.id === id && n.kind === 'container')
+      if (!shell || this.aiApplying || shell.workId !== this.work?.id) return null
+      const keepNote = !!(shell.text?.trim() || shell.html || shell.chapter || shell.refId || shell.rels?.length ||
+        flattenRelations(nodes).some(({ rel }) => rel.toId === id || rel.toJunction?.ownerId === id || rel.fromJunction?.ownerId === id))
+      return { count: this.olnodeDescendants(id).length, keepNote }
+    },
+
+    olnodeDissolve(id) {
+      const plan = this.olnodeDissolvePlan(id)
+      if (!plan) return false
+      const shell = this.olnodes.find(n => n.id === id)
+      const parent = shell.parentId || null
+      const siblings = this.olnodeChildren(parent)
+      const children = this.olnodeChildren(id)
+      const index = siblings.indexOf(shell)
+      if (index < 0 || children.some(n => n.workId !== shell.workId)) return false
+      this.olnodePushUndo(true)
+      siblings.splice(index, 1, ...(plan.keepNote ? [shell] : []), ...children)
+      if (plan.keepNote) {
+        shell.kind = 'note'
+        for (const key of ['w','h','freeW','freeH','manualW','manualH','collapsedW','collapsedH','laneHeader','containerLayout','containerPreset']) delete shell[key]
+      } else shell.deletedAt = now()
+      autosave.mark('olnodes', shell)
+      siblings.forEach((row, i) => {
+        if ((row.parentId || null) === parent && row.sortOrder === i * 1000) return
+        row.parentId = parent
+        row.sortOrder = i * 1000
+        autosave.mark('olnodes', row)
+      })
+      return true
+    },
+
     olnodeRemove(id) {
       this.olnodePushUndo(true)
       const all = [this.olnodes.find((x) => x.id === id), ...this.olnodeDescendants(id)].filter(Boolean)
@@ -1296,13 +1332,13 @@ export const useWorkStore = defineStore('work', {
       return created
     },
 
-    olnodeSetShape(id, shape) {
+    olnodeSetShape(id, shape, { keepSize = false } = {}) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
       n.shape = shape
       /* 换形状就换几何：没手动定过的边交回 effSize 按形状设计尺寸出盒（矩形以外的形状有各自的
        * 设计比例，钉死旧宽高会把纸面拉扁、正文内距也错位）；manualW/manualH 的边保留，不能静默丢掉作者拖过的尺寸。 */
-      if (n.kind === 'event') {
+      if (n.kind === 'event' && !keepSize) {
         if (!n.manualW) n.w = null
         if (!n.manualH) n.h = null
       }
@@ -1310,16 +1346,25 @@ export const useWorkStore = defineStore('work', {
     },
 
     /** 自定义尺寸（v0.4.1 界面优化）：只写入被拖拽的轴；manualW/manualH 让分层布局尊重手动尺寸 */
-    olnodeSetSize(id, w, h) {
+    olnodeSetSize(id, w, h, opts = {}) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
+      const isFree = n.kind === 'container' && n.containerLayout !== 'compact'
+      if (isFree && opts.collapsed) {
+        if (w != null) n.collapsedW = Math.round(w)
+        if (h != null) n.collapsedH = Math.round(h)
+        autosave.mark('olnodes', n)
+        return
+      }
       if (w != null) {
         n.w = Math.round(w)
         n.manualW = true
+        if (isFree) n.freeW = n.w
       }
       if (h != null) {
         n.h = Math.round(h)
         n.manualH = true
+        if (isFree) n.freeH = n.h
       }
       autosave.mark('olnodes', n)
     },
@@ -1740,12 +1785,12 @@ export const useWorkStore = defineStore('work', {
 
     /** 拖拽重挂接（8.8 专业导图交互）：把节点移动到目标父级下（afterId 为 null 时追加到末尾；
      *  beforeId 用于插到指定兄弟之前——容器内迷你卡拖动排序需要插到第一位）。 */
-    olnodeMoveTo(id, targetParentId, afterId = null, beforeId = null) {
+    olnodeMoveTo(id, targetParentId, afterId = null, beforeId = null, { recordUndo = true } = {}) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n || id === targetParentId) return false
-      this.olnodePushUndo(true)
       // 不能挂到自己的后代下
       if (this.olnodeDescendants(id).some((d) => d.id === targetParentId)) return false
+      if (recordUndo) this.olnodePushUndo(true)
       const oldParent = n.parentId || null
       n.parentId = targetParentId || null
       const sibs = this.olnodeChildren(targetParentId || null).filter((s) => s.id !== id)
@@ -1835,19 +1880,11 @@ export const useWorkStore = defineStore('work', {
     },
 
     olnodeUndo() {
-      if (!this.olUndo.length) return false
-      this.olRedo.push(JSON.stringify(this.olnodes.map((n) => ({ ...n }))))
-      this.olnodes = JSON.parse(this.olUndo.pop())
-      for (const n of this.olnodes) autosave.mark('olnodes', n)
-      return true
+      return stepOutlineHistory(this, 'undo', autosave)
     },
 
     olnodeRedo() {
-      if (!this.olRedo.length) return false
-      this.olUndo.push(JSON.stringify(this.olnodes.map((n) => ({ ...n }))))
-      this.olnodes = JSON.parse(this.olRedo.pop())
-      for (const n of this.olnodes) autosave.mark('olnodes', n)
-      return true
+      return stepOutlineHistory(this, 'redo', autosave)
     },
 
     /* ---------- 统一关系层（8.8.2-G3）：边存储于源节点 rels 数组 [{ id, toId, label, kind, arrows, style }] ----------

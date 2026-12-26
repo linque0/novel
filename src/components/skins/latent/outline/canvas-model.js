@@ -18,11 +18,21 @@ const ROOMY_SIZE = {
   container: { w: 300, h: 180 }
 }
 
+const DRAFT_SIZE = {
+  event: { w: 176, h: 104 },
+  note: { w: 164, h: 94 },
+  cite: { w: 168, h: 86 },
+  anchor: { w: 164, h: 66 },
+  volume: { w: 184, h: 80 },
+  textbox: { w: 200, h: 68 },
+  container: { w: 236, h: 82 }
+}
+
 /* Paper detail is a presentation default; explicit saved w/h always take precedence. */
 const PAPER_SIZE = {event:{w:224,h:154},note:{w:248,h:178},cite:{w:264,h:177},anchor:{w:240,h:153},volume:{w:210,h:124},textbox:{w:300,h:100},container:{w:460,h:178}}
 /** 画布节点尺寸（kind × 密度），container 为空态基准尺寸 */
 export function canvasNodeSize(n, density = 'detail') {
-  if (density === 'draft') return ({event:{w:204,h:141},note:{w:178,h:128},cite:{w:178,h:128},anchor:{w:178,h:128},volume:{w:190,h:128},textbox:{w:240,h:110},container:{w:400,h:178}})[n.kind] || PAPER_SIZE.container
+  if (density === 'draft') return DRAFT_SIZE[n.kind] || DRAFT_SIZE.event
   if (density === 'paper') return PAPER_SIZE[n.kind] || PAPER_SIZE.container
   if (density === 'roomy') return ROOMY_SIZE[n.kind] || ROOMY_SIZE.container
   const c = density === 'compact'
@@ -60,7 +70,7 @@ export function shapeSize(shape, density = 'paper') {
 
 /** 形状尺寸：非矩形按形状设计比例出盒；节点自定义 w/h 优先（显式拖拽结果，容器作为派生盒下限） */
 export function effSize(n, density = 'detail') {
-  const design = n.kind === 'event' ? SHAPE_SIZE[n.shape] : null
+  const design = density !== 'draft' && n.kind === 'event' ? SHAPE_SIZE[n.shape] : null
   if (n.w != null || n.h != null) {
     const s = canvasNodeSize(n, density)
     let w = Math.max(96, n.w != null ? n.w : s.w)
@@ -362,8 +372,10 @@ export const C_PADB = 16
 
 export const gridCols = (cnt) => Math.max(1, Math.min(3, Math.ceil(Math.sqrt(Math.max(1, cnt)))))
 
-/** 容器子项网格步长：随卡片档位放大，否则放大的子项会互相压住 */
-export const gridCell = (density = 'detail') => (density === 'roomy' ? { w: 226, h: 150 } : { w: CELL_W, h: CELL_H })
+export function gridCell(density = 'detail') {
+  if (density === 'draft') return { w: 204, h: 128 }
+  return density === 'roomy' ? { w: 226, h: 150 } : { w: CELL_W, h: CELL_H }
+}
 
 /**
  * 容器派生盒：由子模块包围盒撑开（锚点 canvasX/Y 为标题栏左上）；
@@ -417,7 +429,13 @@ export const cycleArrow = (a) => ARROWS[(ARROWS.indexOf(a) + 1) % ARROWS.length]
 
 export const SHAPES = ['process', 'para', 'diamond', 'ellipse']
 export const nextShape = (s) => SHAPES[(SHAPES.indexOf(s) + 1) % SHAPES.length]
-export const SHAPE_LABEL = { process: '矩形', para: '平行四边形', diamond: '菱形', ellipse: '椭圆' }
+export const EVENT_ROLES = {
+  process: { label: '普通', dark: '#8ec5b9', light: '#3f7f73' },
+  diamond: { label: '转折', dark: '#e2b670', light: '#a66d1f' },
+  ellipse: { label: '高潮', dark: '#e28b8b', light: '#b44848' },
+  para: { label: '伏笔', dark: '#86b4e6', light: '#3568a3' }
+}
+export const SHAPE_LABEL = Object.fromEntries(Object.entries(EVENT_ROLES).map(([key, role]) => [key, role.label]))
 
 /** 模块类型元数据（侧边栏图标 / 徽标 / 筛选） */
 export const KIND_META = {
