@@ -9,7 +9,8 @@ import { useWorkStore } from '../../../../stores/work'
 import { stripTags } from '../../../../services/wordcount.js'
 import {
   CJK_FONTS,
-  LATIN_FONTS,
+  checkEditorFonts,
+  editorTypography,
   UI_FONT_SCALE_MIN,
   UI_FONT_SCALE_MAX,
   UI_FONT_SCALE_STEP,
@@ -23,8 +24,7 @@ const FALLBACK_BODY = [
   '林照记得每一艘进港的船，却不记得父亲离开那夜的潮汐。',
   '黄昏时分，他照例擦拭灯塔的透镜。海面上的雾比往日更浓，远处的船鸣像是从另一个年代传来。'
 ]
-const FALLBACK_LATIN = 'The light returns at three.'
-const LOAD_SAMPLE = '林照记得每一艘进港的船'
+const FALLBACK_LATIN = '“三点……” The light returns at 3:00.'
 
 const ui = useUiStore()
 const work = useWorkStore()
@@ -49,39 +49,25 @@ const paragraphs = computed(() => {
   return rows.length ? rows : FALLBACK_BODY
 })
 
-const cjkFont = computed(() => CJK_FONTS[ui.editorFont] || CJK_FONTS.song)
-const latinFont = computed(() => LATIN_FONTS[ui.editorLatin] || LATIN_FONTS.none)
-/* 西文栈在前：拉丁字符落到西文字形，汉字回落中文栈（与 stores/ui.js 的 --editor-font 同序） */
-const previewFont = computed(() => [latinFont.value.stack, cjkFont.value.stack].filter(Boolean).join(', '))
+const type = computed(() => editorTypography(ui))
 const uiScale = computed(() => normalizeUiFontScale(ui.uiFontScale))
-const previewSize = computed(() => `${ui.fontSize}px`)
-const fontName = computed(() => cjkFont.value.label + (ui.editorLatin !== 'none' ? ' / ' + latinFont.value.label : ''))
-const sizeName = computed(() => `全局 ${uiScale.value}% · 正文 ${ui.fontSize} px`)
+const fontName = computed(() => {
+  const { cjk, latin } = type.value
+  return cjk.label + (latin.stack ? ' / ' + latin.label : '')
+})
+const sizeName = computed(() => `全局 ${uiScale.value}% · 正文 ${type.value.fontSize} px`)
 
-/* ---------- 字体载入：切字体先报「正在载入」，落定后写回常态文案 ----------
- * token 防竞态：连点字体时只允许最后一次载入改写 caption，
- * 否则先发后到的载入会把结论写成旧字体的。 */
 const caption = ref('随设置即时变化')
-let fontToken = 0
-
-async function loadFonts() {
+watch(type, async (current, previous, onCleanup) => {
   if (typeof document === 'undefined' || !document.fonts?.load) return
-  const token = (fontToken += 1)
+  let stale = false
+  onCleanup(() => { stale = true })
   caption.value = '正在载入字体…'
-  const family = String(cjkFont.value.stack).split(',')[0].trim()
-  const jobs = [document.fonts.load(`17px ${family}`, LOAD_SAMPLE)]
-  if (latinFont.value.stack) jobs.push(document.fonts.load(`17px ${latinFont.value.stack}`, FALLBACK_LATIN))
-  try {
-    await Promise.all(jobs)
-    if (token === fontToken) caption.value = '随设置即时变化'
-  } catch {
-    if (token !== fontToken) return
-    caption.value = '随设置即时变化'
-    toast?.show('字体暂未载入，已使用系统字形。')
-  }
-}
-
-watch(() => [ui.editorFont, ui.editorLatin], loadFonts)
+  const loaded = await checkEditorFonts(current, (font, sample) => document.fonts.load(font, sample)).catch(() => false)
+  if (stale) return
+  caption.value = loaded ? '随设置即时变化' : '部分字体未载入，已用备用字体'
+  if (!loaded && previous) toast?.show('部分字体未载入，正文和预览将使用备用字体。')
+}, { immediate: true })
 
 /* ---------- 全局字体大小：窄屏预览里直接调，边界与外观页一致 ---------- */
 function stepScale(delta) {
@@ -100,7 +86,7 @@ function onPickFont(event) {
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h6a4 4 0 0 1 3 2 4 4 0 0 1 3-2h6v16h-6a4 4 0 0 0-3 2 4 4 0 0 0-3-2H3zM12 6v16" /></svg>
         正文预览
       </span>
-      <small id="preview-caption">{{ caption }}</small>
+      <small id="preview-caption" role="status">{{ caption }}</small>
     </div>
 
     <div class="preview-mode-buttons">
@@ -130,9 +116,9 @@ function onPickFont(event) {
           <span>{{ runningIndex }}</span>
         </div>
         <h3>{{ chapterTitle }}</h3>
-        <div id="preview-copy" class="preview-copy" :style="{ '--preview-font': previewFont, '--preview-size': previewSize }">
-          <p v-for="(line, index) in paragraphs" :key="index">{{ line }}</p>
+        <div id="preview-copy" class="preview-copy" :style="type.style">
           <p class="latin-line">{{ FALLBACK_LATIN }}</p>
+          <p v-for="(line, index) in paragraphs" :key="index">{{ line }}</p>
         </div>
       </article>
     </div>

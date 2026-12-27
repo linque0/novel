@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { WORK_NAVIGATION } from '../src/components/app-navigation.js'
+import { INK_LIQUID_DURATION } from '../src/services/latent/ink-transition-gl.js'
 import { createFlowTransitionController } from '../src/services/latent/flow-transition.js'
 import {
   PAGE_TRANSITION_MODES,
@@ -9,12 +11,14 @@ import {
 } from '../src/components/skins/latent/settings/settings-prefs.js'
 import { createInkCaptureQueue } from '../src/services/latent/ink-capture-queue.js'
 import {
+  createInkTransition,
   createSceneCache,
   createViewportPruner,
   isNavigationControl,
   stripBackdropFilterNodes
 } from '../src/services/latent/ink-transition.js'
 import {
+  createLiquidTransition,
   applyForegroundBlur,
   clearForegroundBlur,
   foregroundElements,
@@ -37,7 +41,8 @@ const rect = { left: 23, top: 41, width: 1400, height: 800 }
 assert(!sameSceneRect(rect, { ...rect, left: 28 }))
 assert(sameSceneRect(rect, { ...rect, width: 1400.4 }))
 
-assert.equal(LIQUID_DURATION, 1000)
+assert.equal(LIQUID_DURATION, 1000, '雾幕保留原有时长')
+assert.equal(INK_LIQUID_DURATION, 1000, '流波保留原有时长')
 assert.equal(liquidProgress(0), 0)
 assert.equal(liquidProgress(150), .15)
 assert.equal(liquidProgress(500), .5)
@@ -122,6 +127,62 @@ const control = () => createFlowTransitionController({
   isReducedMotion: () => false, hasDocument: () => true
 })
 const route = { skin: 'dsh' }
+// 以缺失背板模拟渲染不可用，校验每一对模块先尝试所选引擎，再安全直切。
+// 这里经过两个真实的 prepare 入口，绕过背板的 .wb-body 短淡入会使本用例失败。
+{
+  const media = Object.assign(new EventTarget(), { matches: false })
+  globalThis.window = { matchMedia: () => media }
+  globalThis.document = { hidden: false }
+  const tabs = WORK_NAVIGATION.map(item => item.key)
+  assert.deepEqual(tabs, ['chapters', 'outline', 'lore', 'characters', 'snippets'])
+  try {
+    for (const createTransition of [createLiquidTransition, createInkTransition]) {
+      const probes = []
+      const root = {
+        dataset: {},
+        querySelector(selector) {
+          if (selector === '[data-flow-transition-backdrop]') probes.push(this.dataset.module)
+          return null
+        }
+      }
+      const engine = createTransition({}, () => root)
+      const controller = control()
+      const detach = controller.attach(engine.prepare)
+      try {
+        for (const from of tabs) for (const to of tabs) {
+          if (from === to) continue
+          root.dataset.module = from
+          probes.length = 0
+          await controller.run(() => { root.dataset.module = to }, { ...route, scene: 'module' })
+          assert.deepEqual(probes, [from], createTransition.name + ' ' + from + ' → ' + to)
+          assert.equal(root.dataset.module, to)
+        }
+        probes.length = 0
+        await controller.run(() => {}, { ...route, scene: 'module', reducedMotion: true })
+        controller.setEnabled(false)
+        await controller.run(() => {}, { ...route, scene: 'module' })
+        assert.deepEqual(probes, [])
+      } finally {
+        detach()
+        engine.dispose()
+      }
+    }
+  } finally {
+    delete globalThis.window
+    delete globalThis.document
+  }
+}
+{
+  const controller = control(), phases = []
+  controller.attach(({ scene }) => {
+    phases.push(scene)
+    return { play() {}, reveal() {}, dispose() {} }
+  })
+  await controller.run(() => {}, route)
+  await controller.run(() => {}, { ...route, scene: 'module' })
+  await controller.run(() => {}, { ...route, scene: 'module', reducedMotion:true })
+  assert.deepEqual(phases, ['book', 'module'])
+}
 const ctrl = control()
 const steps = []
 let finishCover
@@ -369,4 +430,4 @@ assert.equal(cache.get('k2', 'fp2'), null)
 assert.equal(cache.get('k1', 'fp1'), 'img1')
 assert.equal(cache.get('k3', 'fp3'), 'img3')
 
-console.log('雾幕与流波全链路单测通过：对角线波前、原地雾化零残留、设置三档兼容及流波零妥协缓存/剪枝')
+console.log('PASS 书架转场、工作台切页时序、减少动态、取消与缓存清理')

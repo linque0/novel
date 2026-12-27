@@ -106,13 +106,19 @@ function toggleContext() {
   if (narrow.value) return screen.value === 'context' ? backToMain() : showContext()
   setClosed('rightClosed', !prefs.value.rightClosed)
 }
-function select(id) {
+async function select(id) {
   if (!id) return
+  const owner = ownerWorkId.value
+  if (id !== work.selCharacterId && dossierDraftBridge && !await dossierDraftBridge.beforeLeave()) return
+  if (owner !== ownerWorkId.value) return
   work.selCharacterId = id
   if (narrow.value) { screen.value = 'main'; drawer.value = false }
 }
-function setView(next) {
+async function setView(next) {
   const target = next === 'graph' ? 'graph' : 'list'
+  const owner = ownerWorkId.value
+  if (target === 'graph' && dossierDraftBridge && !await dossierDraftBridge.beforeLeave()) return
+  if (owner !== ownerWorkId.value) return
   if (work.charView !== target) work.setCharView(target)
   screen.value = 'main'
   drawer.value = false

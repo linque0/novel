@@ -449,3 +449,52 @@ body[data-skin='gravity'] .n-popover .oc-settings .oc-chip.on {
   border-color: #f29c62;
   color: #f29c62;
 }
+
+/* 引力皮肤：深海夜蓝玻璃泳道与浮出胶囊条 */
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free {
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bc, #f29c62) 8%, rgb(14 26 35 / .56));
+  border-color: color-mix(in srgb, var(--bc, #f29c62) 42%, #30424e);
+  box-shadow: 0 8px 24px #0004;
+}
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.oc-lane-collapsed {
+  background: color-mix(in srgb, var(--bc, #f29c62) 12%, #101e29);
+}
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.sel {
+  border-color: #f29c62;
+  box-shadow: 0 0 0 2px rgb(242 156 98 / .28);
+}
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-head {
+  background: color-mix(in srgb, var(--bc, #f29c62) 14%, rgb(16 30 41 / .82));
+  border-color: #30424e;
+}
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-title { color: #e7f0ed; }
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-fold {
+  border-color: #3a505e;
+  background: #ffffff0a;
+  color: #cfe0dd;
+}
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free :is(.oc-lane-count, .oc-lane-chapter) {
+  color: #b7cad4;
+  background: #ffffff10;
+  border-color: #3a505e;
+}
+body[data-skin='gravity'] .app-root[data-skin='gravity'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-empty {
+  color: rgb(165 183 194 / .42);
+}
+body[data-skin='gravity'] .oc-lane-toolbar {
+  background: rgb(18 32 44 / .94);
+  border-color: #30424e;
+  color: #e3eceb;
+  box-shadow: 0 12px 30px #0007;
+}
+body[data-skin='gravity'] .oc-lane-toolbar > button:hover,
+body[data-skin='gravity'] .oc-lane-toolbar .oc-lane-color-btn:hover {
+  background: #253240;
+  color: #f29c62;
+}
+body[data-skin='gravity'] .oc-lane-toolbar .oc-lane-sep { background: #30424e; }
+body[data-skin='gravity'] .oc-lane-color-pop {
+  background: #12202c;
+  border-color: #30424e;
+}

@@ -779,8 +779,11 @@ html body[data-skin='dsh'] .latent-studio .editor-head .title-input,
 html body[data-skin='dsh'] .editor-head .title-input {
   display: block;
   width: 100%;
-  /* !important：拆窗里宿主 --editor-font 仍可能作用于 input，标题必须钉死宋体 */
+  /* 章题保留宋体；由 ChapterTitleField 按实际折行测高。 */
   font-family: var(--ls-serif) !important;
+  max-height: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   padding: 0;
   border: 0;
   font-size: 26px;
@@ -953,7 +956,7 @@ html body[data-skin='dsh'] .rich-host .rich-inner {
   max-width: 100%;
 }
 
-/* 8.4 正文排版：宋体 17.5px / 1.95 / .01em / 首行缩进 2em / 段距 0 */
+/* 8.4 编辑、阅读、独立窗均使用正文偏好；富文本自身的局部字号仍可覆盖继承值。 */
 .latent-studio .rich-host .rich-inner .tiptap,
 .latent-studio .rich-host .tiptap,
 html body[data-skin='dsh'] .latent-studio .rich-host .rich-inner .tiptap,
@@ -966,7 +969,7 @@ html body[data-skin='dsh'] .rich-host .tiptap {
   padding: 0;
   min-height: 40vh;
   outline: none;
-  font-family: var(--ls-serif);
+  font-family: var(--editor-font, var(--ls-serif));
   font-size: var(--editor-fs, var(--ls-fs));
   line-height: 1.95;
   letter-spacing: .01em;
@@ -974,11 +977,11 @@ html body[data-skin='dsh'] .rich-host .tiptap {
   text-align: justify;
   text-justify: inter-ideograph;
 }
-/* 8.4.1 正文硬钉宋体：设计稿正文是宋体，插件版不受 --editor-font 影响（工作台与拆窗同一套字） */
-html body[data-skin='dsh'] .latent-studio .rich-host .rich-inner .tiptap,
-.latent-studio .rich-host .rich-inner .tiptap,
-html body[data-skin='dsh'] .rich-host .rich-inner .tiptap {
-  font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun, serif !important;
+.latent-studio .editor-wrap .ed-read-title,
+.latent-studio .editor-wrap .ed-compact-title {
+  font-family: var(--ls-serif);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .latent-studio .rich-host .tiptap p,
 html body[data-skin='dsh'] .latent-studio .rich-host .tiptap p,
@@ -1787,19 +1790,10 @@ html body[data-skin='dsh'] .latent-studio .side-panel .n-tree :is([data-kind='ch
   animation: st-marquee 7s linear infinite;
 }
 
-/* ==== 30（追加修正）· 写作顶部版式：.ed-latin / .ed-rule / .ed-goal
- * 头部 block 布局必须无条件成立：宿主 Electron 可能是 Chromium 104，不认 :has()，
- * 若把显示交给 :has，标题/眉标/朱记/目标行会退回 flex 横排。下面带 :has 的那对选择器
- * 只作为同值声明保留（兼容旧引用），不再是唯一生效条件。 ==== */
+/* 章号、朱线与字数行使用原来的纵向排版。 */
 .latent-studio .editor-head,
 html body[data-skin='dsh'] .latent-studio .editor-head,
 html body[data-skin='dsh'] .editor-head {
-  display: block;
-  padding: 0 0 12px;
-}
-.latent-studio .editor-head:has(:is(.ed-latin, .ed-rule, .ed-goal)),
-html body[data-skin='dsh'] .latent-studio .editor-head:has(:is(.ed-latin, .ed-rule, .ed-goal)),
-html body[data-skin='dsh'] .editor-head:has(:is(.ed-latin, .ed-rule, .ed-goal)) {
   display: block;
   padding: 0 0 12px;
 }
@@ -2067,12 +2061,7 @@ html body[data-skin='dsh'] .latent-studio .side-panel .side-more:hover {
   color: var(--ls-ink);
 }
 
-/* ==== 41（追加修正）· 工具栏可见项对齐设计稿
- * 设计：撤销 重做 │ B I U S │ 正文 H1 H2 H3 │ 更多功能 ⌄ 发送 DSH
- * 「主行不放字号/颜色/底色/链接/书签/纸面」由模板负责搬进「更多功能」弹层；
- * 本皮肤不再按 [data-act=…] 或 .n-select 全局隐藏，否则弹层里的同名控件会一起消失。
- * 正文与 H1-H3 在所有宽度都保留。 ==== */
-/* 正文 / H1 / H2 / H3 全宽度可见：本条后置覆盖 §11 在 ≤560 对 h1/h2/h3 的 display:none */
+/* 41 · 工具栏有足够宽度时平铺段落格式，窄栏移入更多功能。 */
 .latent-studio .editor-toolbar :is([data-act='paragraph'], [data-act='h1'], [data-act='h2'], [data-act='h3']),
 html body[data-skin='dsh'] .latent-studio .editor-toolbar :is([data-act='paragraph'], [data-act='h1'], [data-act='h2'], [data-act='h3']) {
   display: inline-flex;
@@ -3459,10 +3448,6 @@ html body[data-skin='dsh'] .v-binder-follower-content:has(> .tb-more) {
 }
 
 
-/* ==== 42（桌面接入）· 章头版式容器
- * 插件版章头是「大标题 + 拉丁章号副标题 + 朱线 + 字数目标行」，没有章序号轨；
- * 桌面版 EditorPane 的标题区原本是横排一行。这里只补版式用到的两个容器，
- * 标题/下拉/字数的字号与颜色仍由 §8、§30 的既有规则负责。 */
 .latent-studio .editor-head .ed-head-latent,
 html body[data-skin='dsh'] .editor-head .ed-head-latent {
   display: flex;
@@ -3472,8 +3457,6 @@ html body[data-skin='dsh'] .editor-head .ed-head-latent {
   min-width: 0;
 }
 
-/* 主列：标题 + 拉丁副标题 + 朱线 + 目标行。
- * 章序号轨删掉后这里只剩一个子项，但 flex:1 1 auto 仍决定整列拉满页宽，不能省。 */
 .latent-studio .editor-head .ed-head-main,
 html body[data-skin='dsh'] .editor-head .ed-head-main {
   flex: 1 1 auto;
@@ -3481,6 +3464,10 @@ html body[data-skin='dsh'] .editor-head .ed-head-main {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+@media (max-height: 640px) {
+  html body[data-skin='dsh'] .latent-studio .editor-wrap > .editor-toolbar { margin-bottom: 2px; }
 }
 
 /* ==== 44（桌面接入）· 品牌字面回到 sans

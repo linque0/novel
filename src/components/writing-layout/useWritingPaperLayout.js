@@ -22,7 +22,8 @@ export function useWritingPaperLayout(ui, enabled) {
     const frame = paperFrame.value.getBoundingClientRect()
     const wrap = editorWrap.value.getBoundingClientRect()
     const next = { w: editorWrap.value.clientWidth, h: Math.max(0, Math.floor(wrap.bottom - frame.top - 12)) }
-    if (next.w !== limits.value.w || next.h !== limits.value.h) cancel()
+    // 横向拖动时章题可能重新折行，不能因可用高度随之变化而撤销这次调宽。
+    if (next.w !== limits.value.w || (next.h !== limits.value.h && start?.axis !== 'x')) cancel()
     limits.value = next
     actual.value = { w: Math.round(frame.width), h: Math.round(frame.height) }
   }

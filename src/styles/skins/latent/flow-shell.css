@@ -21,15 +21,18 @@ html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow] :is(.wb
   z-index: 1;
   background: transparent;
 }
-/* 拆窗顶栏自带实底（PanelHost 的 scoped .panel-topbar{background:var(--bg-panel)}），底在上沿断开流动背板；
- * 主窗口皮肤是把这个牌面擦成玻璃的（latent-shelf.css:45-52、latent-studio 顶栏同理），拆窗跟同一套。 */
+/* 拆窗顶栏与保存提示在同一块玻璃上，文字跟随面板主题。 */
 html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow] .panel-topbar {
   position: relative;
   z-index: 40;
+  color: var(--panel-ink);
   background-color: var(--panel-glass);
   -webkit-backdrop-filter: blur(20px) saturate(1.5);
   backdrop-filter: blur(20px) saturate(1.5);
   border-bottom: 1px solid var(--panel-line);
+}
+html body[data-skin='dsh'] .panel-host[data-flow] .panel-topbar .save-badge {
+  color: var(--panel-muted);
 }
 
 /* ---- 2. 背景层：脱流钉满壳层，层级 = 背景 0 < 内容 1 < 顶栏 40（与 latent-studio.css §15 同一套几何）---- */
@@ -64,17 +67,17 @@ html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow] .st-lay
   pointer-events: none;
   background: radial-gradient(ellipse at center, transparent 48%, rgb(3 4 7 / .12) 100%);
 }
-/* 噪声与 latent-shelf.css:41 同一份 data:image/svg+xml：三处背板是同一块底，颗粒感必须同源 */
+/* 流动底纹理只作用于背板。 */
 html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow] .st-layer.grain {
   opacity: .05;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.6'/%3E%3C/svg%3E");
 }
 
-/* ---- 3. 玻璃：侧栏/批注栏 62%、主区 52%，都留得下流动底；--ns-layer-1 深色回退 #232324 ---- */
+/* ---- 3. 侧栏与主区共用面板底色，正文由稿纸单独承载。 ---- */
 html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow] :is(.side-panel, .right-panel),
 html body[data-skin='dsh'] .latent-export-dialog.n-modal.n-card {
   background-color: var(--panel-glass);
-  /* 材质表还给侧栏铺了 --ls-glass-fill 渐变，留着会把 62% 又拉回实底 */
+  /* 避免叠加组件材质表的 --ls-glass-fill 渐变。 */
   background-image: none;
   border: 1px solid var(--panel-line);
   border-radius: 20px;
@@ -97,12 +100,11 @@ html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow]:not([da
   color: var(--panel-ink);
 }
 
-/* ---- 4. 大纲 / 设定两页：宿主在这两个模块里各自多铺了一层不透明地面，52% 玻璃压在它上面，
- *      流动底到画布下沿就断了。按模块单独拆，其余模块与正文页一条不动。 ---- */
+/* ---- 4. 大纲与设定移除不透明背景，让共用玻璃下的流动底保持连续。 ---- */
 
 /* 4.1 大纲：三层地面叠在一起——外壳 .outline-surface（dsh.css:1150）、.om-wrap（:1154），
  * 以及真正铺满画布的那两块 .om-wrap .oc-canvas（:1316）与 .om-wrap .oc-canvas-surface（:1323，权重 (0,6,2)）。
- * 全部撤成透明，地面交给 .center-pane 的 52% 玻璃，与人物/灵感同档。
+ * 面板材质由 .center-pane 统一提供。
  * 这里刻意复刻 dsh 的 .om-wrap 层级取同权重，靠「flow-shell.css 在 dsh.css 之后引入」压过它；
  * 点阵保持 dsh 关掉的状态（:1325 background-image: none），画布透明度滑块在插件皮肤下本就只剩点阵可淡出。 */
 html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow][data-module='outline'] :is(.outline-surface, .om-wrap) {
@@ -113,7 +115,7 @@ html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow][data-mo
 }
 
 /* 4.2 设定：外层 .lore-surface（dsh.css:766）本来就是 --ns-bg 实底，撤掉即可露出主区玻璃；
- * 内层 .ob-editor（dsh.css:823，--nsx-glass-1≈88%）才是那块近黑的板，按主区同档收到 52% + 磨砂。 */
+ * 内层 .ob-editor 与主区使用相同的玻璃和磨砂效果。 */
 html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow][data-module='lore'] .lore-surface {
   background: transparent;
 }
@@ -124,7 +126,7 @@ html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow][data-mo
 }
 /* 4.3 大纲文本视图：默认看到的就是它（dsh.css:1640 .outline-text-body 铺 --ns-bg 实底，
  * 这才是那块 30 个采样点全是 rgb(21,21,23) 的平板 —— 画布视图的 .oc-canvas* 另外在 4.1 里处理）。
- * 内容面自己不再铺底，地面交给 .center-pane 的 52% 玻璃，与人物/灵感同档；文字色沿用宿主令牌。 */
+ * 内容面沿用 .center-pane 的玻璃，文字色沿用宿主令牌。 */
 html body[data-skin='dsh'] :is(.workbench-shell, .panel-host)[data-flow][data-module='outline'] .outline-text-body {
   background: transparent;
 }

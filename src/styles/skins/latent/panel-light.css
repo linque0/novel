@@ -1,17 +1,13 @@
 /* 隐现（dsh）皮肤 · 浅色面板全模块样式层。
  * 严格限定于 html body[data-skin='dsh'][data-ns-panel-theme='light']，深色模式（dark）完全不受影响。
  * 材质基准采用「暖霜毛玻璃」体系（分层通透 + 高饱和磨砂 + 1px 亮白高光边框 + 顶部内高光与微光泽）：
- *   - 侧栏玻璃 --panel-glass-side (76% 暖米白毛玻璃 + blur 24px saturate 1.52)
- *   - 主读写区 --panel-glass-main (70% 暖纸毛玻璃，透出流动底色晕染)
- *   - 正文稿纸 --panel-paper (81% 温润微透暖纸 + blur 26px saturate 1.35)
- *   - 浮层 / 菜单 --panel-card (89% 暖霜浮层玻璃，保持干净不串字)
+ *   侧栏、主区与稿纸沿用不同的透光度，保留流动底色与面板层次。
  * 画布舞台（大纲画布、设定视觉导图中心、人物关系剧场中心）与书架封面保持原有通透深玻璃。 */
 
 /* ==================== §0 浅色面板扩展令牌 ==================== */
 html body[data-skin='dsh'][data-ns-panel-theme='light'] {
-  --panel-glass-side: rgb(249 245 237 / .76);
+  --panel-glass-side: var(--panel-glass);
   --panel-glass-main: rgb(252 248 240 / .70);
-  --panel-card: rgb(255 252 246 / .89);
   --panel-card-soft: rgb(255 252 246 / .64);
   --panel-field: rgb(37 38 48 / .055);
   --panel-field-hover: rgb(37 38 48 / .09);
@@ -44,7 +40,6 @@ html body[data-skin='dsh'][data-ns-panel-theme='light'] {
   --panel-shadow-pop: var(--panel-pop-shadow);
   --ns-scroll-thumb: rgb(37 38 48 / .24);
   --ns-scroll-thumb-hover: rgb(37 38 48 / .40);
-  color-scheme: light;
 }
 
 /* ==================== §1 设置页与桌面专属设置细节补强 ==================== */
@@ -212,22 +207,7 @@ html body[data-skin='dsh'][data-ns-panel-theme='light'] .n-modal:has(.ai-mc) .n-
   --n-border-focus: 1px solid var(--panel-accent) !important;
 }
 
-/* ==================== §2 正文工作台与顶栏搜索浮层 ==================== */
-html body[data-skin='dsh'][data-ns-panel-theme='light'] .app-topbar-shell .app-topbar[data-topbar-page]:not([data-topbar-page='settings']) .app-topbar-search-panel {
-  background: var(--panel-glass-sheen), var(--panel-card);
-  border: 1px solid var(--panel-glass-border);
-  -webkit-backdrop-filter: var(--panel-pop-filter);
-  backdrop-filter: var(--panel-pop-filter);
-  box-shadow: var(--panel-pop-shadow);
-  color: var(--panel-ink);
-}
-html body[data-skin='dsh'][data-ns-panel-theme='light'] .app-topbar-shell .app-topbar[data-topbar-page]:not([data-topbar-page='settings']) .app-topbar-search-panel input {
-  color: var(--panel-ink);
-}
-html body[data-skin='dsh'][data-ns-panel-theme='light'] .app-topbar-shell .app-topbar[data-topbar-page]:not([data-topbar-page='settings']) .app-topbar-search-panel input::placeholder {
-  color: var(--panel-quiet);
-}
-
+/* ==================== §2 正文工作台 ==================== */
 /* 拆窗顶栏同步浅色暖霜玻璃 */
 html body[data-skin='dsh'][data-ns-panel-theme='light'] :is(.workbench-shell, .panel-host)[data-flow] .panel-topbar {
   background-color: var(--panel-glass-side);
@@ -286,7 +266,7 @@ html body[data-skin='dsh'][data-ns-panel-theme='light'] .tb-pick-swatches .tb-sw
   border-color: var(--panel-border-mid);
 }
 
-/* 正文左右侧栏、稿纸温润微透、收起细轨与窄屏抽屉 */
+/* 正文左右侧栏、稿纸、收起细轨与窄屏抽屉 */
 html body[data-skin='dsh'][data-ns-panel-theme='light'] :is(.workbench-shell, .panel-host)[data-flow] :is(.side-panel, .right-panel) {
   background-color: var(--panel-glass-side);
   background-image: var(--panel-glass-sheen);
@@ -958,10 +938,10 @@ html body[data-skin='dsh'][data-ns-panel-theme='light'] .lore-shell[data-view] .
   background: rgb(37 38 48 / .13);
   border-left-color: rgb(37 38 48 / .13);
 }
-html body[data-skin='dsh'][data-ns-panel-theme='light'] [data-module='lore'] .lore-main .lore-surface .ob-row > .ob-bullet::before {
+html body[data-skin='dsh'][data-ns-panel-theme='light'] :is([data-module='lore'] .lore-main .lore-surface, [data-lore-sort-ghost]) .ob-row > .ob-bullet::before {
   background: #6c6a7a;
 }
-html body[data-skin='dsh'][data-ns-panel-theme='light'] [data-module='lore'] .lore-main .lore-surface .ob-row > .ob-bullet.has-children::before {
+html body[data-skin='dsh'][data-ns-panel-theme='light'] :is([data-module='lore'] .lore-main .lore-surface, [data-lore-sort-ghost]) .ob-row > .ob-bullet.has-children::before {
   background: #4b4958;
   box-shadow: 0 0 0 3px rgb(37 38 48 / .10);
 }
@@ -1595,30 +1575,7 @@ html body[data-skin='dsh'][data-ns-panel-theme='light'] .snip-mobile-groups butt
   }
 }
 
-/* 大纲工作区，暖霜玻璃与画布共用文字和高亮色。 */
-html body[data-skin='dsh'][data-ns-panel-theme='light'] .outline-strict .ow-workspace {
-  --map-ink: #2d2a36;
-  --map-muted: #514d5c;
-  --map-subtle: #686373;
-  --map-rule: rgb(56 48 38 / .14);
-  --map-hover: rgb(56 48 38 / .075);
-  --map-strong: rgb(56 48 38 / .28);
-  --map-controls: rgb(255 252 248 / .93);
-  --map-card: rgb(252 250 246 / .94);
-  --map-shadow: 0 4px 14px rgb(42 34 24 / .08);
-  --map-mint: #2b7665;
-  --map-selected: rgb(66 142 124 / .26);
-  --map-ground: rgb(249 246 240 / .81);
-  --map-dots: rgb(56 48 38 / .15);
-  --map-section: rgb(255 253 248 / .48);
-  --map-note: #96621a;
-  --map-ref: #4b6396;
-  --map-anchor: #36735a;
-  --map-volume: #796345;
-}
-html body[data-skin='dsh'][data-ns-panel-theme='light'] .outline-strict .ow-workspace .ow-main .om-wrap.story-map .oc-canvas .om-inner .oc-node.oc-event {
-  --card-accent: var(--role-light);
-}
+/* ==================== §6 大纲工作区（侧栏 / 详情 / 文本视图 / 浮层；保留画布舞台深玻璃） ==================== */
 html body[data-skin='dsh'][data-ns-panel-theme='light'] .outline-strict.outline-strict.outline-strict.outline-strict :is(.ow-left, .ow-right) {
   border: 1px solid var(--panel-glass-border);
   background: var(--panel-glass-sheen), var(--panel-glass-side);

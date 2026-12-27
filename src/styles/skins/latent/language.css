@@ -6,16 +6,15 @@
  * 根选择器带 html，是为了压过 dsh.css 里 body[data-skin='dsh'] .original-shelf .app-topbar
  * 那类 (0,3,1) 的组合；本文件在 index.js 里排在 dsh.css 之后，同权重时也是后写为胜。 */
 
-/* ---- 令牌：浅色为默认（宿主没给 data-ns-dark 时走这一段）---- */
+/* 宿主模式沿用 --ns-*，未注入时与本地面板同色。 */
 html body[data-skin='dsh'] {
-  /* 三级玻璃：数字越大越薄。浅色底不需要那么厚的白，所以比暗色整体低一档。 */
-  --nsx-glass-1: color-mix(in srgb, var(--ns-layer-1, #fafafa) 66%, transparent);
-  --nsx-glass-2: color-mix(in srgb, var(--ns-layer-1, #fafafa) 46%, transparent);
-  --nsx-glass-3: color-mix(in srgb, var(--ns-layer-1, #fafafa) 26%, transparent);
-  --nsx-line: var(--ns-border-2, rgba(15, 17, 21, 0.10));
-  --nsx-ink-1: var(--ns-label-1, #0f1115);
-  --nsx-ink-2: var(--ns-label-2, #61666b);
-  --nsx-ink-3: var(--ns-caption, #81858c);
+  --nsx-glass-1: color-mix(in srgb, var(--ns-layer-1, var(--panel-base)) 90%, transparent);
+  --nsx-glass-2: color-mix(in srgb, var(--ns-layer-1, var(--panel-base)) 46%, transparent);
+  --nsx-glass-3: color-mix(in srgb, var(--ns-layer-1, var(--panel-base)) 26%, transparent);
+  --nsx-line: var(--ns-border-2, var(--panel-line));
+  --nsx-ink-1: var(--ns-label-1, var(--panel-ink));
+  --nsx-ink-2: var(--ns-label-2, var(--panel-muted));
+  --nsx-ink-3: var(--ns-caption, var(--panel-quiet));
   /* 浅色要看清玻璃后面的东西，模糊半径反而可以小一点。 */
   --nsx-blur: 18px;
   --nsx-pill: 999px;
@@ -24,31 +23,18 @@ html body[data-skin='dsh'] {
   --nsx-sans: -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
   --nsx-shadow-1: 0 1px 2px rgba(15, 17, 21, 0.06), 0 6px 18px rgba(15, 17, 21, 0.08);
   --nsx-shadow-2: 0 12px 36px rgba(15, 17, 21, 0.16), 0 2px 6px rgba(15, 17, 21, 0.08);
-  --nsx-topbar-h: 64px;
-  /* 顶栏是浮起来的胶囊（上下各留 8px），正文页抽屉与遮罩的 top 吃这个高度才不会钻进胶囊里。 */
+  /* 顶栏沿用 dsh.css 的四档高度，保留抽屉与遮罩的上下留白。 */
   --ns-topbar-h: calc(var(--nsx-topbar-h) + 16px);
 }
 
 /* ---- 令牌：暗色分支 ---- */
 html body[data-ns-panel-theme='dark'][data-skin='dsh'] {
-  --nsx-glass-1: color-mix(in srgb, var(--ns-layer-1, #232324) 88%, transparent);
-  --nsx-glass-2: color-mix(in srgb, var(--ns-layer-1, #232324) 70%, transparent);
-  --nsx-glass-3: color-mix(in srgb, var(--ns-layer-1, #232324) 50%, transparent);
-  --nsx-line: var(--ns-border-2, rgba(255, 255, 255, 0.12));
-  --nsx-ink-1: var(--ns-label-1, #f9fafb);
-  --nsx-ink-2: var(--ns-label-2, #cfd3d6);
-  --nsx-ink-3: var(--ns-caption, #81858c);
+  --nsx-glass-1: color-mix(in srgb, var(--ns-layer-1, var(--panel-base)) 92%, transparent);
+  --nsx-glass-2: color-mix(in srgb, var(--ns-layer-1, var(--panel-base)) 70%, transparent);
+  --nsx-glass-3: color-mix(in srgb, var(--ns-layer-1, var(--panel-base)) 50%, transparent);
   --nsx-blur: 24px;
   --nsx-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.36), 0 10px 28px rgba(0, 0, 0, 0.44);
   --nsx-shadow-2: 0 18px 48px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.40);
-}
-
-/* 顶栏三档高度与书架卡宽同步（64 / 52 / 44）：只收高度，内容不降级。 */
-@media (max-width: 899px) {
-  html body[data-skin='dsh'] { --nsx-topbar-h: 52px; }
-}
-@media (max-width: 559px) {
-  html body[data-skin='dsh'] { --nsx-topbar-h: 44px; }
 }
 
 /* ---- 外壳：把 AutoHideTopbar 自带的底板擦掉，胶囊才浮在页面背景上 ---- */
@@ -319,17 +305,17 @@ html body[data-skin='dsh'] :is(.app-topbar, .original-shelf .app-topbar) [data-t
     color: var(--nsx-ink-1);
   }
 }
-/* ---- 弹层：与顶栏同一套玻璃，modal / card / popover / 菜单 / dialog 共用一份 ---- */
-html body[data-skin='dsh'] :is(.n-modal, .n-card, .n-popover, .n-dropdown-menu, .n-dialog) {
-  background-color: var(--nsx-glass-1);
+/* 浮层会传送到 body，避免依赖书架或工作台的局部变量。
+   底色、文字、边界在同一层切换，加载宿主和组件样式的先后不改变配对。 */
+html body[data-skin='dsh'] :is(.n-modal, .n-card, .n-popover, .n-dropdown-menu, .n-dialog, .n-base-select-menu) {
+  background-color: var(--panel-card);
   -webkit-backdrop-filter: blur(var(--nsx-blur)) saturate(1.4);
   backdrop-filter: blur(var(--nsx-blur)) saturate(1.4);
-  border: 1px solid var(--nsx-line);
+  border: 1px solid var(--panel-line);
   border-radius: var(--nsx-radius-lg);
   box-shadow: var(--nsx-shadow-2);
-  color: var(--nsx-ink-1);
+  color: var(--panel-ink);
 }
-
 /* 下拉菜单在 body 下共享，文字行高与整行的命中高度独立。 */
 html body[data-skin='dsh'] .n-dropdown-menu {
   --menu-tint: var(--panel-accent, #a8d4bc);

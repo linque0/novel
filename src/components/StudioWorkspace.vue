@@ -18,16 +18,20 @@ let dispose,previousFlush,flushOnClose,previousPrepare,preparePanel
 onMounted(()=>{
   mounted.value=true
   previousFlush=window.__flushNow
-  flushOnClose=async()=>{await story.prepareForClose();await useCreativeWorkflowStore().prepareForClose();await autosave.flushAll();if(ui.autosave.pending)throw new Error('编辑尚未保存，请处理保存错误后再关闭')}
+  flushOnClose=async()=>{
+    if (autosave.composing) throw new Error('请先完成输入法组字，再关闭窗口')
+    await story.prepareForClose()
+    await useCreativeWorkflowStore().prepareForClose()
+    return autosave.flushStrict()
+  }
   window.__flushNow=flushOnClose
   previousPrepare=window.__prepareForPanel
-  preparePanel=async()=>{await autosave.flushAll();if(ui.autosave.pending)throw new Error('正文尚未保存，无法移交编辑权')}
+  preparePanel=()=>autosave.flushStrict()
   window.__prepareForPanel=preparePanel
   dispose=registerChapterEditorBridge({getWorkId:()=>work.work?.id,ensure:async chapterId=>{
     if(!work.liveChapters.some(c=>c.id===chapterId))throw new Error('目标章节不存在')
     if(isPopped(work,'chapter',chapterId))throw new Error('正文编辑权在另一窗口，请先关闭该正文窗口')
-    await autosave.flushAll()
-    if(ui.autosave.pending)throw new Error('正文尚未保存，请处理保存错误后重试')
+    await autosave.flushStrict()
     work.selChapterId=chapterId;work.selVolumeId=work.activeChapter?.volumeId||null
     await nextTick()
     const ed=window.__ns?.editor,target=window.__ns?.editorTarget

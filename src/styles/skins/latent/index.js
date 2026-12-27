@@ -18,7 +18,7 @@ import './characters-fusion.css'
 import './settings-fusion.css'
 /* 桌面版专属设置页（模型设置 / 知识库模型）的适配层：必须排在外壳骨架之后，才压得住嵌入控件自带的旧类 */
 import './settings-desktop.css'
-/* 模块级样式：人物 / 设定 / 灵感 / 统计 / 书架 / 正文 */
+/* 人物、设定、灵感、统计的模块级样式。 */
 import './chars-shell.css'
 import './chars-roster.css'
 import './chars-dossier.css'
@@ -31,7 +31,7 @@ import './lore-free-tree.css'
 import './snippets-fusion.css'
 import './writing-stats.css'
 import './writing-stats-fusion.css'
-import './latent-shelf.css'
+/* 书架样式由 LatentShelf.vue 按组件加载，避免再注册一份全局规则。 */
 import './panel-material.css'
 import './panel-light.css'
 import './shallow-dream.css'

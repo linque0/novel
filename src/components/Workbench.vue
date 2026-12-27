@@ -2,17 +2,17 @@
      协调顶部模块导航与自动隐藏顶栏、正文/大纲/设定/人物/灵感五大模块切换、
      幻流 WebGL 流动背景与液态转场挂载，以及右侧「恍然梦」AI 助手停靠列与分窗锁联动。 -->
 <script setup>
-import { computed, nextTick, ref, provide, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, ref, provide, onMounted, onBeforeUnmount, watch } from 'vue'
 import { NButton, NDropdown, useMessage } from 'naive-ui'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
+import { hasEditorOverlay, useEditorMode } from '../composables/useEditorMode.js'
 import { useAiStore } from '../stores/ai'
 import OIcon from './OIcon.vue'
 import AppTopbar from './AppTopbar.vue'
 import OriginalSaveStatus from './OriginalSaveStatus.vue'
 import { useOriginalAppearance } from '../composables/useOriginalAppearance'
 import { useOriginalPanes } from '../composables/useOriginalPanes'
-import { originalSaveState } from '../services/original-workspace.mjs'
 import DreamModeEntries from './agent/DreamModeEntries.vue'
 import {enterDreamMode,enterLightSleepMode} from '../services/ai/entry-modes.js'
 import { WORK_NAVIGATION } from './app-navigation'
@@ -23,7 +23,8 @@ import SnippetList from './SnippetList.vue'
 import CandidateEditor from './agent/CandidateEditor.vue'
 import {useStoryStore} from '../stores/story.js'
 const story=useStoryStore()
-import { autosave } from '../services/autosave.js'
+import { autosave, SAVE_LABEL } from '../services/autosave.js'
+import { requestWritingPreview } from '../services/writing-preview.js'
 import OutlineCenter from './OutlineCenter.vue'
 import CharacterCenter from './CharacterCenter.vue'
 import MubuView from './MubuView.vue'
@@ -62,6 +63,16 @@ import { useGlazeDrawers } from '../composables/useGlazeDrawers'
 
 const work = useWorkStore()
 const ui = useUiStore()
+const { mode: editorMode, switchMode, canEnterMode } = useEditorMode(ui, work)
+watch(() => work.tab, tab => {
+  if (tab !== 'chapters' && editorMode.value !== 'edit') switchMode('edit')
+})
+const OutlineProduction = defineAsyncComponent(() => import('./ai/OutlineProduction.vue'))
+const routeSelection = ref(null)
+provide('openOutlineProduction', (ids = []) => {
+  if (ui.experimentalAiEnabled && !nsPlugin) routeSelection.value = ids
+})
+watch(() => [work.work?.id, ui.experimentalAiEnabled], () => { routeSelection.value = null })
 const { museumActive, museumPopoverClass } = useGlazeMuseum()
 const museum = computed(() => ui.skin === 'glaze')
 const shell = ref(null)
@@ -74,7 +85,7 @@ const { narrow, drawer, modalDrawer, closeDrawer, toggleDrawer } = useGlazeDrawe
 const latentSkin = computed(() => isLatentSkin(ui.skin))
 const writingLayout = computed(() => latentSkin.value && work.tab === 'chapters')
 const latentSidebarOwned = computed(() => latentSkin.value && ['lore', 'characters', 'snippets'].includes(work.tab))
-const showDirectory = computed(() => !latentSidebarOwned.value && !ui.focusMode && !ui.readMode && !modulePopped.value && !(crimson.value && ['chapters','outline','lore','characters','snippets'].includes(work.tab)) && !(latentSkin.value && work.tab === 'outline'))
+const showDirectory = computed(() => !latentSidebarOwned.value && editorMode.value === 'edit' && !modulePopped.value && !(crimson.value && ['chapters','outline','lore','characters','snippets'].includes(work.tab)) && !(latentSkin.value && work.tab === 'outline'))
 /* 隐现大纲以画布进入：store 的 outlineView 默认 'text' 被旧皮肤组件共用，不能改；
    这里只在隐现大纲首次出现时补种一次，之后用户自己切 画布/文本 不再被覆盖。 */
 let outlineCanvasSeeded = false
@@ -83,7 +94,7 @@ watch(() => latentSkin.value && work.tab === 'outline', (on) => {
   outlineCanvasSeeded = true
   if (work.outlineView === 'text') work.outlineView = 'canvas'
 }, { immediate: true })
-const showNotes = computed(() => !!work.activeChapter && !crimson.value && !ui.focusMode && !ui.readMode && !modulePopped.value && work.tab === 'chapters')
+const showNotes = computed(() => !!work.activeChapter && !crimson.value && editorMode.value === 'edit' && !modulePopped.value && work.tab === 'chapters')
 /* 目录栏（正文页即章节栏）开合：大纲模块沿用自有开合，其余模块共用 sidePanelOpen */
 const dirVisible = computed(() => (work.tab === 'outline' ? ui.outlineSideOpen : ui.sidePanelOpen))
 function toggleDirectory() {
@@ -102,7 +113,6 @@ watch(() => work.activeChapter?.id, id => { if (!id && drawer.value === 'notes')
 const ai = useAiStore()
 async function returnToShelf(){
   if(new URLSearchParams(location.search).get('panel')?.startsWith('agent:'))return window.native?.panelCloseSelf()
-  if(original.value){await autosave.flushAll();if(ui.autosave.pending||ui.autosave.error){msg.error('仍有内容未保存，请重试保存后再返回书单');return}}
   return runFlowTransition(() => work.closeWork(), {
     skin: ui.skin,
     afterCommit: async () => { await nextTick(); await nextTick() }
@@ -116,7 +126,7 @@ async function enterAiMode(mode){
   if(entryBusy.value)return
   entryBusy.value=true
   try{
-    const context={ui,work,flush:()=>autosave.flushAll(),toggle:true,isDetached:()=>isPopped(work,'ai',''),focusDetached:()=>focusPopped(work,'ai','')}
+    const context={ui,work,flush:()=>autosave.flushStrict(),toggle:true,isDetached:()=>isPopped(work,'ai',''),focusDetached:()=>focusPopped(work,'ai','')}
     await (mode==='dream'?enterDreamMode(context):enterLightSleepMode(context))
   }catch(e){msg.error(e.message)}finally{entryBusy.value=false}
 }
@@ -133,6 +143,7 @@ const bookmarkOptions = computed(() => {
 function onBookmarkSelect(key) {
   const b = work.bookmarks.find((x) => x.id === key)
   if (!b) return
+  if (requestWritingPreview(work, { kind: 'chapter', id: b.targetId, workId: b.workId || work.work?.id })) return
   selectTab('chapters')
   work.selChapterId = b.targetId
   const c = work.chapters.find((x) => x.id === b.targetId)
@@ -147,6 +158,7 @@ function selectTab(key) {
     work.tab = key
   }, {
     skin: ui.skin,
+    scene: 'module',
     afterCommit: async () => { await nextTick(); await nextTick() }
   })
 }
@@ -177,18 +189,19 @@ const moreOptions = computed(() => [
   { label: '拆出独立窗口', key: 'split', children: splitOptions.value.map(o => ({ ...o, key: 'split:' + o.key })) },
   { label: '章节书签', key: 'bookmarks', children: bookmarkOptions.value.map(o => ({ ...o, key: 'bookmark:' + o.key })) },
   { label: dirVisible.value ? '收起目录栏' : '展开目录栏', key: 'dir' },
-  { label: ui.focusMode ? '退出沉浸' : '沉浸写作', key: 'focus' },
-  ...(ui.skin === 'crimson' ? [{ label: '重播开场', key: 'replay' }] : []),
-  ...(work.tab === 'chapters' ? [{ label: ui.readMode ? '退出阅读' : '阅读模式', key: 'read' }] : [])
+  ...(work.tab === 'chapters' ? [
+    { label: ui.focusMode ? '退出沉浸' : '沉浸写作', key: 'focus', disabled: !ui.focusMode && !canEnterMode.value },
+    { label: ui.readMode ? '退出阅读' : '阅读模式', key: 'read', disabled: !ui.readMode && !canEnterMode.value }
+  ] : []),
+  ...(ui.skin === 'crimson' ? [{ label: '重播开场', key: 'replay' }] : [])
 ])
 function onMore(key) {
   if (key === 'assistant') return taskLauncher.value?.open()
   if (key.startsWith('split:')) return onSplit(key.slice(6))
   if (key.startsWith('bookmark:')) return onBookmarkSelect(key.slice(9))
   if (key === 'dir') return toggleDirectory()
-  if (key === 'focus') ui.focusMode = !ui.focusMode
+  if (key === 'focus' || key === 'read') return switchMode(editorMode.value === key ? 'edit' : key)
   if (key === 'replay') return playStage()
-  if (key === 'read') ui.readMode = !ui.readMode
   if (key === 'settings') openSettings()
 }
 
@@ -200,7 +213,7 @@ const narrowActions = computed(() => latentSkin.value ? [] : [
   { label: '更多', key: 'more', children: moreOptions.value }
 ])
 function onTopbarAction(key) {
-  if(key==='retry-save')return autosave.flushAll()
+  if(key==='retry-save')return autosave.saveNow()
   if (key === 'search') return (ui.searchOpen = true)
   if (key === 'history') {
     if (work.tab !== 'chapters' || !work.activeChapter) return
@@ -225,7 +238,7 @@ function openNotesDrawer() {
 function syncNarrowView(event) {
   if (!event.matches) narrowNotesOpen.value = false
 }
-watch(() => work.tab, () => { narrowNotesOpen.value = false })
+watch([() => work.tab, editorMode], () => { narrowNotesOpen.value = false })
 watch(() => work.activeChapter?.id, () => { if (!chapterNotes.value.length) narrowNotesOpen.value = false })
 
 const fmtTime = (t) => {
@@ -233,14 +246,11 @@ const fmtTime = (t) => {
   const p = (n) => String(n).padStart(2, '0')
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
-const badgeClass = computed(() => (ui.autosave.saving ? 'saving' : ui.autosave.pending ? 'dirty' : ''))
-/* 窄栏顶栏保存点（<560 顶栏动作整条隐藏后仍需可见）：saving > dirty > saved；
- * autosave 目前只报 saving/pending，error 留给后续接线。 */
-const saveState = computed(() => original.value ? originalSaveState(ui.autosave) : (ui.autosave.saving ? 'saving' : ui.autosave.pending ? 'dirty' : 'saved'))
+const saveState = computed(() => autosave.state)
+const badgeClass = computed(() => saveState.value === 'saved' ? '' : saveState.value === 'saving' ? 'saving' : 'dirty')
 const badgeText = computed(() => {
-  if (ui.autosave.saving) return '保存中…'
-  if (ui.autosave.pending) return `${ui.autosave.pending} 处待保存`
-  return ui.autosave.lastSavedAt ? `已保存 ${fmtTime(ui.autosave.lastSavedAt)}` : '自动保存就绪'
+  if (saveState.value === 'saved' && ui.autosave.lastSavedAt) return `已保存 ${fmtTime(ui.autosave.lastSavedAt)}`
+  return SAVE_LABEL[saveState.value]
 })
 
 /* ---------- 设置：桌面版开独立面板窗口，网页版或无弹窗通道时在主窗口内就地打开 ---------- */
@@ -253,7 +263,8 @@ function onKeydown(e) {
     e.preventDefault()
     ui.searchOpen = true
   }
-  if (e.key === 'Escape' && narrowNotesOpen.value) {
+  if (e.key === 'Escape' && narrowNotesOpen.value && !e.defaultPrevented && !e.repeat &&
+      !e.isComposing && e.keyCode !== 229 && !autosave.composing && !hasEditorOverlay(document)) {
     narrowNotesOpen.value = false
     e.preventDefault()
   }
@@ -302,6 +313,9 @@ const modulePopped = computed(() => {
 })
 /* 恍然梦已拆出为独立窗口：主窗口停靠列隐藏，避免两处同时展示（锁随面板，关窗自动恢复） */
 const aiPopped = computed(() => (work.work ? isPopped(work, 'ai', '') : false))
+watch(aiPopped, popped => {
+  if (popped && ai.pendingDiscussion.target) ai.handoffDiscussion(ai.pendingDiscussion)
+})
 const aiMounted = ref(ui.aiDrawerOpen)
 watch(() => ui.aiDrawerOpen, open => { if (open) aiMounted.value = true })
 const aiVisible = computed(() => ui.experimentalAiEnabled && ui.aiDrawerOpen && !ui.focusMode && !ui.readMode && !aiPopped.value)
@@ -423,7 +437,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="shell" class="workbench-shell" :data-ow-directory-overlay="original && owMode.directory || undefined" :data-ow-notes-overlay="original && owMode.notes || undefined" :data-ow-open="original ? owDrawer : undefined" :class="{ 'original-workspace':original, 'is-focus': ui.focusMode, 'is-reading': ui.readMode, 'is-crimson': crimson, 'glaze-museum': museum, 'glaze-drawer-open': modalDrawer, 'latent-studio': latentSkin && work.tab === 'chapters', 'outline-strict': latentSkin && work.tab === 'outline' }" :data-glaze-light="museum ? ui.glazeLighting : undefined" :data-module="work.tab" :data-flow="latentSkin ? 'on' : undefined" style="display: flex; flex-direction: column; height: 100%">
+  <div ref="shell" class="workbench-shell" :data-ow-directory-overlay="original && owMode.directory || undefined" :data-ow-notes-overlay="original && owMode.notes || undefined" :data-ow-open="original ? owDrawer : undefined" :class="{ 'original-workspace':original, 'is-focus': editorMode === 'focus', 'is-reading': editorMode === 'read', 'is-crimson': crimson, 'glaze-museum': museum, 'glaze-drawer-open': modalDrawer, 'latent-studio': latentSkin && work.tab === 'chapters', 'outline-strict': latentSkin && work.tab === 'outline' }" :data-glaze-light="museum ? ui.glazeLighting : undefined" :data-module="work.tab" :data-flow="latentSkin ? 'on' : undefined" style="display: flex; flex-direction: column; height: 100%">
+    <OutlineProduction v-if="routeSelection && ui.experimentalAiEnabled" :selection="routeSelection" @close="routeSelection = null" />
     <!-- 隐现皮肤的主窗口流动背板：dots / vignette / grain 三层叠在 canvas 上 -->
     <div v-if="latentSkin" class="st-backdrop-wrap" aria-hidden="true"><canvas class="st-backdrop" ref="flowCanvas"></canvas><div class="st-layer vignette"></div></div>
     <div v-if="museum" class="gm-cornice" aria-hidden="true"><span></span><i></i><span></span></div>
@@ -439,7 +454,7 @@ onBeforeUnmount(() => {
 
     <AppTopbar :inert="modalDrawer || owModal || undefined" :active="work.tab" :has-work="!!work.work" :target-title="work.work?.title" :save-state="saveState" @navigate="key => key === 'shelf' ? returnToShelf() : key === 'settings' ? openSettings() : selectTab(key)" :actions="narrowActions" @action="onTopbarAction">
       <template #actions>
-        <button v-if="latentSkin && ui.focusMode" type="button" class="app-topbar-round app-topbar-exit-focus" aria-label="退出沉浸" title="退出沉浸" @click="ui.focusMode = false">×</button>
+        <button v-if="latentSkin && ui.focusMode" type="button" class="app-topbar-round app-topbar-exit-focus" aria-label="退出沉浸" title="退出沉浸" @click="switchMode('edit')">×</button>
         <!-- 隐现（dsh）皮肤：顶栏右簇已由 AppTopbar 的圆钮组承担（已保存 / 搜索 / 统计 / 设置 / 锁定），
              这里只保留用户要求保留的恍然梦入口，避免一套顶栏出现两套搜索、两套保存态、两套更多。
              四套旧皮肤保持原有这一整条不动。 -->
@@ -449,7 +464,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-else>
           <GlazeLightingToggle v-if="museum" />
-          <OriginalSaveStatus v-if="original"/><span v-else class="save-badge"><span class="save-dot" :class="badgeClass"></span>{{ badgeText }}</span>
+          <OriginalSaveStatus v-if="original && saveState !== 'local' && !autosave.composing"/><span v-else class="save-badge"><span class="save-dot" :class="badgeClass"></span>{{ badgeText }}</span>
           <NButton size="small" quaternary aria-label="搜索" @click="ui.searchOpen = true"><OIcon name="search" :size="16" /> 搜索</NButton>
           <div id="studio-task-actions"></div>
           <DreamModeEntries v-if="ui.experimentalAiEnabled" :disabled="entryBusy" :active="ui.aiDrawerOpen?'light':''" @dream="enterAiMode('dream')" @light="enterAiMode('light')" />
@@ -479,14 +494,15 @@ onBeforeUnmount(() => {
       <button v-if="owMode.directory && showDirectory" type="button" aria-controls="glaze-writing-directory" :aria-expanded="owDrawer==='directory'" @click="toggleOriginalPane('directory',$event)">目录与资料</button>
       <div class="ow-module-heading"><h1>{{curTabLabel}}</h1><span>{{work.work?.title}}</span></div>
       <button v-if="owMode.notes && showNotes" type="button" aria-controls="glaze-writing-notes" :aria-expanded="owDrawer==='notes'" @click="toggleOriginalPane('notes',$event)">批注与资料</button>
-      <OriginalSaveStatus class="ow-module-save"/>
+      <span v-if="saveState === 'local' || autosave.composing" class="ow-module-save" role="status">{{ badgeText }}</span>
+      <OriginalSaveStatus v-else class="ow-module-save"/>
     </div>
     <div class="wb-body" :class="{ 'writing-layout-host': writingLayout }">
       <WritingSidePanels v-if="writingLayout && (showDirectory || showNotes)" :directory="showDirectory" :notes="showNotes"
         directory-id="glaze-writing-directory" notes-id="glaze-writing-notes">
         <template #directory>
           <div class="side-panel" aria-label="章节栏">
-            <ChapterTree @read="onMore('read')" @window="onSplit('chapter')" @collapse="closeDirectory()" />
+            <ChapterTree @read="switchMode('read')" @window="onSplit('chapter')" @collapse="closeDirectory()" />
           </div>
         </template>
         <template #notes><RightPanel aria-label="批注与资料" /></template>
@@ -497,7 +513,7 @@ onBeforeUnmount(() => {
         <button v-if="original && owMode.directory" type="button" class="ow-pane-close" @click="closeOriginalPane()">关闭目录 ×</button>
         <button v-if="museum" type="button" class="glaze-drawer-close" aria-label="关闭目录与资料" @click="closeDrawer()">关闭 ×</button>
         <GlazeArtwork v-if="museum" compact />
-        <ChapterTree v-if="work.tab === 'chapters'" @read="onMore('read')" @window="onSplit('chapter')" @collapse="closeDirectory()" />
+        <ChapterTree v-if="work.tab === 'chapters'" @read="switchMode('read')" @window="onSplit('chapter')" @collapse="closeDirectory()" />
         <OutlineSidebar v-else-if="work.tab === 'outline'" />
         <CharacterList v-else-if="work.tab === 'characters'" />
         <MubuTree v-else-if="work.tab === 'lore'" />

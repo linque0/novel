@@ -4,6 +4,7 @@
 import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 const { museumPopoverClass, museumLight } = useGlazeMuseum()
 import OIcon from './OIcon.vue'
+import { containerRemovalText } from './outline/container-view.js'
 import { computed, ref, onMounted, watch } from 'vue'
 import { NButton, NModal, NInput, NDropdown } from 'naive-ui'
 import { useWorkStore } from '../stores/work'
@@ -167,8 +168,8 @@ function confirmRename() {
   renameState.value = { show: false, id: null, value: '' }
 }
 function remove(m) {
-  const hasKids = work.olnodeChildren(m.n.id).length
-  if (hasKids && !window.confirm(`删除「${m.label}」及其 ${hasKids} 个子条目？`)) return
+  const hasKids = work.olnodeDescendants(m.n.id).length
+  if (hasKids && !window.confirm(containerRemovalText(m.label, hasKids))) return
   if (!hasKids && !window.confirm(`删除「${m.label}」？`)) return
   work.olnodeRemove(m.n.id)
 }

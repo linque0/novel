@@ -19,9 +19,10 @@ import { normalizeCharPrefs, normalizeCharState } from '../components/skins/late
 import { useWorkStore } from './work'
 import { resolveLoreFocus, resolveLoreGalaxy } from '../services/lore-core.js'
 import { applySnipSnapshot, createSnippetPersistence } from '../services/snippet-persistence.js'
+import { editorDrafts } from '../services/editor-drafts.js'
 import { SNIP_CARD_SIZE } from '../components/skins/latent/snippets/snippet-model.js'
 import { registerFlushHook } from '../services/autosave.js'
-import { SETTINGS_SAVE_ERROR, normalizePageTransition, normalizeUiFontScale } from '../components/skins/latent/settings/settings-prefs.js'
+import { editorTypography, FONT_MAP, LATIN_MAP, SETTINGS_SAVE_ERROR, normalizePageTransition, normalizeUiFontScale } from '../components/skins/latent/settings/settings-prefs.js'
 import { SETTINGS_PAGE_KEYS } from '../components/skins/latent/settings/settings-catalog.js'
 
 /* 人物会话状态的写入防抖（250ms）：拖宽 / 筛选 / 滚动都会频繁调 saveCharState，
@@ -54,9 +55,9 @@ const snippetPersistence = new Map()
 function snippetsFor(store) {
   const storeId=store.$id
   if(!snippetPersistence.has(storeId)) {
+    const { repo, attachments, onFailure } = editorDrafts(store)
     const engine=createSnippetPersistence({
-      read:async key=>(await db.appconfig.get(key))?.value,
-      write:async(key,value)=>db.appconfig.put({key,value:plainPref(value)}),
+      read:repo.read, write:repo.write, writeSnippets:repo.writeSnippets, attachments, onFailure,
       apply:snapshot=>applySnipSnapshot(store,snapshot,SNIP_FIELD)
     })
     snippetPersistence.set(storeId,engine)
@@ -87,23 +88,7 @@ function paintingManager(ui) {
   return manager
 }
 
-/* 正文字体：中西文分离。--editor-font = 西文栈 + 中文栈（拉丁字符落西文，汉字落中文）。
-   素材：思源宋体/霞鹜文楷/京华老宋体/朝华标题/云游手书/Gothic One 均已本地化（src/assets/fonts） */
-const CJK_FONTS = {
-  song: { label: '思源宋体', stack: '"Noto Serif SC", "SimSun", serif' },
-  kai: { label: '霞鹜文楷', stack: '"LXGW WenKai", "KaiTi", serif' },
-  jinghua: { label: '京华老宋体', stack: '"KingHwa OldSong", "SimSun", serif' },
-  zhaohua: { label: '朝华标题', stack: '"Zhaohua Title", "SimSun", serif' },
-  yunyou: { label: '云游手书', stack: '"Ziyu Yunyou", "KaiTi", serif' },
-  hei: { label: '系统黑体', stack: '"Microsoft YaHei", "PingFang SC", sans-serif' }
-}
-const LATIN_FONTS = {
-  none: { label: '跟随中文', stack: '' },
-  playfair: { label: 'Playfair Display', stack: '"Playfair Display"' },
-  gothic: { label: 'Montenegrin Gothic One', stack: '"Montenegrin Gothic One"' }
-}
-export const FONT_MAP = CJK_FONTS
-export const LATIN_MAP = LATIN_FONTS
+export { FONT_MAP, LATIN_MAP }
 
 export const useUiStore = defineStore('ui', {
   state: () => ({
@@ -130,10 +115,8 @@ export const useUiStore = defineStore('ui', {
     pageTransitions: 'mist', // 界面切换转场模式：'mist'（流雾粒子，默认）| 'ink'（原版融墨）| 'off'（关闭）
     experimentalFeatures: false, // 实验性功能总开关（默认关闭；控制恍然梦 Agent 入口、助手、模型与知识库设置）
     flowBackground: normalizeFlowBackground(),
-    outlineLeftPinned: false,
-    outlineRightPinned: false,
-    outlineLeftWidth: 260, // 隐现大纲左栏宽度（故事结构）
-    outlineRightWidth: 320, // 隐现大纲右栏宽度（节点详情）
+    outlineLeftWidth: 220, // 隐现大纲左栏宽度（故事结构）
+    outlineRightWidth: 318, // 隐现大纲右栏宽度（节点详情）
     outlineDetailOpen: true, // 隐现大纲节点详情开合
     outlineSideOpen: true, // 大纲侧栏开合（收起后左缘标签恢复，appconfig 记忆）
     focusMode: false,
@@ -247,12 +230,7 @@ export const useUiStore = defineStore('ui', {
     isStudioSkin: (state) => isStudioSkin(state.skin),
     experimentalAiEnabled: (state) => !(typeof __NS_PLUGIN__ !== 'undefined' && __NS_PLUGIN__) && state.experimentalFeatures === true,
     rootStyle(state) {
-      const latin = (LATIN_FONTS[state.editorLatin] || LATIN_FONTS.none).stack
-      const cjk = (CJK_FONTS[state.editorFont] || CJK_FONTS.song).stack
-      return {
-        '--editor-font': [latin, cjk].filter(Boolean).join(', '),
-        '--editor-fs': state.fontSize + 'px'
-      }
+      return editorTypography(state).style
     }
   },
   actions: {
@@ -289,8 +267,6 @@ export const useUiStore = defineStore('ui', {
         if (!flowPreferenceWrites.has(this.$state) && !this.prefsDirty.flowBackground && this.flowBackground === flowBackgroundAtLoad) {
           this.flowBackground = normalizeFlowBackground(map.flowBackground)
         }
-        this.outlineLeftPinned = map.outlineLeftPinned === true
-        this.outlineRightPinned = map.outlineRightPinned === true
         this.outlineLeftWidth = normalizeOutlineWidth('left', map.outlineLeftWidth)
         this.outlineRightWidth = normalizeOutlineWidth('right', map.outlineRightWidth)
         if (map.outlineDetailOpen !== undefined) this.outlineDetailOpen = !!map.outlineDetailOpen
@@ -469,8 +445,10 @@ export const useUiStore = defineStore('ui', {
       if(!workId)return
       snippetsFor(this).patchDrafts(workId,plainPref(patch))
     },
-    setSnipDraft(id,draft,workId=this.snipStateWorkId) {this.saveSnipDrafts({edit:{[id]:draft?{title:draft.title,body:draft.body,...(draft.base?{base:draft.base}:{}),...(draft.editing?{editing:true}:{})}:null}},workId)},
+    setSnipDraft(id,draft,workId=this.snipStateWorkId) {this.saveSnipDrafts({edit:{[id]:draft}},workId)},
     getSnipSession(workId=this.snipStateWorkId){return snippetsFor(this).get(workId)},
+    discardSnipDraft(workId,id){return snippetsFor(this).discard(workId,id)},
+    confirmSnipDraft(workId,id,submitted,quick){return snippetsFor(this).acknowledge(workId,id,submitted,quick)},
     async retrySnipPersistence(){return snippetsFor(this).retry(this.snipStateWorkId)},
     async flushSnipPersistence(){return snippetsFor(this).flushAll()},
 

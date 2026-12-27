@@ -1,12 +1,14 @@
 /**
  * 作品备份与正文导出服务：
- * - 全库 JSON 备份/恢复（自动排除密钥密文，恢复前先冲刷并丢弃待写防抖队列）；
+ * - 全库 JSON 备份/恢复，先预检、确认各窗口保存并验证可退回的副本；
  * - 章节正文导出为 TXT / Markdown / 手写 OOXML .docx（零外部 Word 依赖），支持单章、逐章分批与 ZIP 打包。
  */
-import { exportBackupJson, importBackupJson, buildBookText, collectExportChapters } from '../db/repo'
-import { saveTextFile } from './fileio'
-import { decodeText, htmlToMd, htmlToPlain } from './importers'
-import { autosave } from './autosave'
+import { exportBackupJson, importBackupJson, captureRestoreSource, readBackupCounts, buildBookText, collectExportChapters } from '../db/repo'
+import { manuscriptFiles, saveTextFile } from './fileio'
+import { writeExportPlan } from './export-plan.js'
+import { htmlToMd, htmlToPlain } from './importers'
+import { restoreTarget, restoreWindows } from './appbus.js'
+import { COUNT_LABELS, previewRestore, protectRestore, restoreProtected } from './restore-protection.js'
 import JSZip from 'jszip'
 
 const stamp = () => {
@@ -15,119 +17,96 @@ const stamp = () => {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`
 }
 
+export async function backupAfterSave() {
+  if (window.native?.isElectron) {
+    if (!window.native.flushForBackup) throw new Error('请重新启动应用后再备份，以便确认所有窗口都已保存。')
+    if (!(await window.native.flushForBackup())?.ok) throw new Error('还有窗口未确认保存，未生成备份。请检查后重试。')
+  } else if (!(await window.__flushNow?.())?.ok) throw new Error('请先保存当前内容再生成备份。')
+  return exportBackupJson()
+}
+
 export async function backupAll() {
-  const json = await exportBackupJson()
+  const json = await backupAfterSave()
   return saveTextFile(`空想书典-备份-${stamp()}.json`, json)
 }
 
-export async function restoreBackup(arrayBuffer) {
-  /* 恢复语义以备份为准：先落盘在途脏数据、再丢弃待存队列——否则恢复完成后的防抖落盘
-   * 会把「恢复前的旧状态」写回新库，覆盖备份内容（v1.0.22 修复，已实测复现） */
-  await autosave.flushAll()
-  autosave.discardPending()
-  const { text } = decodeText(arrayBuffer)
-  await importBackupJson(text)
+export function preflightBackup(input, expectedTarget) {
+  return previewRestore(input, restoreTarget, readBackupCounts, expectedTarget)
 }
 
-/* ---------- v1.0.4：按章节勾选导出 + docx ---------- */
-
-export async function exportBookWithFilter(work, volumes, chapters, fmt, onlyIds) {
-  const name = work.title || '未命名作品'
-  if (fmt === 'txt') {
-    const text = await buildBookText(work, volumes, chapters, false, onlyIds)
-    return saveTextFile(`${name}.txt`, text)
-  }
-  if (fmt === 'md') {
-    const text = await buildBookText(work, volumes, chapters, true, onlyIds)
-    return saveTextFile(`${name}.md`, text)
-  }
-  const zip = await buildBookDocx(work, volumes, chapters, onlyIds)
-  return saveTextFile(`${name}.docx`, zip, { isBase64: true })
-}
-
-/* ---------- v1.0.5：单章命名 / 逐章分批 / zip 批量 ---------- */
-
-const FMT_EXT = { txt: 'txt', md: 'md', docx: 'docx' }
-/** 文件名安全化：去掉 Windows 非法字符，限长 60 */
-function safeName(s) {
-  return String(s || '未命名章节').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 60) || '未命名章节'
-}
-
-/** 单章导出：文件名 = 章节名.格式 */
-export async function exportSingleChapter(work, volumes, chapter, fmt) {
-  const rows = [{ vol: null, ch: chapter }]
-  return exportChapterRows(work, rows, fmt, safeName(chapter.title))
-}
-
-/** 逐章分批导出（v1.0.6：仅首次弹保存对话框确认位置，后续章节自动写入同目录）；
- * 首步取消即中止全部。返回 { exported, canceledAt, dir } */
-export async function exportChapterRowsSequential(work, volumes, chapters, rows, fmt) {
-  let exported = 0
-  let dir = null
-  for (const { ch } of rows) {
-    const r = await exportChapterRows(work, [{ vol: null, ch }], fmt, safeName(ch.title), dir)
-    if (r?.canceled) return { exported, canceledAt: ch.title, dir }
-    /* 从首个保存路径提取目录 */
-    if (!dir && r?.path) dir = r.path.replace(/[\\/][^\\/]+$/, '')
-    exported++
-  }
-  return { exported, canceledAt: null, dir }
-}
-
-function safeZipName(value, fallback) {
-  const name = String(value || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim()
-    .slice(0, 60).replace(/[. ]+$/, '') || fallback
-  return /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name) ? `_${name}` : name
-}
-
-/** 每章一个文件，卷目录与文件名兼容 Windows 解压。 */
-export async function exportRowsAsZip(work, rows, fmt) {
-  const zip = new JSZip()
-  const pad = Math.max(2, String(rows.length).length)
-  const volumeDirs = new Map()
-  const usedDirs = new Set()
-  for (const [index, { vol, ch }] of rows.entries()) {
-    if (vol && !volumeDirs.has(vol.id)) {
-      const base = safeZipName(vol.title, '未命名卷')
-      let dir = base
-      let suffix = 2
-      while (usedDirs.has(dir.toLowerCase())) dir = `${base} (${suffix++})`
-      usedDirs.add(dir.toLowerCase())
-      volumeDirs.set(vol.id, dir)
+export async function restoreBackup(input, { target, saveCopy } = {}) {
+  // 旧皮肤直接传文件字节，没有数据页的确认框和撤销入口，始终另存可验证的副本。
+  const direct = target === undefined
+  const candidate = direct ? await preflightBackup(input) : { text: input, target }
+  if (direct) {
+    const { current, library, missing } = candidate
+    const lines = Object.entries(COUNT_LABELS).map(([key, label]) => label + '　' + current[key] + ' → ' + library[key])
+    if (missing.length) lines.push('旧版缺少' + missing.join('、') + '，缺失的记录无法找回。')
+    lines.push('将替换作品、回收站、草稿、历史和偏好，需重新配置密钥。请另存恢复前副本，之后可用它恢复。')
+    if (!window.confirm(['当前作品库 ' + candidate.target, '当前 → 备份', ...lines, '确认恢复吗？'].join('\n'))) {
+      return { canceled: true }
     }
-    const dir = vol ? `${volumeDirs.get(vol.id)}/` : ''
-    const label = `${String(index + 1).padStart(pad, '0')}-${safeZipName(ch.title, '未命名章节')}`
-    const filename = `${dir}${label}.${FMT_EXT[fmt]}`
-    if (fmt === 'docx') zip.file(filename, await buildBookDocx(work, [], [ch], null), { base64: true })
-    else zip.file(filename, await chapterText(work, [ch], fmt === 'md'))
   }
-  const b64 = await zip.generateAsync({ type: 'base64', compression: 'DEFLATE' })
-  return saveTextFile(`${safeZipName(work.title, '未命名作品')}-${rows.length}章.zip`, b64, {
-    isBase64: true, mime: 'application/zip'
+  return restoreProtected(candidate, {
+    windows: restoreWindows(), readTarget: restoreTarget, capture: captureRestoreSource,
+    protect(json, dir, token) {
+      const save = window.native?.isElectron
+        ? contents => window.native.restoreSaveCopy(token, contents)
+        : saveCopy
+      return protectRestore(json, dir, save, direct ? null : undefined)
+    },
+    replace: importBackupJson
   })
 }
 
-/** 单章/单批文本（无卷头，仅章节正文） */
-async function chapterText(work, chapters, asMarkdown) {
-  const lines = []
-  for (const c of chapters) {
-    const asFmt = (ch) => {
-      if (ch.fmt === 'html' || (ch.fmt !== 'text' && /<[a-z][\s\S]*>/i.test(ch.content || ''))) return asMarkdown ? htmlToMd(ch.content) : htmlToPlain(ch.content)
-      return ch.content || ''
-    }
-    lines.push(asMarkdown ? `### ${c.title || '未命名章节'}` : c.title || '未命名章节', '', asFmt(c), '', '')
-  }
-  return lines.join('\n').replace(/\n{4,}/g, '\n\n\n').trim() + '\n'
+/* ---------- 正文导出：合并、逐章、ZIP 共用预览时生成的清单 ---------- */
+
+function renderChapter(work, ch, format) {
+  if (format === 'docx') return buildBookDocx(work, [], [ch], null)
+  const markdown = format === 'md'
+  const title = ch.title || '未命名章节'
+  const html = ch.fmt === 'html' || (ch.fmt !== 'text' && /<[a-z][\s\S]*>/i.test(ch.content || ''))
+  const body = html ? (markdown ? htmlToMd(ch.content) : htmlToPlain(ch.content)) : ch.content || ''
+  return [(markdown ? '### ' : '') + title, '', body].join('\n').replace(/\n{4,}/g, '\n\n\n').trim() + '\n'
 }
 
-/** rows（[{vol, ch}]）→ 一个合并文件（供单章导出与合并导出共用；dir 给定时跳过对话框直写该目录） */
-async function exportChapterRows(work, rows, fmt, name, dir = null) {
-  if (fmt === 'txt') return saveTextFile(`${name}.txt`, await chapterText(work, rows.map((r) => r.ch), false), { dirPath: dir })
-  if (fmt === 'md') return saveTextFile(`${name}.md`, await chapterText(work, rows.map((r) => r.ch), true), { dirPath: dir })
-  /* docx：rows 含卷信息时带卷标题 */
-  const chapters = rows.map((r) => r.ch)
-  const fakeVols = []
-  return saveTextFile(`${name}.docx`, await buildBookDocx(work, fakeVols, chapters, null), { isBase64: true, dirPath: dir })
+async function renderZip(work, entries, format) {
+  const zip = new JSZip()
+  for (const { path, ch } of entries) {
+    zip.file(path, await renderChapter(work, ch, format), { base64: format === 'docx' })
+  }
+  return zip.generateAsync({ type: 'base64', compression: 'DEFLATE' })
+}
+
+function renderMerged(work, entries, format) {
+  const volumes = [...new Set(entries.map(({ vol }) => vol).filter(Boolean))]
+  const chapters = entries.map(({ ch }) => ch)
+  return format === 'docx'
+    ? buildBookDocx(work, volumes, chapters, null)
+    : buildBookText(work, volumes, chapters, format === 'md')
+}
+
+export async function exportManuscript(work, plan, stopped) {
+  const { entries, paths, mode, format, browser } = plan
+  return writeExportPlan(plan, {
+    prepare: mode === 'chapters' && !browser ? manuscriptFiles.prepare : null,
+    stopped,
+    async write(index, session) {
+      let content
+      if (mode === 'zip') content = await renderZip(work, entries, format)
+      else if (mode === 'merge') content = await renderMerged(work, entries, format)
+      else content = await renderChapter(work, entries[index].ch, format)
+      if (stopped?.()) return { canceled: true }
+      const receipt = await manuscriptFiles.save(paths[index], content, {
+        session, index,
+        isBase64: format === 'docx' || mode === 'zip',
+        mime: mode === 'zip' ? 'application/zip' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      })
+      // 让浏览器在连续下载之间有机会处理用户的停止操作。
+      if (browser && index + 1 < paths.length) await new Promise((resolve) => setTimeout(resolve, 0))
+      return receipt
+    }
+  })
 }
 
 /* OOXML 转义 */

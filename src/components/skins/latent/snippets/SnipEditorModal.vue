@@ -1,9 +1,9 @@
 <!-- 宽幅居中玻璃专注编辑浮窗（新建 / 编辑合一）：
      左侧统一内容流承载「标题 → 正文 → 参考图片 → 网址链接」（不混排插入正文，保持纯文本 content 兼容）；
      右侧可收起属性栏承载卡色、标签、作品关联、转换与元信息。
-     编辑态：图片/网址/属性即时落库并进撤销栈；标题与正文 800ms 防抖自动保存，关闭前自动冲刷。 -->
+     两种模式都先暂存完整表单。编辑态沿用 800ms 防抖保存，关闭由外层等待写入确认。 -->
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import OIcon from '../../../OIcon.vue'
 import SnipModal from './SnipModal.vue'
 import {
@@ -11,10 +11,19 @@ import {
   normalizeExternalUrl,
   normalizeTag,
   normalizeTags,
+  moveImageToCover,
   pickSnipCardColor,
   SNIP_CARD_COLORS,
   splitNote
 } from './snippet-model.js'
+
+const saveCopy = inject('saveDraftCopy', null)
+const copying = ref(false), copyMessage = ref('')
+async function downloadCopy() {
+  if (copying.value || !saveCopy) return
+  copying.value = true
+  try { copyMessage.value = await saveCopy() } finally { copying.value = false }
+}
 
 const props = defineProps({
   mode: { type: String, default: 'edit' }, // 'edit' | 'compose'
@@ -24,6 +33,8 @@ const props = defineProps({
   initialQuick: { type: String, default: '' },
   busy: Boolean,
   saveError: Boolean,
+  saveMessage: { type: String, default: '' },
+  pending: Boolean,
   conflict: Boolean,
   workTitle: { type: String, default: '' },
   knownTags: { type: Array, default: () => [] },
@@ -37,18 +48,9 @@ const emit = defineEmits([
   'create',
   'save',
   'update-draft',
-  'update-quick',
+  'discard',
   'resolve-conflict',
   'retry',
-  'add-tag',
-  'untag',
-  'set-color',
-  'add-images',
-  'remove-image',
-  'set-cover',
-  'add-web-link',
-  'update-web-link',
-  'remove-web-link',
   'open-url',
   'open-lightbox',
   'open-link',
@@ -66,8 +68,14 @@ const colorEntries = Object.entries(SNIP_CARD_COLORS)
 const asideOpen = ref(typeof window === 'undefined' ? true : window.innerWidth >= 860)
 const titleInput = ref(null)
 const bodyInput = ref(null)
+const retryButton = ref(null)
+watch(() => props.saveError, failed => {
+  if (!failed && retryButton.value && retryButton.value === document.activeElement) {
+    nextTick(() => titleInput.value?.focus())
+  }
+})
 
-// 公共输入态（新建态使用本地状态，编辑态受 props.draft / props.note 驱动）
+// 输入与草稿同步，正式片段只由命令事务更新。
 const titleVal = ref('')
 const bodyVal = ref('')
 const composing = ref(false)
@@ -75,7 +83,7 @@ const uploading = ref(false)
 const dragImageOver = ref(false)
 const formError = ref('')
 
-// 新建态本地附加字段
+// 两种模式共用同一组表单字段
 const composeImages = ref([])
 const composeWebLinks = ref([])
 const composeTags = ref([])
@@ -84,6 +92,9 @@ const composeColor = ref(pickSnipCardColor())
 // 网址新增与行内编辑态
 const newUrl = ref('')
 const newUrlTitle = ref('')
+const recoveredUrl = ref('')
+const recoveredTitle = ref('')
+const hasRecovered = computed(() => !!(recoveredUrl.value || recoveredTitle.value))
 const urlError = ref('')
 const editingLinkId = ref('')
 const editLinkUrl = ref('')
@@ -95,32 +106,37 @@ const tagText = ref('')
 
 let autoSaveTimer = 0
 let copyTimer = 0
+let restoring = false
 
 function syncFromProps() {
+  restoring = true
+  copyMessage.value = ''
   clearTimeout(autoSaveTimer)
   formError.value = ''
   urlError.value = ''
-  editingLinkId.value = ''
-  if (isCompose.value) {
-    const parsed = splitNote({ content: props.initialQuick || '' })
-    titleVal.value = parsed.title
-    bodyVal.value = parsed.body
-    composeImages.value = []
-    composeWebLinks.value = []
-    composeTags.value = props.initialTag ? normalizeTags([props.initialTag]) : []
-    composeColor.value = pickSnipCardColor()
-    return
-  }
-  const src = props.draft || { title: props.note?.title || '', body: props.note?.body || '' }
+  const source = isCompose.value ? splitNote({ content: props.initialQuick || '' }) : props.note
+  const src = { ...source, ...props.draft }
   titleVal.value = src.title ?? ''
   bodyVal.value = src.body ?? ''
+  composeImages.value = src.images || []
+  composeWebLinks.value = src.webLinks || []
+  composeTags.value = src.tags || normalizeTags([props.initialTag])
+  composeColor.value = src.cardColor || pickSnipCardColor()
+  tagText.value = src.tagText || ''
+  newUrl.value = src.newUrl || ''
+  newUrlTitle.value = src.newUrlTitle || ''
+  recoveredUrl.value = src.recoveredUrl || ''
+  recoveredTitle.value = src.recoveredTitle || ''
+  editingLinkId.value = src.editingLinkId || ''
+  editLinkUrl.value = src.editLinkUrl || ''
+  editLinkTitle.value = src.editLinkTitle || ''
+  restoring = false
 }
 
 watch(
-  () => [props.mode, props.note?.id],
+  [() => props.mode, () => props.note?.id],
   () => {
     composing.value = false
-    tagText.value = ''
     syncFromProps()
     nextTick(() => {
       autoResizeBody()
@@ -131,45 +147,41 @@ watch(
 )
 
 // 外部（如撤销/重做或右侧栏提交）改动已保存正文且本地未脏时同步刷新
-watch(
-  () => [props.note?.title, props.note?.body, props.draft?.title, props.draft?.body],
-  () => {
-    if (isCompose.value || composing.value) return
-    const src = props.draft || { title: props.note?.title || '', body: props.note?.body || '' }
-    if (titleVal.value !== (src.title ?? '')) titleVal.value = src.title ?? ''
-    if (bodyVal.value !== (src.body ?? '')) {
-      bodyVal.value = src.body ?? ''
-      nextTick(autoResizeBody)
-    }
-  }
-)
-
-watch(
-  () => props.note?.tags,
-  () => {
-    if (!isCompose.value && props.note?.tags?.includes(normalizeTag(tagText.value))) tagText.value = ''
-  }
-)
-
-const displayImages = computed(() => (isCompose.value ? composeImages.value : props.note?.images || []))
-const displayWebLinks = computed(() => (isCompose.value ? composeWebLinks.value : props.note?.webLinks || []))
-const displayTags = computed(() => (isCompose.value ? composeTags.value : props.note?.tags || []))
-const displayColor = computed(() => (isCompose.value ? composeColor.value : props.note?.cardColor || 'default'))
-
-const dirty = computed(() => {
-  if (isCompose.value) {
-    return Boolean(titleVal.value.trim() || bodyVal.value.trim() || composeImages.value.length || composeWebLinks.value.length)
-  }
-  return titleVal.value !== (props.note?.title ?? '') || bodyVal.value !== (props.note?.body ?? '')
+watch([() => props.note, () => props.draft], () => {
+  if (isCompose.value || composing.value || props.draft) return
+  syncFromProps()
+  nextTick(autoResizeBody)
+})
+watch(() => props.conflict, (conflict, wasConflict) => {
+  if (wasConflict && !conflict && props.draft) syncFromProps()
 })
 
+const displayImages = composeImages, displayWebLinks = composeWebLinks
+const displayTags = composeTags, displayColor = composeColor
+const dirty = computed(() => !!props.draft || !!props.initialQuick)
+const unfinished = computed(() => !!(newUrl.value || newUrlTitle.value || editingLinkId.value || tagText.value || hasRecovered.value))
+
+watch([titleVal, bodyVal, composeImages, composeWebLinks, composeTags, composeColor,
+  newUrl, newUrlTitle, editingLinkId, editLinkUrl, editLinkTitle, tagText, recoveredUrl, recoveredTitle], () => {
+  if (restoring) return
+  emit('update-draft', {
+    title: titleVal.value, body: bodyVal.value, tags: composeTags.value, cardColor: composeColor.value,
+    images: composeImages.value, webLinks: composeWebLinks.value,
+    newUrl: newUrl.value, newUrlTitle: newUrlTitle.value, tagText: tagText.value,
+    recoveredUrl: recoveredUrl.value, recoveredTitle: recoveredTitle.value,
+    editingLinkId: editingLinkId.value, editLinkUrl: editingLinkId.value ? editLinkUrl.value : '',
+    editLinkTitle: editingLinkId.value ? editLinkTitle.value : ''
+  })
+  scheduleAutoSave()
+}, { flush: 'sync' })
+
 const saveStatus = computed(() => {
-  if (isCompose.value) return null
-  if (props.saveError) return { kind: 'error', text: '保存失败' }
   if (props.conflict) return { kind: 'conflict', text: '内容冲突' }
-  if (props.busy || uploading.value) return { kind: 'saving', text: '保存中…' }
+  if (props.saveError) return { kind: 'error', text: '保存失败' }
+  if (props.busy || uploading.value || props.pending) return { kind: 'saving', text: '保存中…' }
+  if (isCompose.value || unfinished.value) return { kind: 'saved', text: dirty.value ? '草稿已暂存' : '' }
   if (dirty.value && !titleVal.value.trim()) return { kind: 'warn', text: '请填写标题' }
-  if (dirty.value) return { kind: 'pending', text: '自动保存中…' }
+  if (dirty.value) return { kind: 'pending', text: '草稿已暂存' }
   return { kind: 'saved', text: '已保存' }
 })
 
@@ -182,22 +194,17 @@ function autoResizeBody() {
 
 function scheduleAutoSave() {
   clearTimeout(autoSaveTimer)
-  if (isCompose.value || composing.value || props.conflict || !dirty.value) return
+  if (isCompose.value || composing.value || props.conflict || unfinished.value) return
   if (!titleVal.value.trim()) return
   autoSaveTimer = setTimeout(() => {
-    flushEditSave(true)
+    if (props.busy || uploading.value) scheduleAutoSave()
+    else flushEditSave(true)
   }, 800)
 }
 
 function onTextInput() {
   formError.value = ''
   autoResizeBody()
-  if (isCompose.value) {
-    const combined = [titleVal.value.trim(), bodyVal.value].filter(Boolean).join('\n\n')
-    emit('update-quick', combined)
-    return
-  }
-  emit('update-draft', { title: titleVal.value, body: bodyVal.value })
   scheduleAutoSave()
 }
 
@@ -209,6 +216,10 @@ function onCompositionEnd() {
 function flushEditSave(silent = false) {
   clearTimeout(autoSaveTimer)
   if (isCompose.value || composing.value || props.busy || props.conflict || !dirty.value) return false
+  if (unfinished.value) {
+    if (!silent) formError.value = '请先完成或清空正在填写的网址和标签。'
+    return false
+  }
   if (!titleVal.value.trim()) {
     if (!silent) formError.value = '请保留一个标题后再保存。'
     return false
@@ -219,6 +230,10 @@ function flushEditSave(silent = false) {
 
 function submitCompose() {
   if (composing.value || props.busy || uploading.value) return
+  if (unfinished.value) {
+    formError.value = '请先完成或清空正在填写的网址和标签。'
+    return
+  }
   const cleanTitle = titleVal.value.trim()
   const cleanBody = bodyVal.value.trim()
   if (!cleanTitle && !cleanBody && !composeImages.value.length && !composeWebLinks.value.length) {
@@ -251,11 +266,15 @@ function submitCompose() {
 }
 
 function handleClose() {
+  if (props.busy || composing.value || uploading.value) return
   clearTimeout(autoSaveTimer)
-  if (!isCompose.value && dirty.value && !props.conflict && titleVal.value.trim()) {
-    emit('save', { title: titleVal.value, body: bodyVal.value, silent: true })
-  }
   emit('close')
+}
+
+function focusBody(event) {
+  if (event.isComposing || composing.value || event.ctrlKey || event.metaKey) return
+  event.preventDefault()
+  bodyInput.value?.focus()
 }
 
 function onKeydown(event) {
@@ -263,7 +282,8 @@ function onKeydown(event) {
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 's') {
     event.preventDefault()
-    if (isCompose.value) submitCompose()
+    if (props.saveError && !props.busy) emit('retry')
+    else if (isCompose.value) submitCompose()
     else flushEditSave(false)
   } else if (mod && event.key === 'Enter' && isCompose.value) {
     event.preventDefault()
@@ -278,12 +298,9 @@ async function handlePickImages() {
   try {
     const added = await props.pickImages()
     if (!added?.length) return
-    if (isCompose.value) {
-      const existing = new Set(composeImages.value.map((i) => i.assetId))
-      composeImages.value = [...composeImages.value, ...added.filter((i) => !existing.has(i.assetId))]
-    } else {
-      emit('add-images', added)
-    }
+    composeImages.value = [...composeImages.value, ...added]
+  } catch (error) {
+    formError.value = error.message || '读取图片失败，请重试'
   } finally {
     uploading.value = false
   }
@@ -294,14 +311,11 @@ async function handleImageFiles(rawFiles) {
   if (!files.length || uploading.value || props.busy) return false
   uploading.value = true
   try {
-    const added = await props.uploadBlobs(files)
+    const added = props.uploadBlobs(files)
     if (!added?.length) return false
-    if (isCompose.value) {
-      const existing = new Set(composeImages.value.map((i) => i.assetId))
-      composeImages.value = [...composeImages.value, ...added.filter((i) => !existing.has(i.assetId))]
-    } else {
-      emit('add-images', added)
-    }
+    composeImages.value = [...composeImages.value, ...added]
+  } catch (error) {
+    formError.value = error.message || '读取图片失败，请重试'
     return true
   } finally {
     uploading.value = false
@@ -340,23 +354,11 @@ async function onImageDrop(event) {
 }
 
 function removeImage(assetId) {
-  if (isCompose.value) {
-    composeImages.value = composeImages.value.filter((i) => i.assetId !== assetId)
-  } else {
-    emit('remove-image', assetId)
-  }
+  composeImages.value = composeImages.value.filter((i) => i.assetId !== assetId)
 }
 
 function setCoverImage(assetId) {
-  if (isCompose.value) {
-    const idx = composeImages.value.findIndex((i) => i.assetId === assetId)
-    if (idx > 0) {
-      const target = composeImages.value[idx]
-      composeImages.value = [target, ...composeImages.value.slice(0, idx), ...composeImages.value.slice(idx + 1)]
-    }
-  } else {
-    emit('set-cover', assetId)
-  }
+  composeImages.value = moveImageToCover(composeImages.value, assetId)
 }
 
 function openLightbox(index) {
@@ -380,16 +382,24 @@ function addWebLink() {
     url: href,
     title: newUrlTitle.value.trim().slice(0, 80)
   }
-  if (isCompose.value) {
-    composeWebLinks.value = [...composeWebLinks.value, item]
-  } else {
-    emit('add-web-link', item)
-  }
+  composeWebLinks.value = [...composeWebLinks.value, item]
   newUrl.value = ''
   newUrlTitle.value = ''
 }
 
+function fillRecovered() {
+  if (newUrl.value || newUrlTitle.value) return
+  newUrl.value = recoveredUrl.value
+  newUrlTitle.value = recoveredTitle.value
+  recoveredUrl.value = recoveredTitle.value = ''
+  urlError.value = ''
+}
+
 function startEditLink(item) {
+  if (hasRecovered.value) {
+    urlError.value = '请先处理已保留的网址。'
+    return
+  }
   editingLinkId.value = item.id
   editLinkUrl.value = item.url
   editLinkTitle.value = item.title || ''
@@ -413,21 +423,13 @@ function saveEditLink(id) {
     return
   }
   const updated = { id, url: href, title: editLinkTitle.value.trim().slice(0, 80) }
-  if (isCompose.value) {
-    composeWebLinks.value = composeWebLinks.value.map((l) => (l.id === id ? updated : l))
-  } else {
-    emit('update-web-link', updated)
-  }
+  composeWebLinks.value = composeWebLinks.value.map((l) => (l.id === id ? updated : l))
   editingLinkId.value = ''
 }
 
 function removeWebLink(id) {
   if (editingLinkId.value === id) editingLinkId.value = ''
-  if (isCompose.value) {
-    composeWebLinks.value = composeWebLinks.value.filter((l) => l.id !== id)
-  } else {
-    emit('remove-web-link', id)
-  }
+  composeWebLinks.value = composeWebLinks.value.filter((l) => l.id !== id)
 }
 
 async function copyWebLink(item) {
@@ -442,24 +444,18 @@ async function copyWebLink(item) {
 
 /* ---------- 右侧属性栏：卡色与标签 ---------- */
 function selectColor(color) {
-  if (isCompose.value) composeColor.value = color
-  else emit('set-color', color)
+  composeColor.value = color
 }
 
 function submitTag() {
   const t = normalizeTag(tagText.value)
   if (!t) return
-  if (isCompose.value) {
-    if (!composeTags.value.includes(t)) composeTags.value = [...composeTags.value, t]
-    tagText.value = ''
-  } else {
-    emit('add-tag', t)
-  }
+  if (!composeTags.value.includes(t)) composeTags.value = [...composeTags.value, t]
+  tagText.value = ''
 }
 
 function removeTag(t) {
-  if (isCompose.value) composeTags.value = composeTags.value.filter((v) => v !== t)
-  else emit('untag', t)
+  composeTags.value = composeTags.value.filter((v) => v !== t)
 }
 
 onMounted(() => {
@@ -481,8 +477,6 @@ onBeforeUnmount(() => {
       class="snip-dialog snip-editor-modal"
       :class="{ 'is-aside-collapsed': !asideOpen }"
       data-dialog="editor"
-      role="dialog"
-      :aria-label="isCompose ? '新建灵感' : '灵感编辑'"
       @keydown="onKeydown"
       @paste="onPaste"
     >
@@ -495,24 +489,15 @@ onBeforeUnmount(() => {
         </div>
         <div class="snip-editor-head-right">
           <template v-if="isCompose">
-            <span class="snip-editor-hint">Ctrl ↵ 创建</span>
+            <span v-if="!saveError" class="snip-editor-hint" role="status">{{ saveStatus.text || 'Ctrl ↵ 创建' }}</span>
             <button type="button" class="snip-primary snip-editor-create-btn" :disabled="busy || uploading" @click="submitCompose">
               创建灵感 <OIcon name="arrow-right" :size="14" />
             </button>
           </template>
-          <template v-else-if="saveStatus">
-            <button
-              v-if="saveStatus.kind === 'error'"
-              type="button"
-              class="snip-editor-status is-error"
-              :disabled="busy"
-              @click="emit('retry')"
-            >{{ saveStatus.text }} · 重试</button>
-            <span v-else class="snip-editor-status" :class="'is-' + saveStatus.kind">
-              <OIcon v-if="saveStatus.kind === 'saved'" name="check" :size="12" />
-              {{ saveStatus.text }}
-            </span>
-          </template>
+          <span v-else-if="!saveError" class="snip-editor-status" role="status" :class="'is-' + saveStatus.kind">
+            <OIcon v-if="saveStatus.kind === 'saved'" name="check" :size="12" />
+            {{ saveStatus.text }}
+          </span>
           <button
             type="button"
             class="snip-soft snip-editor-aside-toggle"
@@ -523,9 +508,16 @@ onBeforeUnmount(() => {
             <OIcon name="split" :size="14" />
             <span>属性</span>
           </button>
-          <button type="button" class="snip-round" aria-label="关闭编辑窗口" @click="handleClose">×</button>
+          <button type="button" class="snip-round" :disabled="busy || uploading" aria-label="关闭编辑窗口" @click="handleClose">×</button>
         </div>
       </header>
+
+      <div v-if="saveError" class="snip-save-error" role="alert">
+        <span>{{ saveMessage || '保存未完成，内容仍保留在当前页面。' }}</span>
+        <button ref="retryButton" type="button" :aria-disabled="busy" @click="!busy && emit('retry')">重试保存</button>
+        <button v-if="saveCopy" type="button" :disabled="busy || copying" @click="downloadCopy">另存副本</button>
+        <span v-if="copyMessage" role="status">{{ copyMessage }}</span>
+      </div>
 
       <!-- 主体双栏：左侧统一内容流（标题/正文/图片/网址），右侧可收起属性栏 -->
       <div class="snip-editor-layout">
@@ -536,9 +528,9 @@ onBeforeUnmount(() => {
           @dragleave="onImageDragLeave"
           @drop="onImageDrop"
         >
-          <div v-if="saveError" class="snip-save-error" role="alert">
-            <span>保存未完成，内容已保留。</span>
-            <button type="button" :disabled="busy" @click="emit('retry')">重试保存</button>
+          <div v-if="dirty" class="snip-media-head">
+            <span class="snip-caption">{{ unfinished ? '未添加的网址和标签也会暂存' : isCompose ? '关闭后可继续编辑' : '标题完整时自动保存修改' }}</span>
+            <button type="button" class="snip-soft" :disabled="busy || uploading" @click="emit('discard')">放弃草稿</button>
           </div>
           <div v-if="conflict && !isCompose" class="snip-conflict" role="alert">
             <p>原片段已在其他位置修改，当前草稿仍保留。请先核对已保存版本。</p>
@@ -546,6 +538,11 @@ onBeforeUnmount(() => {
               <summary>当前已保存版本</summary>
               <strong>{{ note?.title }}</strong>
               <pre>{{ note?.body }}</pre>
+              <p>标签：{{ note?.tags.join(' / ') || '无' }} · 卡色：{{ SNIP_CARD_COLORS[note?.cardColor] }}</p>
+              <p v-for="link in note?.webLinks" :key="link.id">{{ link.title }} {{ link.url }}</p>
+              <div class="snip-inspector-thumbs">
+                <img v-for="img in note?.images" :key="img.assetId" class="snip-inspector-thumb" :src="assetUrl(img.assetId)" :alt="img.name">
+              </div>
             </details>
             <button type="button" class="snip-soft" @click="emit('resolve-conflict')">已核对，继续编辑</button>
           </div>
@@ -563,7 +560,7 @@ onBeforeUnmount(() => {
             @input="onTextInput"
             @compositionstart="composing = true"
             @compositionend="onCompositionEnd"
-            @keydown.enter.prevent="bodyInput?.focus({ preventScroll: true })"
+            @keydown.enter="focusBody"
           >
 
           <!-- 2. 正文（纯文本，不混排媒体） -->
@@ -585,7 +582,7 @@ onBeforeUnmount(() => {
               <div class="snip-media-title">
                 <OIcon name="image" :size="15" />
                 <span>参考图片</span>
-                <b class="num">{{ displayImages.length }}</b>
+                <b v-if="displayImages.length" class="num">{{ displayImages.length }}</b>
               </div>
               <div class="snip-media-actions">
                 <span class="snip-media-tip">支持拖入图片或 Ctrl+V 粘贴截图</span>
@@ -650,6 +647,12 @@ onBeforeUnmount(() => {
               <span class="snip-media-tip">点击链接将通过系统默认浏览器打开</span>
             </div>
 
+            <div v-if="hasRecovered" role="status" style="overflow-wrap:anywhere">
+              另一窗口已删除正在编辑的链接。已保留输入，请先完成或清空下方网址。
+              <p>{{ recoveredTitle }} {{ recoveredUrl }}</p>
+              <button type="button" class="snip-soft" :disabled="busy || !!newUrl || !!newUrlTitle" @click="fillRecovered">填入保留的网址</button>
+              <button type="button" class="snip-soft" :disabled="busy" @click="recoveredUrl = recoveredTitle = ''">放弃这条输入</button>
+            </div>
             <form class="snip-web-add" @submit.prevent="addWebLink">
               <input
                 v-model="newUrl"
@@ -729,13 +732,12 @@ onBeforeUnmount(() => {
             ></button>
           </div>
 
-          <div class="snip-section-title">标签<span>{{ displayTags.length }}</span></div>
-          <div class="snip-tags">
+          <div class="snip-section-title">标签<span v-if="displayTags.length">{{ displayTags.length }}</span></div>
+          <div v-if="displayTags.length" class="snip-tags">
             <span v-for="t in displayTags" :key="t" class="snip-edit-tag">
               # {{ t }}
               <button type="button" :aria-label="'移除标签' + t" @click="removeTag(t)">×</button>
             </span>
-            <span v-if="!displayTags.length" class="snip-tag-empty">尚未标记</span>
           </div>
           <form class="snip-tag-form" @submit.prevent="submitTag">
             <input v-model="tagText" name="editor-tag" aria-label="添加标签" placeholder="添加标签…" maxlength="31" list="snip-editor-known-tags">
@@ -746,7 +748,7 @@ onBeforeUnmount(() => {
           </form>
 
           <template v-if="!isCompose && note">
-            <div class="snip-section-title">已有关联 <span>{{ note.links.length }}</span></div>
+            <div v-if="note.links.length" class="snip-section-title">已有关联 <span>{{ note.links.length }}</span></div>
             <div v-for="l in note.links" :key="l.kind + ':' + l.id" class="snip-link-row">
               <button
                 type="button"
@@ -761,7 +763,6 @@ onBeforeUnmount(() => {
               </button>
               <button type="button" class="snip-unlink" :aria-label="'移除关联' + (l.name || '')" @click="emit('unlink', l.kind + ':' + l.id)">×</button>
             </div>
-            <p v-if="!note.links.length" class="snip-caption">尚未关联其他内容。</p>
             <button type="button" class="snip-soft snip-edit-button" style="margin-top: 8px" @click="emit('open-link')">＋ 添加关联</button>
 
             <div class="snip-convert">

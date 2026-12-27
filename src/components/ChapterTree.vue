@@ -4,14 +4,16 @@ const { originalOverlayClass,originalActive }=useOriginalAppearance()
 import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 const { museumPopoverClass, museumLight } = useGlazeMuseum()
 import { computed, h, nextTick, ref, watch } from 'vue'
-import { NTree, NButton, NModal, NInput, NPopconfirm, NDropdown, NPopover } from 'naive-ui'
+import { NTree, NButton, NModal, NInput, NSelect, NDropdown, NPopover } from 'naive-ui'
 import OIcon from './OIcon.vue'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
-import { autosave } from '../services/autosave'
+import { volumePlan } from '../services/recycle-core.js'
 import { isLatentSkin } from '../skins/registry'
 import { useChapterSort } from '../composables/useChapterSort'
+import { canManageChapters, guardDirectoryEvent } from '../services/editor-mode.js'
 import { findCharacterAliasSuggestion, highlightChapterSegments, searchChapters } from '../services/chapter-search.js'
+import { requestWritingPreview } from '../services/writing-preview.js'
 
 const chapterQuery=ref('')
 const includeAliases = ref(false)
@@ -21,14 +23,48 @@ const searchInputEl = ref(null)
 const work = useWorkStore()
 const ui = useUiStore()
 const chapterList = ref(null)
-const chapterSort = useChapterSort(chapterList, work, chapterQuery)
 const props=defineProps({inPanel:Boolean,navigationOnly:Boolean,collapsiblePanel:Boolean})
-const emit=defineEmits(['read','window','collapse'])
-const canCollapse=computed(()=>(!props.inPanel||props.collapsiblePanel)&&!props.navigationOnly)
-const scene=computed(()=>!props.navigationOnly&&(ui.skin==='gravity'||ui.skin==='glaze'))
+const emit=defineEmits(['read','window','collapse','navigate'])
+const canManage = computed(() => canManageChapters(ui, props.navigationOnly))
+const canCollapse = computed(() => canManage.value && (!props.inPanel || props.collapsiblePanel))
+const chapterSort = useChapterSort(chapterList, work, chapterQuery, () => canManage.value)
+const scene = computed(() => canManage.value && (ui.skin === 'gravity' || ui.skin === 'glaze'))
 const latent=computed(()=>isLatentSkin(ui.skin))
-const deleteConfirm=ref(false)
-const deleteTarget=ref(null)
+const dissolve = ref(null)
+const dissolving = ref(false)
+function previewDissolve(id, target, position) {
+  if (!canManage.value) return
+  if (!work.work || !work.liveVolumes.some(v => v.id === id)) return
+  const plan = volumePlan(work, id, target, position)
+  dissolve.value = {
+    workId: work.work.id, id, stamp: plan.stamp, title: plan.title,
+    target: plan.target.id, position: plan.position, count: plan.members.length,
+    targets: plan.targets.map(v => ({ label: v.title, value: v.id ?? 'orphans' })),
+    order: plan.preview.map(c => ({ id: c.id, title: c.title, moved: c.volumeId === id }))
+  }
+}
+function changeTarget(value) {
+  if (!canManage.value || !dissolve.value) return
+  previewDissolve(dissolve.value.id, value === 'orphans' ? null : value)
+}
+function onDissolveVisible(show) {
+  if (!show && !dissolving.value) dissolve.value = null
+}
+async function confirmDissolve() {
+  if (!canManage.value) return
+  const plan = dissolve.value
+  if (!plan || dissolving.value || plan.workId !== work.work?.id) return
+  dissolving.value = true
+  try {
+    if (await work.dissolveVolume(plan)) {
+      if (selNode.value?.id === plan.id) selNode.value = null
+      window.$msg?.success('分卷已解散，章节已保留。')
+      dissolve.value = null
+    }
+  } finally {
+    dissolving.value = false
+  }
+}
 const totalWords = computed(() => work.liveChapters.reduce((sum, c) => sum + (c.wordCount || 0), 0))
 
 /* 树数据：书签章节加 ★ 前缀 */
@@ -103,6 +139,7 @@ function jumpToSearchResult(item, occurrenceIndex = 0, idx = null) {
     chapterId: item.chapterId,
     matchIndex: occurrenceIndex
   })
+  if (!canManage.value) emit('navigate')
 }
 function scrollSearchCursor() {
   nextTick(() => {
@@ -111,8 +148,8 @@ function scrollSearchCursor() {
   })
 }
 function onSearchKeydown(e) {
-  if (e.isComposing) return
-  if (e.key === 'Escape' && chapterQuery.value) {
+  if (e.isComposing || e.keyCode === 229) return
+  if (canManage.value && e.key === 'Escape' && chapterQuery.value) {
     e.preventDefault()
     e.stopPropagation()
     clearChapterSearchQuery(true)
@@ -156,6 +193,9 @@ watch(chapterQuery, (val) => {
   if (!String(val || '').trim()) ui.clearChapterSearch()
 }, { flush: 'sync' })
 watch(() => work.work?.id, () => {
+  dissolve.value = null
+  selNode.value = null
+  closeCtx()
   collapsedVolumes.value = new Set()
   chapterQuery.value = ''
   includeAliases.value = false
@@ -186,7 +226,7 @@ watch([()=>work.selChapterId,scene],([id,enabled])=>{
 function onSelect(keys, _options, meta) {
   // A click on the active chapter emits an empty key list, but still identifies
   // its node. Keep that chapter as the management target after a volume click.
-  const key = keys[keys.length - 1] || (scene.value ? meta?.node?.key : null)
+  const key = keys[keys.length - 1] || (scene.value || !canManage.value ? meta?.node?.key : null)
   if (!key) return
   const [kind, id] = [key.slice(0, 1), key.slice(2)]
   if (kind === 'c') {
@@ -194,7 +234,8 @@ function onSelect(keys, _options, meta) {
     const c = work.chapters.find((x) => x.id === id)
     if (c) work.selVolumeId = c.volumeId
     selNode.value = { type: 'chapter', id, key }
-  } else {
+    if (!canManage.value) emit('navigate')
+  } else if (canManage.value) {
     work.selVolumeId = id === 'orphans' ? null : id
     selNode.value = { type: 'volume', id, key }
   }
@@ -202,6 +243,7 @@ function onSelect(keys, _options, meta) {
 
 const dragging=ref(null)
 const allowDrop = ({ dragNode, node, dropPosition }) => {
+  if (!canManage.value) return false
   // Naive UI's allowDrop callback supplies the target, not the drag source.
   const source=dragNode||dragging.value
   if(!source)return false
@@ -209,21 +251,17 @@ const allowDrop = ({ dragNode, node, dropPosition }) => {
 }
 
 function onDrop({ node, dragNode, dropPosition }) {
+  if (!canManage.value) return
   if (dragNode?.type !== 'volume' || node.type !== 'volume' || dropPosition === 'inside' || !node.id) return
   const ids = work.liveVolumes.map((v) => v.id)
   const from = ids.indexOf(dragNode.id)
   if (from < 0) return
   ids.splice(from, 1)
   let to = ids.indexOf(node.id)
+  if (to < 0) return
   if (dropPosition === 'after') to += 1
   ids.splice(to, 0, dragNode.id)
-  ids.forEach((id, i) => {
-    const v = work.volumes.find((x) => x.id === id)
-    if (v && v.sortOrder !== i * 1000) {
-      v.sortOrder = i * 1000
-      autosave.mark('volumes', v)
-    }
-  })
+  if (to !== from) void work.reorderVolumes(ids)
 }
 
 const renderSuffix = ({ option }) =>
@@ -264,22 +302,27 @@ function renderLabel({ option }) {
 }
 
 async function addVol() {
+  if (!canManage.value) return
   const v=await work.addVolume(`第${work.liveVolumes.length + 1}卷`)
   if(scene.value&&v)selNode.value={type:'volume',id:v.id,key:'v:'+v.id}
 }
 function openNewVolume(){
+  if (!canManage.value) return
   if(!work.work||renameSaving.value)return
   renameComposing.value=false
   rename.value={show:true,kind:'volume',id:null,workId:work.work.id,create:true,value:`第${work.liveVolumes.length+1}卷`}
 }
 async function addCh() {
+  if (!canManage.value) return
   const c=await work.addChapter()
   if(scene.value&&c)selNode.value={type:'chapter',id:c.id,key:'c:'+c.id}
 }
 function moveSel(dir) {
+  if (!canManage.value) return
   if (selNode.value?.type === 'chapter') work.moveChapter(selNode.value.id, dir)
 }
 function openRenameById(s) {
+  if (!canManage.value) return
   if (!s) return
   renameComposing.value=false
   if (s.type === 'volume') {
@@ -300,41 +343,48 @@ function openRename() {
  * 书签下拉直接从 work.liveBookmarks 取，与齿轮菜单「章节书签」同源，不另建一份状态。 */
 const bookmarkOptions = computed(() => {
   const list = work.liveBookmarks
-  if (!list.length) return [{ label: '暂无书签：右键章节或工具栏 ☆ 可添加', key: 'none', disabled: true }]
+  if (!list.length) return [{ label: canManage.value ? '暂无书签：右键章节或工具栏 ☆ 可添加' : '暂无书签', key: 'none', disabled: true }]
   return list.map((b) => ({ label: b.title || '（未命名章节）', key: 'bm:' + b.targetId }))
 })
 function openBookmark(key) {
   if (key === 'none') return
   const id = key.slice(3)
-  const c = work.chapters.find((x) => x.id === id)
-  if (!c || c.deletedAt) return
+  if (!ui.readMode && requestWritingPreview(work, { kind: 'chapter', id, workId: work.work?.id })) {
+    if (!canManage.value) emit('navigate')
+    return
+  }
+  const c = work.chapters.find((x) => x.id === id && x.workId === work.work?.id)
+  if (!c || c.deletedAt) return window.$msg?.warning('该章节已删除或已切换作品')
   work.selChapterId = id
   if (c.volumeId) work.selVolumeId = c.volumeId
+  if (!canManage.value) emit('navigate')
 }
 const manageOptions=computed(()=>[
   {label:'上移',key:'up',disabled:selNode.value?.type!=='chapter'},
   {label:'下移',key:'down',disabled:selNode.value?.type!=='chapter'},
   {label:'重命名',key:'rename',disabled:!selNode.value},
   {type:'divider',key:'divider'},
-  {label:'删除',key:'delete',disabled:!selNode.value}
+  ...(selNode.value?.type === 'volume'
+    ? [{ label: '解散分卷，保留章节…', key: 'dissolve', disabled: selNode.value.id === 'orphans' },
+       { label: '删除整卷和章节…', key: 'delete', disabled: selNode.value.id === 'orphans' }]
+    : [{ label: '删除章节…', key: 'delete', disabled: !selNode.value }])
 ])
 function manage(key){
+  if (!canManage.value) return
   if(key==='up')moveSel(-1)
   if(key==='down')moveSel(1)
   if(key==='rename')openRename()
-  if(key==='delete'&&selNode.value){deleteTarget.value={...selNode.value,workId:work.work?.id};deleteConfirm.value=true}
-}
-async function confirmDelete(){
-  const target=deleteTarget.value
-  if(target&&target.workId===work.work?.id)await delById(target)
-  deleteConfirm.value=false
+  if (key === 'delete') return delById(selNode.value)
+  if (key === 'dissolve') previewDissolve(selNode.value?.id)
 }
 function bookmark(){
+  if (!canManage.value) return
   if(!work.activeChapter)return
   const added=work.toggleChapterBookmark(work.activeChapter.id)
   window.$msg?.success(added?'已加入书签':'已移除书签')
 }
 async function confirmRename() {
+  if (!canManage.value) return
   const r = rename.value
   const title=r.value.trim()
   if (!title||renameSaving.value||renameComposing.value) return
@@ -355,19 +405,17 @@ function submitRename(event){
   event.preventDefault();confirmRename()
 }
 async function delById(s) {
-  if (!s) return
-  if (s.type === 'volume') await work.deleteVolume(s.id)
-  else await work.deleteChapter(s.id)
-  if (selNode.value?.id === s.id) selNode.value = null
-}
-async function delSel() {
-  await delById(selNode.value)
+  if (!canManage.value) return
+  if (!s || s.id === 'orphans') return
+  const deleted = s.type === 'volume' ? await work.deleteVolume(s.id) : await work.deleteChapter(s.id)
+  if (deleted && selNode.value?.id === s.id) selNode.value = null
 }
 
 /* ---------- 右键快捷栏 ---------- */
 const ctx = ref({ show: false, x: 0, y: 0, kind: null, id: null, bookmarked: false })
 
 function nodeProps({ option }) {
+  if (!canManage.value) return {}
   return {
     'data-chapter-sort-chapter': option.type === 'chapter' ? option.id : undefined,
     'data-chapter-sort-volume': option.type === 'volume' ? option.id ?? 'orphans' : undefined,
@@ -400,10 +448,12 @@ const ctxOptions = computed(() => {
   }
   return [
     { label: '重命名卷', key: 'rename' },
-    { label: '删除卷（章目上提）', key: 'del' }
+    { label: '解散分卷，保留章节…', key: 'dissolve', disabled: ctx.value.id === 'orphans' },
+    { label: '删除整卷和章节…', key: 'del', disabled: ctx.value.id === 'orphans' }
   ]
 })
 function onCtxSelect(key) {
+  if (!canManage.value) return
   const c = ctx.value
   closeCtx()
   if (key === 'bm') {
@@ -412,17 +462,29 @@ function onCtxSelect(key) {
     return
   }
   if (key === 'rename') return openRenameById({ type: c.kind, id: c.id })
+  if (key === 'dissolve') return previewDissolve(c.id)
   if (key === 'del') return delById({ type: c.kind, id: c.id })
 }
 
 const rename = ref({ show: false, kind: 'chapter', id: null, value: '' })
 const renameSaving=ref(false),renameComposing=ref(false)
+
+watch(canManage, allowed => {
+  if (allowed) return
+  chapterSort.cancel()
+  dragging.value = null
+  closeCtx()
+  rename.value.show = false
+  dissolve.value = null
+}, { flush: 'sync' })
 </script>
 
 <template>
-  <div :class="[scene?'chapter-catalog':null,latent?'ct-root':null,canCollapse?'collapsible':null]" :data-catalog-skin="scene?ui.skin:undefined" style="display: flex; flex-direction: column; height: 100%; position: relative">
+  <div :class="{ 'ct-root': latent || !canManage, 'ed-read-directory': !canManage, collapsible: canCollapse, 'chapter-catalog': scene }" :data-catalog-skin="scene?ui.skin:undefined"
+    @keydown.capture="!canManage && guardDirectoryEvent($event)" @contextmenu.capture="!canManage && guardDirectoryEvent($event)"
+    style="display: flex; flex-direction: column; height: 100%; position: relative">
     <button v-if="canCollapse && scene" type="button" class="chapter-collapse" title="收起章节栏" aria-label="收起章节栏" aria-controls="glaze-writing-directory" aria-expanded="true" @click="emit('collapse')"><OIcon name="back" :size="13" /></button>
-    <template v-if="!latent">
+    <template v-if="!latent && canManage">
     <template v-if="scene">
       <header class="catalog-masthead">
         <div class="catalog-art" aria-hidden="true"></div>
@@ -444,12 +506,10 @@ const renameSaving=ref(false),renameComposing=ref(false)
       <NButton size="tiny" :disabled="!selNode" @click="moveSel(-1)">↑</NButton>
       <NButton size="tiny" :disabled="!selNode" @click="moveSel(1)">↓</NButton>
       <NButton size="tiny" :disabled="!selNode" @click="openRename">改名</NButton>
-      <NPopconfirm :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight" @positive-click="delSel">
-        <template #trigger>
-          <NButton size="tiny" :disabled="!selNode" quaternary style="color: #c2564a">删除</NButton>
-        </template>
-        删除后可在回收站恢复
-      </NPopconfirm>
+      <NButton v-if="selNode?.type === 'volume'" size="tiny" :disabled="selNode.id === 'orphans'" @click="previewDissolve(selNode.id)">解散分卷…</NButton>
+      <NButton size="tiny" :disabled="!selNode || selNode.id === 'orphans'" quaternary type="error" @click="delById(selNode)">
+        {{ selNode?.type === 'volume' ? '删除整卷和章节…' : '删除章节…' }}
+      </NButton>
     </div>
     <div ref="chapterList" class="side-list" @pointerdown="chapterSort.pointerDown" @dragstart.capture="chapterSort.nativeDrag" @click.capture="chapterSort.click">
       <NTree
@@ -457,7 +517,7 @@ const renameSaving=ref(false),renameComposing=ref(false)
         :pattern="originalActive ? chapterQuery : ''"
         :show-irrelevant-nodes="!originalActive"
         block-line
-        draggable
+        :draggable="canManage"
         :expanded-keys="expandedKeys"
         :selected-keys="selectedKeys"
         :allow-drop="allowDrop"
@@ -492,11 +552,11 @@ const renameSaving=ref(false),renameComposing=ref(false)
         <span class="ct-search" :class="{ active: isSearching }">
           <OIcon name="search" :size="12" aria-hidden="true" />
           <input ref="searchInputEl" v-model="chapterQuery" type="search" placeholder="搜索章节或正文…" aria-label="搜索章节或正文" @keydown="onSearchKeydown" />
-          <button v-if="chapterQuery" type="button" title="清除查找 (Esc)" aria-label="清除查找" @click.stop.prevent="clearChapterSearchQuery(true)">×</button>
+          <button v-if="chapterQuery" type="button" :title="canManage ? '清除查找 (Esc)' : '清除查找'" aria-label="清除查找" @click.stop.prevent="clearChapterSearchQuery(true)">×</button>
         </span>
         <span class="ct-tools">
           <NDropdown trigger="click" :options="bookmarkOptions" @select="openBookmark">
-            <button type="button" class="side-more side-bookmarks" :title="'书签章节：' + work.liveBookmarks.length + ' 个，点击跳转'" aria-label="书签章节">
+            <button type="button" class="side-more side-bookmarks" :title="'书签章节：' + work.liveBookmarks.length + ' 个' + (ui.readMode ? '，点击跳转' : '，点击旁查')" aria-label="书签章节">
               <OIcon name="star" :size="13" />
             </button>
           </NDropdown>
@@ -521,7 +581,8 @@ const renameSaving=ref(false),renameComposing=ref(false)
           <span class="ct-alias-text">含「{{ aliasSuggestion.name }}」别名：{{ aliasExtraPreview }}</span>
         </button>
       </div>
-      <div ref="chapterList" class="side-list" @pointerdown="chapterSort.pointerDown" @dragstart.capture="chapterSort.nativeDrag" @click.capture="chapterSort.click">
+      <div ref="chapterList" class="side-list"
+        @pointerdown="canManage && chapterSort.pointerDown($event)" @dragstart.capture="canManage && chapterSort.nativeDrag($event)" @click.capture="canManage && chapterSort.click($event)">
         <template v-if="isSearching">
           <div v-if="searchResults.length" class="ct-search-list" role="listbox" aria-label="正文检索结果">
             <div
@@ -565,7 +626,7 @@ const renameSaving=ref(false),renameComposing=ref(false)
           v-else
           :data="treeData"
           block-line
-          draggable
+          :draggable="canManage"
           :expanded-keys="expandedKeys"
           :selected-keys="selectedKeys"
           :allow-drop="allowDrop"
@@ -579,13 +640,13 @@ const renameSaving=ref(false),renameComposing=ref(false)
           @drop="onDrop"
         />
       </div>
-      <div class="side-foot">
+      <div v-if="canManage" class="side-foot">
         <NButton class="sp-new" size="small" @click="addCh">＋ 新建章</NButton>
         <button class="sp-ghost" type="button" @click="addVol">新建卷</button>
       </div>
     </template>
 
-    <NDropdown :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight"
+    <NDropdown v-if="canManage" :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight"
       trigger="manual"
       :show="ctx.show"
       :x="ctx.x"
@@ -593,13 +654,35 @@ const renameSaving=ref(false),renameComposing=ref(false)
       :options="ctxOptions"
       placement="bottom-start"
       @select="onCtxSelect"
+      @update:show="!$event && closeCtx()"
       @clickoutside="closeCtx"
     />
 
-    <NModal :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight" v-model:show="deleteConfirm" preset="dialog" title="确认删除" positive-text="删除" negative-text="取消" @positive-click="confirmDelete">
-      {{deleteTarget?.type==='volume'?'将删除本卷及其中章节，删除后可在回收站恢复。':'删除后可在回收站恢复。'}}
+    <NModal :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight" v-if="canManage && dissolve" :show="true" preset="dialog" :title="'解散「' + dissolve.title + '」'"
+      :closable="!dissolving" :mask-closable="!dissolving" :close-on-esc="!dissolving"
+      @update:show="onDissolveVisible">
+      <p>保留本卷的 {{ dissolve.count }} 章及正文、书签、批注和章纲。仅将分卷移入回收站。</p>
+      <div style="display:grid;grid-template-columns:minmax(0, 1fr) 7em;gap:8px">
+        <NSelect aria-label="章节移至" :value="dissolve.target ?? 'orphans'" :options="dissolve.targets"
+          :disabled="dissolving" @update:value="changeTarget" />
+        <NSelect aria-label="插入位置" :value="dissolve.position" :disabled="dissolving"
+          :options="[{label:'开头',value:'start'},{label:'末尾',value:'end'}]"
+          @update:value="previewDissolve(dissolve.id, dissolve.target, $event)" />
+      </div>
+      <p>目标章序预览</p>
+      <ol v-if="dissolve.order.length" style="max-height:34vh;overflow:auto;padding-left:3em;list-style:decimal;overflow-wrap:anywhere">
+        <li v-for="item in dissolve.order" :key="item.id">
+          <strong v-if="item.moved">移入 · {{ item.title || '未命名章节' }}</strong>
+          <span v-else>{{ item.title || '未命名章节' }}</span>
+        </li>
+      </ol>
+      <p v-else>目标位置暂无章节。</p>
+      <template #action>
+        <NButton :disabled="dissolving" @click="dissolve = null">取消</NButton>
+        <NButton type="primary" :loading="dissolving" @click="confirmDissolve">解散并保留章节</NButton>
+      </template>
     </NModal>
-    <NModal :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight" v-model:show="rename.show" preset="dialog" :title="rename.create ? '新建卷' : rename.kind === 'volume' ? '重命名卷' : '重命名章节'">
+    <NModal v-if="canManage" :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight" v-model:show="rename.show" preset="dialog" :title="rename.create ? '新建卷' : rename.kind === 'volume' ? '重命名卷' : '重命名章节'">
       <NInput v-model:value="rename.value" :aria-label="rename.kind === 'volume' ? '卷名' : '名称'" :placeholder="rename.kind === 'volume' ? '请输入卷名' : '名称'" :disabled="renameSaving" @keydown.enter="submitRename" @compositionstart="renameComposing=true" @compositionend="renameComposing=false" />
       <template #action>
         <NButton :disabled="renameSaving" @click="rename.show = false">取消</NButton>

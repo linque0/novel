@@ -1,4 +1,3 @@
-import { stepOutlineHistory } from '../services/outline-history.js'
 /**
  * 作品核心状态 Pinia Store（useWorkStore）：
  * 统一托管当前打开作品的卷/章、旧大纲、自由画布节点（olnodes）、人物与关系、
@@ -8,23 +7,31 @@ import { stepOutlineHistory } from '../services/outline-history.js'
  * AI 提案写回统一经 applyAiProposal / undoAiApplication 审计执行。
  */
 import { planLoreMove } from '../services/lore-move.js'
+import { beginEditing, endEditing } from '../services/library-editors.js'
 import { normalizeCanvasOpacity } from '../services/canvas-appearance.js'
 import { relationTransaction, flattenRelations } from '../components/outline/canvas-relations.js'
 import { defineStore } from 'pinia'
 import { db, uid, now } from '../db/database'
 import * as repo from '../db/repo'
-import { autosave, installWordLogHook } from '../services/autosave'
+import { byOrder, catalog, visibleRelations, volumePlan } from '../services/recycle-core.js'
+import { confirmTrash } from '../services/trash-guards.js'
+import { withTrashWrite, mergeTrashChanges, trashAction } from '../services/trash-sync.js'
+import { stepOutlineHistory } from '../services/outline-history.js'
+import { isPopped } from '../services/panelwindows.js'
+import { autosave, installWordLogHook, registerFlushHook } from '../services/autosave'
 import { countWords, stripTags } from '../services/wordcount'
 import { tagColor } from '../services/tagcolors'
 import { scanNoteMarks, removeNoteMark, normalizeNoteColor, noteKindOf, DEFAULT_NOTE_COLOR } from '../services/annotations'
 import { useUiStore } from './ui'
 import { queueProjection } from '../services/project/pipeline.js'
+import { outlinePlanByRef } from '../services/project/outline-connections.js'
 import { useShelfStore } from './shelf'
 import { applyProposal, undoApplication } from '../services/ai/application'
 import { useAiStore } from './ai'
 import { chapterHash, plainChapter } from '../services/ai/contracts'
-import { primaryRole } from '../services/character-tags'
-import { characterBiographyText } from '../services/character-biographies.js'
+import { nextTick, watch } from 'vue'
+import { searchWork } from '../services/global-search.js'
+import { openReference } from '../services/search-navigation.js'
 import { readWritingPosition } from '../services/writing-position.js'
 import { resolveWritingChapter } from '../services/writing-position-core.js'
 import { indexLoreTree, loreDescendants, lorePath, createLoreHistory, checkpointLore, stepLoreHistory } from '../services/lore-core.js'
@@ -40,6 +47,20 @@ import {
 import { pickSnipCardColor } from '../components/skins/latent/snippets/snippet-model.js'
 
 const urlCache = new Map()
+
+// 写入入口留在模块内，外部只能调用各自受确认保护的删除动作。
+async function applyDirectoryChange(work, request) {
+  const { workId, table } = request
+  const result = await withTrashWrite(workId, table, () => {
+    if (workId !== work.work?.id || work.aiApplying) throw new Error('作品已切换或正在写入，请稍后重试。')
+    return request.arrange
+      ? repo.trashRepo.arrange(workId, request.arrange)
+      : repo.trashRepo.remove(request)
+  })
+  if (!Object.keys(result.saved).length) return false
+  mergeTrashChanges(work, result)
+  return true
+}
 
 /* 人物关系图相机的最小归一：x/y 取有限数（缺省 0），z 必须为正（缺省 1）；非法输入返回 null。 */
 function normalizeCamera(cam) {
@@ -107,8 +128,9 @@ export const useWorkStore = defineStore('work', {
   getters: {
     mubuIndex: (state) => indexLoreTree(state.mubu),
     mubuPathIndex: (state) => new Map(state.mubu.map(node => [node.id, node])),
-    liveVolumes: (s) => s.volumes.filter((v) => !v.deletedAt).sort((a, b) => a.sortOrder - b.sortOrder),
-    liveChapters: (s) => s.chapters.filter((c) => !c.deletedAt).sort((a, b) => a.sortOrder - b.sortOrder),
+    liveVolumes: (s) => s.volumes.filter(v => !v.deletedAt).sort(byOrder),
+    liveChapters: (s) => repo.collectExportChapters(s.volumes, s.chapters).map(item => item.ch),
+    liveRelations: (s) => visibleRelations(s.characters, s.relations),
     liveBookmarks: (s) =>
       s.bookmarks
         .filter((b) => !b.deletedAt)
@@ -237,9 +259,15 @@ export const useWorkStore = defineStore('work', {
   actions: {
     /* ---------- 打开 / 关闭 ---------- */
     async open(workId, { chapterId = null, restorePosition = true } = {}) {
-      await autosave.flushAll()
+      await autosave.flushStrict()
+      await beginEditing(workId)
       useAiStore().switchWork(workId)
-      const b = await repo.loadWorkBundle(workId)
+      const b = await repo.loadWorkBundle(workId).catch(async error => {
+        if (this.work?.id) await beginEditing(this.work.id)
+        else endEditing()
+        throw error
+      })
+      useUiStore().clearChapterSearch()
       this.work = b.work
       this.volumes = b.volumes
       this.chapters = b.chapters
@@ -284,8 +312,20 @@ export const useWorkStore = defineStore('work', {
     },
 
     async closeWork() {
+      const id = this.work?.id
+      try {
+        if (autosave.composing) throw new Error('请先完成输入法组字，再离开作品')
+        document.activeElement?.blur?.()
+        const result = await autosave.flushStrict()
+        if (this.work?.id !== id) return false
+        if (!autosave.isCurrent(result)) throw new Error('有新的修改尚未保存，请重试')
+      } catch (error) {
+        useUiStore().autosave.notice = error.message
+        return false
+      }
       useAiStore().switchWork(null)
-      await autosave.flushAll()
+      endEditing()
+      useUiStore().clearChapterSearch()
       const histories = this.loreHistories
       this.$reset()
       this.loreHistories = histories
@@ -314,16 +354,29 @@ export const useWorkStore = defineStore('work', {
     },
 
     async deleteVolume(id) {
-      const v = this.volumes.find((x) => x.id === id)
-      if (!v) return
-      for (const c of this.liveChapters.filter((c) => c.volumeId === id)) {
-        await this.deleteChapter(c.id)
-      }
-      await repo.softDeleteRow('volumes', v)
-      // 大纲节点树：同步移除对应卷节点（8.8）
-      const vnode = this.olnodeByRef(id)
-      if (vnode) this.olnodeRemove(vnode.id)
-      if (this.selVolumeId === id) this.selVolumeId = null
+      const workId = this.work?.id
+      if (!workId || !this.liveVolumes.some(v => v.id === id)) return false
+      const plan = volumePlan(this, id)
+      const ok = await confirmTrash('删除整卷和章节',
+        '将「' + plan.title + '」和其中 ' + plan.members.length + ' 章一起移入回收站？如需保留章节，请取消并选择“解散分卷”。',
+        '删除整卷和章节')
+      if (!ok || this.work?.id !== workId) return false
+      return trashAction(() => applyDirectoryChange(this, {
+        workId, table: 'volumes', id, action: 'delete', stamp: plan.stamp
+      }))
+    },
+
+    async dissolveVolume({ workId, id, target, position, stamp }) {
+      if (workId !== this.work?.id) return false
+      return trashAction(() => applyDirectoryChange(this, {
+        workId, table: 'volumes', id, action: 'dissolve', target, position, stamp
+      }))
+    },
+
+    reorderVolumes(volumes) {
+      return trashAction(() => applyDirectoryChange(this, {
+        workId: this.work.id, table: 'volumes', arrange: { volumes }
+      }))
     },
 
     async addChapter(volumeId, title = '新章节') {
@@ -382,72 +435,30 @@ export const useWorkStore = defineStore('work', {
     },
 
     moveChapter(id, dir) {
-      const c = this.chapters.find((x) => x.id === id)
-      if (!c) return
-      const sibs = this.liveChapters.filter((x) => x.volumeId === c.volumeId)
-      const idx = sibs.findIndex((x) => x.id === id)
-      const swapIdx = idx + dir
-      if (swapIdx < 0 || swapIdx >= sibs.length) return
-      const other = sibs[swapIdx]
-      const tmp = c.sortOrder
-      c.sortOrder = other.sortOrder
-      other.sortOrder = tmp
-      autosave.mark('chapters', c)
-      autosave.mark('chapters', other)
+      const chapter = this.liveChapters.find(c => c.id === id)
+      if (!chapter || ![-1, 1].includes(dir)) return false
+      const { groups } = catalog(this)
+      const target = groups.has(chapter.volumeId) ? chapter.volumeId : null
+      const siblings = groups.get(target)
+      const other = siblings[siblings.indexOf(chapter) + dir]
+      if (!other) return false
+      return this.moveChapterTo(id, target, dir < 0 ? 'before' : 'after', other.id)
     },
 
     async moveChapterTo(id, targetVolumeId, mode, refChapterId = null) {
-      const live = this.liveChapters
-      const chapter = live.find((row) => row.id === id)
-      if (!chapter || !['inside', 'before', 'after'].includes(mode)) return false
-      const volumes = new Set(this.liveVolumes.map((volume) => volume.id))
-      const groupOf = (volumeId) => volumes.has(volumeId) ? volumeId : null
-      const source = groupOf(chapter.volumeId)
-      const destination = groupOf(targetVolumeId)
-      const original = live.filter((row) => groupOf(row.volumeId) === destination)
-      const ordered = original.filter((row) => row.id !== id)
-      let index = ordered.length
-      if (mode === 'inside') {
-        if (targetVolumeId != null && targetVolumeId !== 'orphans' && !volumes.has(targetVolumeId)) return false
-      } else {
-        const anchor = ordered.findIndex((row) => row.id === refChapterId)
-        if (anchor < 0) return false
-        index = anchor + Number(mode === 'after')
-      }
-      ordered.splice(index, 0, chapter)
-      if (source === destination && ordered.every((row, i) => row === original[i])) return false
-
-      if (source !== destination) {
-        chapter.volumeId = destination
-        if (this.selChapterId === id) this.selVolumeId = destination
-      }
-      const saveOrder = (rows) => rows.forEach((row, i) => {
-        const sortOrder = i * 1000
-        const movedVolume = row === chapter && source !== destination
-        if (row.sortOrder === sortOrder && !movedVolume) return
-        row.sortOrder = sortOrder
-        autosave.mark('chapters', row)
-      })
-      saveOrder(ordered)
-      if (source !== destination) {
-        saveOrder(live.filter((row) => row.id !== id && groupOf(row.volumeId) === source))
-      }
-      return true
+      return trashAction(() => applyDirectoryChange(this, {
+        workId: this.work.id, table: 'chapters',
+        arrange: { id, target: targetVolumeId, mode, reference: refChapterId }
+      }))
     },
 
     async deleteChapter(id) {
-      const c = this.chapters.find((x) => x.id === id)
-      if (!c) return
-      await repo.softDeleteRow('chapters', c)
-      // 大纲节点树：同步移除对应章节点（8.8）
-      const node = this.olnodeByRef(id)
-      if (node) this.olnodeRemove(node.id)
-      if (this.selChapterId === id) {
-        const rest = this.liveChapters
-        const idx = rest.findIndex((x) => x.id === id)
-        const next = rest[Math.max(0, idx - 1)] || rest[0] || null
-        this.selChapterId = next ? next.id : null
-      }
+      const row = this.liveChapters.find(c => c.id === id)
+      if (!row) return false
+      const { workId, title } = row
+      if (!await confirmTrash('删除章节', '将「' + (title || '未命名章节') + '」移入回收站？', '删除章节')) return false
+      if (this.work?.id !== workId) return false
+      return trashAction(() => applyDirectoryChange(this, { workId, table: 'chapters', id, name: title }))
     },
 
     /* ---------- 人物 ---------- */
@@ -505,21 +516,16 @@ export const useWorkStore = defineStore('work', {
     },
 
     async deleteCharacter(id) {
-      const c = this.characters.find((x) => x.id === id)
-      if (!c) return
-      await repo.softDeleteRow('characters', c)
-      const rels = this.relations.filter((r) => r.fromId === id || r.toId === id)
-      for (const r of rels) {
-        await db.relations.delete(r.id)
-        this.relations = this.relations.filter((x) => x.id !== r.id)
-      }
-      // 关系图布局清理（8.8.3）
-      const layout = await this.loadCharGraph()
-      if (layout && layout[id] !== undefined) {
-        delete layout[id]
-        await this.saveCharGraph(layout)
-      }
-      if (this.selCharacterId === id) this.selCharacterId = null
+      const row = this.liveCharacters.find(c => c.id === id)
+      if (!row) return false
+      const { workId, name } = row
+      const count = this.liveRelations.filter(r => r.fromId === id || r.toId === id).length
+      if (!await confirmTrash('删除人物', '将「' + (name || '未命名人物') + '」移入回收站？' +
+        count + ' 条可见人物关系会隐藏，关系和坐标保留到彻底删除。', '删除人物')) return false
+      if (this.work?.id !== workId) return false
+      const ok = await trashAction(() => applyDirectoryChange(this, { workId, table: 'characters', id, name }))
+      if (ok) window.$msg?.success?.('人物已移入回收站')
+      return ok
     },
 
     /** 新建人物关系：label 关系名；color 线色（空=主题色）；style 线型 dashed/dotted/'' 实线 */
@@ -537,8 +543,21 @@ export const useWorkStore = defineStore('work', {
     },
 
     async removeRelation(id) {
-      await db.relations.delete(id)
-      this.relations = this.relations.filter((r) => r.id !== id)
+      const workId = this.work?.id
+      return trashAction(async () => {
+        await autosave.flushStrict()
+        if (!workId || this.work?.id !== workId) return false
+        const index = this.relations.findIndex(r => r.id === id && r.workId === workId)
+        if (index < 0) return false
+        const [row] = this.relations.splice(index, 1)
+        try {
+          await repo.removeRelationRow(workId, id)
+        } catch (error) {
+          if (this.work?.id === workId && !this.relations.some(r => r.id === id)) this.relations.splice(index, 0, row)
+          throw error
+        }
+        return true
+      })
     },
 
     /* ---------- 灵感 ---------- */
@@ -562,10 +581,9 @@ export const useWorkStore = defineStore('work', {
     },
 
     async deleteSnippet(id) {
-      const s = this.snippets.find((x) => x.id === id)
-      if (!s) return
-      await repo.softDeleteRow('snippets', s)
-      if (this.selSnippetId === id) this.selSnippetId = null
+      const row = this.liveSnippets.find(s => s.id === id)
+      if (!row) return false
+      return trashAction(() => applyDirectoryChange(this, { table: 'snippets', workId: row.workId, id }))
     },
 
     /* ---------- 资产（图片等） ---------- */
@@ -610,6 +628,7 @@ export const useWorkStore = defineStore('work', {
     /* ---------- 回收站 ---------- */
     recycleItems() {
       return {
+        volumes: this.volumes.filter(v => v.deletedAt),
         chapters: this.chapters.filter((c) => c.deletedAt),
         characters: this.characters.filter((c) => c.deletedAt),
         lore: [],
@@ -618,16 +637,34 @@ export const useWorkStore = defineStore('work', {
       }
     },
 
-    async restoreItem(table, row) {
-      await repo.restoreRow(table, row)
+    async previewRestore(table, row) {
+      const record = { ...row, table, workId: table === 'works' ? row.id : row.workId }
+      return repo.trashRepo.preview(record)
+    },
+
+    async restoreItem(table, row, review) {
+      const record = { ...row, table, workId: table === 'works' ? row.id : row.workId }
+      if (this.work?.id === record.workId && this.aiApplying) throw new Error('此作品正在写入，请稍后重试。')
+      const result = await withTrashWrite(record.workId, table, () => repo.trashRepo.restore(record, review))
+      if (result.review) return result.review
+      await this.refreshAfterTrash(result)
+      return null
     },
 
     async purgeItem(table, row) {
-      await repo.purgeRow(table, row)
-      this[table] = this[table].filter((x) => x.id !== row.id)
-      if (table === 'chapters') await this.purgeAnnotationsForChapter(row.id)
-      /* 条目彻底删除 → 连带清理其关联关系（软删走回收站语义，关系保留待还原） */
-      if (table === 'mubu' || table === 'characters') await this.purgeLoreLinksFor(table, [row.id])
+      const record = { ...row, table }
+      if (this.work?.id === record.workId && this.aiApplying) throw new Error('此作品正在写入，请稍后重试。')
+      const result = await withTrashWrite(record.workId, table, () => repo.trashRepo.purge(record))
+      await this.refreshAfterTrash(result)
+    },
+
+    async refreshAfterTrash(result) {
+      mergeTrashChanges(this, result)
+      try {
+        await useShelfStore().refresh()
+      } catch {
+        window.$msg?.warning?.('更改已保存，书架刷新失败，请重新打开书架。')
+      }
     },
 
     /* ---------- 幕布节点体系（设定库） ---------- */
@@ -1018,33 +1055,23 @@ export const useWorkStore = defineStore('work', {
       autosave.mark('mubu', siblings[j])
     },
 
-    mubuRemove(id) {
-      const all = [this.mubu.find((x) => x.id === id), ...this.mubuDescendants(id)].filter(Boolean)
-      const t = now()
-      for (const n of all) {
-        n.deletedAt = t
-        autosave.mark('mubu', n)
-      }
-      this.mubuRevision++
-      this.ensureMubuSet()
+    async mubuRemove(id) {
+      const row = this.mubu.find(x => x.id === id && !x.deletedAt)
+      if (!row) return false
+      const ids = [id, ...this.mubuDescendants(id).filter(n => !n.deletedAt).map(n => n.id)]
+      return trashAction(() => applyDirectoryChange(this, { table: 'mubu', workId: row.workId, id, ids }))
     },
 
-    mubuRestore(id) {
-      const all = [this.mubu.find((x) => x.id === id), ...this.mubuDescendants(id)].filter(Boolean)
-      for (const n of all) {
-        n.deletedAt = null
-        autosave.mark('mubu', n)
-      }
-      this.mubuRevision++
+    async mubuRestore(id, review) {
+      const row = this.mubu.find(x => x.id === id && x.deletedAt)
+      if (!row) throw new Error('该设定已不在回收站中。')
+      return this.restoreItem('mubu', row, review)
     },
 
     async mubuPurge(id) {
-      const all = [id, ...this.mubuDescendants(id).map((n) => n.id)]
-      await db.mubu.bulkDelete(all)
-      this.mubu = this.mubu.filter((n) => !all.includes(n.id))
-      await this.purgeLoreLinksFor('mubu', all)
-      this.mubuRevision++
-      this.ensureMubuSet()
+      const row = this.mubu.find(x => x.id === id && x.deletedAt)
+      if (!row) throw new Error('该设定已不在回收站中。')
+      await this.purgeItem('mubu', row)
     },
 
     /** 撤销/重做：用快照同步整棵树（增/删/改差异落库） */
@@ -1079,6 +1106,7 @@ export const useWorkStore = defineStore('work', {
           cur.html = w.html ?? null
           cur.fold = !!w.fold
           cur.deletedAt = w.deletedAt ?? null
+          cur.trashBatchId = w.trashBatchId ?? null
           if (Array.isArray(w.tags)) cur.tags = [...w.tags]
           else delete cur.tags
           if (isValidEntryWeight(w.weight)) cur.weight = w.weight
@@ -1175,7 +1203,7 @@ export const useWorkStore = defineStore('work', {
     },
 
     olnodeByRef(refId) {
-      return this.olnodes.find((n) => n.refId === refId && !n.deletedAt) || null
+      return outlinePlanByRef(this.olnodes, refId)
     },
 
     olnodeAdd(parentId, fields = {}, afterId = null) {
@@ -1332,13 +1360,13 @@ export const useWorkStore = defineStore('work', {
       return created
     },
 
-    olnodeSetShape(id, shape, { keepSize = false } = {}) {
+    olnodeSetShape(id, shape) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
       n.shape = shape
       /* 换形状就换几何：没手动定过的边交回 effSize 按形状设计尺寸出盒（矩形以外的形状有各自的
        * 设计比例，钉死旧宽高会把纸面拉扁、正文内距也错位）；manualW/manualH 的边保留，不能静默丢掉作者拖过的尺寸。 */
-      if (n.kind === 'event' && !keepSize) {
+      if (n.kind === 'event') {
         if (!n.manualW) n.w = null
         if (!n.manualH) n.h = null
       }
@@ -1410,6 +1438,66 @@ export const useWorkStore = defineStore('work', {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
       n.chapter = String(chapter || '').trim()
+      autosave.mark('olnodes', n)
+    },
+
+    /** 容器视图模式：'free'（默认原尺寸自由画框）或 'compact'（可选迷你卡紧凑预览）。 */
+    olnodeSetContainerLayout(id, layout, opts = {}) {
+      const n = this.olnodes.find((x) => x.id === id && x.kind === 'container')
+      if (!n) return
+      const next = layout === 'compact' ? 'compact' : 'free'
+      if (next === 'free') {
+        n.containerLayout = 'free'
+        if (opts.containerPreset === 'box' || opts.containerPreset === 'lane-h' || opts.containerPreset === 'lane-v') {
+          n.containerPreset = opts.containerPreset
+        } else if (!n.containerPreset) {
+          n.containerPreset = opts.laneHeader === 'top' ? 'lane-v' : opts.laneHeader === 'left' ? 'lane-h' : 'box'
+        }
+        if (n.containerPreset === 'lane-v') n.laneHeader = 'top'
+        else if (n.containerPreset === 'lane-h') n.laneHeader = 'left'
+        else if (opts.laneHeader === 'top' || opts.laneHeader === 'left') n.laneHeader = opts.laneHeader
+        const p = n.containerPreset
+        const defW = p === 'lane-v' ? 420 : p === 'lane-h' ? 1080 : 760
+        const defH = p === 'lane-v' ? 680 : p === 'lane-h' ? 340 : 480
+        const targetW = Math.round(Number(opts.w) || Number(n.freeW) || defW)
+        const targetH = Math.round(Number(opts.h) || Number(n.freeH) || defH)
+        n.w = Math.max(320, Math.min(4800, targetW))
+        n.h = Math.max(220, Math.min(2400, targetH))
+        n.freeW = n.w
+        n.freeH = n.h
+        n.manualW = true
+        n.manualH = true
+      } else {
+        if (Number(n.freeW) <= 0 && Number(n.w) >= 320) n.freeW = Math.round(Number(n.w))
+        if (Number(n.freeH) <= 0 && Number(n.h) >= 220) n.freeH = Math.round(Number(n.h))
+        n.containerLayout = 'compact'
+        n.w = null
+        n.h = null
+        delete n.manualW
+        delete n.manualH
+      }
+      autosave.mark('olnodes', n)
+    },
+
+    /** 容器显示形态：'box'（常规容器）| 'lane-h'（横向泳道）| 'lane-v'（纵向分栏）；不强制改写自由/紧凑视图。 */
+    olnodeSetContainerPreset(id, preset) {
+      const n = this.olnodes.find((x) => x.id === id && x.kind === 'container')
+      if (!n) return
+      const next = preset === 'lane-h' || preset === 'lane-v' ? preset : 'box'
+      n.containerPreset = next
+      if (next === 'lane-v') n.laneHeader = 'top'
+      else if (next === 'lane-h') n.laneHeader = 'left'
+      if (n.containerLayout !== 'compact') n.containerLayout = 'free'
+      autosave.mark('olnodes', n)
+    },
+
+    /** 自由泳道标题栏方位：'left'（横向泳道）或 'top'（纵向分栏）。 */
+    olnodeSetLaneHeader(id, pos) {
+      const n = this.olnodes.find((x) => x.id === id && x.kind === 'container')
+      if (!n) return
+      const next = pos === 'top' ? 'top' : 'left'
+      n.laneHeader = next
+      n.containerPreset = next === 'top' ? 'lane-v' : 'lane-h'
       autosave.mark('olnodes', n)
     },
 
@@ -1724,7 +1812,8 @@ export const useWorkStore = defineStore('work', {
     },
     async saveCharGraph(layout) {
       if (!this.work) return
-      await db.appconfig.put({ key: 'charGraph:' + this.work.id, value: JSON.parse(JSON.stringify(layout)) })
+      const creating = this.characters.filter(c => autosave.hasPending('characters', c.id)).map(c => c.id)
+      await repo.trashRepo.saveGraph(this.work.id, layout, undefined, creating)
     },
 
     /* 相机单独存一个按作品的 key（charCamera:<workId>）：人物视图的每档相机
@@ -2070,69 +2159,17 @@ export const useWorkStore = defineStore('work', {
 
     /* ---------- 搜索 ---------- */
     search(q, scopes) {
-      const ql = (q || '').trim().toLowerCase()
-      if (!ql) return []
-      const results = []
-      const push = (r) => results.push(r)
-      const grab = (text, n = 3) => {
-        const t = (text || '').toLowerCase()
-        const out = []
-        let from = 0
-        while (out.length < n) {
-          const i = t.indexOf(ql, from)
-          if (i < 0) break
-          const start = Math.max(0, i - 20)
-          out.push((start > 0 ? '…' : '') + (text || '').slice(start, i + ql.length + 30) + '…')
-          from = i + ql.length
-        }
-        return out
-      }
-      if (scopes.chapters) {
-        for (const c of this.liveChapters) {
-          const body = c.fmt === 'html' ? stripTags(c.content) : c.content || ''
-          const hay = (c.title || '') + '\n' + body
-          if (hay.toLowerCase().includes(ql)) push({ type: 'chapters', id: c.id, title: c.title, hits: grab(body).concat(grab(c.title, 1)) })
-        }
-      }
-      if (scopes.outlines) {
-        for (const o of this.outlines) {
-          if (!(o.content || '').toLowerCase().includes(ql)) continue
-          let title = '总纲'
-          if (o.level === 'chapter') title = '章纲 · ' + (this.chapters.find((c) => c.id === o.refId)?.title || '未知章节')
-          if (o.level === 'volume') title = '卷纲 · ' + (this.volumes.find((v) => v.id === o.refId)?.title || '未知卷')
-          push({ type: 'outlines', id: o.refId, title, hits: grab(o.content) })
-        }
-      }
-      if (scopes.characters) {
-        for (const c of this.liveCharacters) {
-          const biography = characterBiographyText(c)
-          if (((c.name || '') + (c.aliases || '') + (c.role || '') + (c.tags || []).join('') + biography).toLowerCase().includes(ql)) {
-            push({ type: 'characters', id: c.id, title: c.name + (primaryRole(c) ? `（${primaryRole(c)}）` : ''), hits: grab(biography).concat(grab(c.aliases, 1)) })
-          }
-        }
-      }
-      if (scopes.lore) {
-        for (const n of this.liveMubu()) {
-          const tagHit = (n.tags || []).find((t) => t.toLowerCase().includes(ql))
-          if ((n.text || '').toLowerCase().includes(ql) || tagHit) {
-            push({
-              type: 'lore',
-              id: n.id,
-              title: (n.text || '（空）').slice(0, 24),
-              hits: tagHit ? [`标签：${tagHit}`].concat(grab(n.text)) : grab(n.text)
-            })
-          }
-        }
-      }
-      if (scopes.snippets) {
-        for (const s of this.liveSnippets) {
-          if ((s.content || '').toLowerCase().includes(ql)) push({ type: 'snippets', id: s.id, title: '灵感 · ' + (s.content || '').slice(0, 18), hits: grab(s.content) })
-        }
-      }
-      return results.slice(0, 200)
+      return searchWork(this, q, scopes)
     },
 
     navTo(type, id) {
+      if (type && typeof type === 'object') return openReference(this, useUiStore(), type, {
+        nextTick, watch, autosave, isCurrent: id?.isCurrent,
+        panel: new URLSearchParams(location.search).get('panel')?.split(':')[0],
+        locked: (panel, entity) => isPopped(this, panel, entity),
+        notify: message => window.$msg?.warning(message)
+      })
+      if (type === 'outlines') type = 'outline'
       this.tab = type
       if (type === 'chapters') {
         this.selChapterId = id
@@ -2159,22 +2196,39 @@ export const useWorkStore = defineStore('work', {
     },
 
     async revisionsFor(chapterId) {
+      if (autosave.hasPending('chapters', chapterId)) await autosave.flushAll()
       return repo.listRevisions('chapter', chapterId)
     },
 
     async rollbackChapter(chapterId, revisionId) {
-      const rev = await db.revisions.get(revisionId)
-      const c = this.chapters.find((x) => x.id === chapterId)
-      if (!rev || !c) return
-      c.content = rev.content
-      // 快照若为旧格式（Markdown/纯文本），回滚后恢复原格式标记
-      if (c.fmt === 'html' && /<(p|div|h[1-6]|strong|em)\b/i.test(rev.content)) {
-        /* html 快照，格式不变 */
-      } else if (c.fmt === 'html') {
-        c.fmt = 'md'
+      const chapter = this.activeChapter
+      if (!chapter || chapter.id !== chapterId) throw new Error('请先打开要恢复的章节')
+      const { workId, content, fmt } = chapter
+      const assertCurrent = () => {
+        if (this.work?.id !== workId || this.activeChapter !== chapter || chapter.deletedAt ||
+            chapter.content !== content || chapter.fmt !== fmt || autosave.hasPending('chapters', chapterId)) {
+          throw new Error('章节已变化，请重新查看版本')
+        }
+        if (useUiStore().readMode || this.aiApplying || autosave.composing || isPopped(this, 'chapter', chapterId)) {
+          throw new Error('章节暂不可编辑，请返回正文编辑状态后再试')
+        }
       }
-      c.wordCount = countWords(c.fmt === 'html' ? stripTags(c.content) : c.content)
-      autosave.mark('chapters', c, { forceSnapshot: true })
+      return autosave.withChapterRestore(async () => {
+        assertCurrent()
+        const writing = repo.restoreChapterRevision(
+          { id: chapterId, workId, content, fmt }, revisionId, assertCurrent
+        )
+        const unregister = registerFlushHook(() => writing)
+        try {
+          const { snapshot, ...body } = await writing
+          Object.assign(chapter, body)
+          this.prevCounts.set(chapterId, body.wordCount)
+          autosave.chapterRestored(chapter, snapshot)
+          return snapshot
+        } finally {
+          unregister()
+        }
+      })
     }
   }
 })

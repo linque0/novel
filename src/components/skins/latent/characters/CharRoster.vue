@@ -9,6 +9,7 @@ import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
 import { rolesOf, primaryRole, aliasesOf, characterTagList } from '../../../../services/character-tags'
 import { tagColor } from '../../../../services/tagcolors'
+import { characterInitial, createRosterPositions } from './character-reading.js'
 
 const FILTER_THEME_OVERRIDES = {
   common: {
@@ -30,6 +31,8 @@ const shell = inject('charShell', null)
 const work = useWorkStore()
 const ui = useUiStore()
 const queryEl = ref(null)
+const listEl = ref(null)
+const restorePosition = createRosterPositions()
 
 const narrow = computed(() => !!shell?.narrow?.value)
 const view = computed(() => shell?.view?.value || (work.charView === 'graph' ? 'graph' : 'profile'))
@@ -61,6 +64,37 @@ const rows = computed(() => {
   })
 })
 
+// 筛选只改变名录，卷宗仍指向原人物。切回筛选时在列表更新后还原位置。
+const currentInList = computed(() => rows.value.some(c => c.id === work.selCharacterId))
+const filters = computed(() => [work.work?.id, ui.charQuery, ui.charRole, ui.charTag])
+watch([filters, () => ui.charScroll], ([current, scroll], [previous, oldScroll]) => {
+  if (!listEl.value) return
+  const previousTop = listEl.value.getClientRects().length ? listEl.value.scrollTop : oldScroll.roster
+  const cached = restorePosition(previous, current, previousTop)
+  // loadCharState 会同时替换滚动记录和筛选条件，首次还原以外壳读到的位置为准。
+  const top = scroll === oldScroll ? cached : scroll.roster
+  nextTick(() => {
+    if (!listEl.value || filters.value !== current || ui.charScroll !== scroll) return
+    if (listEl.value.getClientRects().length) listEl.value.scrollTop = top
+    else scroll.roster = top
+  })
+})
+function locateCurrent() {
+  const active = listEl.value?.querySelector('.char-person.on')
+  active?.scrollIntoView({ block: 'nearest' })
+  active?.focus({ preventScroll: true })
+}
+watch(() => shell?.drawer?.value, (open) => {
+  if (!narrow.value) return
+  nextTick(() => {
+    const root = listEl.value?.closest('.char-shell')
+    if (!root || document.querySelector('dialog[open]')) return
+    const trigger = open ? '.char-roster-head button' : '.char-mobilebar button'
+    root.querySelector(trigger)?.focus({ preventScroll: true })
+    if (open && listEl.value) listEl.value.scrollTop = ui.charScroll.roster
+  })
+})
+
 /* 头像走 assets 的 objectURL：缓存未热时 assetUrl 返回空串，先 warm 可见行 */
 watch(rows, (list) => {
   const ids = list.map((c) => c.avatarAssetId).filter(Boolean)
@@ -75,8 +109,8 @@ function avatarUrl(c) {
 function faceStyle(c) {
   return { '--char-tone': tagColor(c?.name || '人') }
 }
-function initial(c) {
-  return String(c?.name || '').trim().slice(0, 1) || '人'
+function subtitle(c) {
+  return [primaryRole(c), aliasesOf(c)[0]].filter(Boolean).join(' · ')
 }
 
 function persist(patch) {
@@ -109,10 +143,15 @@ function pick(c) {
   shell?.select?.(c.id)
 }
 /* 新建：清筛选并选中新行（原型 new 分支），随后由卷宗侧进入填写 */
-function create() {
+async function create() {
+  const owner = work.work?.id
+  const bridge = shell?.getDraftBridge?.()
+  if (bridge && !await bridge.beforeLeave()) return
+  if (!owner || work.work?.id !== owner) return
   const row = work.addCharacter()
   clearFilters()
-  shell?.select?.(row.id)
+  await shell?.select?.(row.id)
+  if (!narrow.value && work.selCharacterId === row.id) nextTick(locateCurrent)
 }
 /* 收起整列：窄档是抽屉的相反动作（原型 app.mjs:98 的 toggle-left 在 <1100 走 runtime.drawer），宽档落 charPrefs */
 function collapse() {
@@ -179,10 +218,14 @@ function collapse() {
 
     <div class="char-roster-label">
       <span>{{ filtering ? '筛选结果' : '全部人物' }}</span>
+      <button v-if="currentInList && rows.length > 1" class="char-locate" type="button" @click="locateCurrent">定位当前</button>
       <span>{{ rows.length }} 人</span>
     </div>
+    <p v-if="filtering && work.activeCharacter && !currentInList" class="char-filtered-current">
+      当前人物「{{ work.activeCharacter.name || '未命名' }}」不在筛选结果中
+    </p>
 
-    <div class="char-roster-list" data-char-scroll="roster">
+    <div ref="listEl" class="char-roster-list" data-char-scroll="roster">
       <button
         v-for="c in rows"
         :key="c.id"
@@ -193,13 +236,13 @@ function collapse() {
         :title="c.name || '未命名'"
         @click="pick(c)"
       >
-        <span class="char-portrait" :style="faceStyle(c)">
+        <span class="char-portrait" :style="faceStyle(c)" aria-hidden="true">
           <img v-if="avatarUrl(c)" :src="avatarUrl(c)" alt="" />
-          <template v-else>{{ initial(c) }}</template>
+          <template v-else>{{ characterInitial(c.name) }}</template>
         </span>
         <span class="char-person-copy">
           <strong>{{ c.name || '未命名' }}</strong>
-          <small>{{ primaryRole(c) || '未定角色' }} · {{ aliasesOf(c)[0] || '暂无别名' }}</small>
+          <small v-if="c.role || c.aliases">{{ subtitle(c) }}</small>
         </span>
         <OIcon class="char-person-go" name="caret-right" :size="12" />
       </button>
@@ -207,14 +250,10 @@ function collapse() {
       <div v-if="!rows.length" class="char-roster-empty">
         <template v-if="filtering">
           <p>没有找到符合条件的人物</p>
-          <button class="char-btn small" type="button" @click="clearFilters">清除筛选</button>
+          <button class="char-btn small" type="button" @click="clearFilters(); queryEl?.focus()">清除筛选</button>
         </template>
         <template v-else>
-          <p>还没有人物。新建一张角色卡，写下他的外貌、动机与秘密。</p>
-          <button class="char-btn small" type="button" @click="create">
-            <OIcon name="plus" :size="11" />
-            <span>新建人物</span>
-          </button>
+          <p>还没有人物。</p>
         </template>
       </div>
     </div>

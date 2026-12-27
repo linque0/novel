@@ -19,6 +19,7 @@ import './assets/fonts/fonts-user.css'
 /* 隐现（dsh）皮肤样式层：规则全部以 body[data-skin='dsh'] 或唯一根类为作用域，
  * 未切到该皮肤时不产生任何视觉效果，也不影响四套旧皮肤。 */
 import './styles/skins/latent/index.js'
+import './styles/desktop-titlebar.css'
 
 import { decodeText, splitTxtChapters, splitMarkdown, htmlToMd, parseMubuMd } from './services/importers'
 import { countWords } from './services/wordcount'

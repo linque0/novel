@@ -1,7 +1,7 @@
-/* Shared Latent main header. The capsule samples the flowing backdrop through a clear shell. */
-html body[data-skin='dsh'] .app-topbar-shell .app-topbar[data-topbar-page]:not([data-topbar-page='settings']) {
+/* 用实际的 header 元素区分宿主同权重的基础规则，组件先后加载不影响颜色。 */
+html body[data-skin='dsh'] .app-topbar-shell header.app-topbar[data-topbar-page]:not([data-topbar-page='settings']) {
   display: grid;
-  grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
   grid-template-rows: minmax(0, 1fr);
   align-items: center;
   gap: clamp(10px, 1vw, 18px);
@@ -14,16 +14,22 @@ html body[data-skin='dsh'] .app-topbar-shell .app-topbar[data-topbar-page]:not([
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 
+  /* 书架和写作模块共用浮在流动背景上的顶栏，只有中间的导航带玻璃底。 */
   & .app-topbar-brand {
     grid-area: 1 / 1;
     justify-self: start;
     min-width: 0;
     color: #f4efe6;
   }
-
-  & .app-topbar-brand-text { display: inline-flex; color: #f4efe6; }
+  & :is(.app-topbar-brand, .app-topbar-cluster) {
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+  }
+  & .app-topbar-brand .app-topbar-brand-text { display: inline-flex; color: inherit; }
+  & .app-topbar-brand-text small { opacity: .7; color: inherit; }
   & .app-topbar-narrow-title { display: none; }
-
   & .app-topnav {
     grid-area: 1 / 2;
     justify-self: center;
@@ -35,6 +41,7 @@ html body[data-skin='dsh'] .app-topbar-shell .app-topbar[data-topbar-page]:not([
     margin: 0;
     padding: 6px;
     gap: 4px;
+    justify-content: safe center;
     border: 1px solid rgb(255 255 255 / .16);
     border-radius: 999px;
     background: rgb(255 255 255 / .10);
@@ -42,22 +49,76 @@ html body[data-skin='dsh'] .app-topbar-shell .app-topbar[data-topbar-page]:not([
     -webkit-backdrop-filter: blur(24px) saturate(1.6);
     backdrop-filter: blur(24px) saturate(1.6);
   }
-
   & .app-topnav-item {
     height: 36px;
     padding: 0 clamp(11px, 1.2vw, 21px);
+    background: transparent;
     color: rgb(255 255 255 / .88);
   }
-
-  & .app-topnav-item.active {
-    background: #fff;
-    color: #17181c;
+  & .app-topnav-item:is(:where(:enabled):hover, :focus-visible) {
+    background: rgb(255 255 255 / .08);
+    color: #fff;
   }
+  & .app-topnav-item.active { background: #fff; color: #17181c; }
 
-  & .app-topnav-item:focus-visible {
+  & .app-topbar-cluster { gap: 10px; }
+  & .app-topbar-round {
+    width: 40px;
+    height: 40px;
+    border: 1px solid rgb(255 255 255 / .16);
+    border-radius: 50%;
+    background: rgb(255 255 255 / .08);
+    color: rgb(255 255 255 / .88);
+  }
+  & .app-topbar-round:is(:where(:enabled):hover, :focus-visible, [aria-pressed='true'], [aria-expanded='true']) {
+    background: rgb(255 255 255 / .16);
+    border-color: rgb(255 255 255 / .3);
+    color: #fff;
+  }
+  & :is(.app-topnav-item, .app-topbar-round, .app-topbar-brand):disabled {
+    opacity: .55;
+    cursor: default;
+  }
+  & button:focus-visible {
     outline: 2px solid #fff;
     outline-offset: 2px;
+    box-shadow: 0 0 0 4px rgb(0 0 0 / .4);
   }
+
+  /* 已保存时仅显示勾和文字。异常状态在明暗背景上均保留独立提示。 */
+  & .app-topbar-save[data-save-state='saved'] {
+    margin: 0;
+    padding: 0;
+    color: rgb(255 255 255 / .85);
+    text-shadow: 0 1px 4px rgb(0 0 0 / .5);
+  }
+  & .app-topbar-save:not([data-save-state='saved']) {
+    margin: 0 4px;
+    padding: 4px 6px;
+    border: 1px solid currentColor;
+    border-radius: 10px;
+    line-height: 1.3;
+    background: var(--panel-glass);
+    color: var(--panel-warning);
+  }
+  & .app-topbar-save:is([data-save-state='dirty'], [data-save-state='saving'], [data-save-state='local']) {
+    border-style: dashed;
+  }
+  & .app-topbar-save[data-save-state='local'] .app-topbar-save-text { max-width: 7em; white-space: normal; }
+  & .app-topbar-save[data-save-state='error'] { color: var(--panel-danger); font-weight: 700; }
+  & .library-conflict-alert {
+    flex: none;
+    max-width: 10em;
+    padding: 4px 10px;
+    color: var(--panel-danger);
+    background: var(--panel-glass);
+    border: 1px solid currentColor;
+    border-radius: 12px;
+    font-weight: 700;
+    line-height: 1.4;
+    text-wrap: balance;
+  }
+  & .library-conflict-alert:hover { border-color: var(--panel-control); }
 
   & .app-topbar-controls {
     grid-area: 1 / 3;
@@ -75,7 +136,10 @@ html body[data-skin='dsh'] .app-topbar-shell .app-topbar[data-topbar-page]:not([
     display: flex;
     right: clamp(14px, 2.4vw, 40px);
     width: min(268px, calc(100% - 28px));
+    border-color: rgb(255 255 255 / .16);
     background: rgb(25 22 32 / .88);
+    box-shadow: var(--nsx-shadow-2);
+    color: #fff;
   }
 
   & .app-topbar-search-panel:is(.is-open, :focus-within) {
@@ -84,28 +148,67 @@ html body[data-skin='dsh'] .app-topbar-shell .app-topbar[data-topbar-page]:not([
     transform: none;
   }
 
-  & .app-topbar-search-panel input { color: #fff; }
+  & .app-topbar-search-panel:focus-within {
+    outline: 2px solid var(--panel-accent);
+    outline-offset: 2px;
+  }
+  & .app-topbar-search-panel[data-topbar-search] input { color: #fff; }
+  & .app-topbar-search-panel[data-topbar-search] input::placeholder { color: rgb(255 255 255 / .65); opacity: 1; }
+
+  /* 写作分析有独立标签与窗口控制，沿用面板的明暗配色。 */
+  &[data-topbar-page='writing-analysis'] {
+    & :is(.app-topbar-brand, .app-topnav) {
+      border: 1px solid var(--panel-line);
+      border-radius: var(--nsx-pill);
+      background: var(--panel-glass);
+      color: var(--panel-ink);
+      box-shadow: var(--nsx-shadow-1);
+      backdrop-filter: blur(var(--nsx-blur));
+    }
+    & .app-topbar-brand { padding: 10px 14px; }
+    & .app-topbar-brand-text small { opacity: 1; color: var(--panel-quiet); }
+    & .app-topbar-round { background: transparent; border-color: transparent; }
+    & :is(.app-topnav-item, .app-topbar-round) { color: var(--panel-muted); }
+    & :is(.app-topnav-item, .app-topbar-round):is(:hover, :focus-visible) {
+      background: var(--panel-hover);
+      color: var(--panel-ink);
+      box-shadow: inset 0 0 0 1px var(--panel-line);
+    }
+    & .app-topnav-item.active { background: var(--panel-ink); color: var(--panel-base); font-weight: 700; }
+    & button:focus-visible { outline-color: var(--panel-ink); box-shadow: 0 0 0 4px var(--panel-base); }
+  }
 
   @media (max-width: 1199px) {
+    & .app-topbar-cluster { gap: 8px; }
     & .dream-mode-entries button { width: 34px; padding: 0; }
     & .dream-mode-entries button span { display: none; }
   }
 
   @media (max-width: 899px) {
-    & .app-topbar-save-text { display: none; }
+    & .app-topbar-round { width: 34px; height: 34px; }
+    & .app-topbar-save[data-save-state='saved'] .app-topbar-save-text { display: none; }
+    /* 未保存、保存中和本地待同步共用时钟图标，窄窗也需显示文字。 */
+    & .app-topbar-save:not([data-save-state='saved']) .app-topbar-save-text {
+      display: block;
+      font-size: 11px;
+      line-height: 1.2;
+    }
   }
 
   @media (max-width: 879px) {
     height: auto;
     min-height: 0;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: max-content minmax(0, 1fr);
     grid-template-rows: 38px auto;
     gap: 6px;
     padding-block: 6px;
 
+    &[data-topbar-page='writing-analysis'] .app-topbar-brand { padding: 8px 10px; }
     & .app-topbar-brand-text { font-size: 15px; }
-    & .app-topbar-current, & .writing-stats-mobile-wrap, & .app-topbar-save { display: none; }
-    & .app-topbar-controls { grid-area: 1 / 2; gap: 6px; }
+    & .app-topbar-current, & .writing-stats-mobile-wrap, & .app-topbar-save[data-save-state='saved'] { display: none; }
+    & .app-topbar-controls { grid-area: 1 / 2; gap: 6px; max-width: 100%; min-width: 0; }
+    & .app-topbar-save[data-save-state] { padding: 3px; margin: 0; }
+    & .library-conflict-alert { padding: 2px 6px; font-size: 11px; }
     & .app-topbar-cluster, & .app-topbar-actions { display: flex; gap: 4px; }
     & .app-topbar-actions:empty { display: none; }
     & .app-topbar-round, & .dream-mode-entries button { width: 30px; height: 30px; min-height: 30px; }
@@ -119,7 +222,8 @@ html body[data-skin='dsh'] .app-topbar-shell .app-topbar[data-topbar-page]:not([
     & .app-topnav-item { flex: 1 0 auto; height: 32px; padding: 0 6px; }
   }
 
-  @media (max-width: 380px) {
+  @media (max-width: 559px) {
     & .app-topbar-brand-text small { display: none; }
+    & .app-topbar-controls { overflow-x: auto; scrollbar-width: none; }
   }
 }

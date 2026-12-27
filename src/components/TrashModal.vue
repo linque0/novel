@@ -3,82 +3,72 @@ import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 const { museumPopoverClass, museumLight } = useGlazeMuseum()
 import { useOriginalAppearance } from '../composables/useOriginalAppearance.js'
 const { originalOverlayClass } = useOriginalAppearance()
-import { computed, ref } from 'vue'
+import { computed, watch } from 'vue'
 import { NModal, NTabs, NTabPane, NButton, NEmpty, NPopconfirm } from 'naive-ui'
-import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
+import { useTrashReview } from '../composables/useTrashReview.js'
+import { TRASH_KINDS, purgeTrashRow } from './skins/latent/settings/settings-data-actions.js'
+import TrashReview from './TrashReview.vue'
 
-const work = useWorkStore()
 const ui = useUiStore()
-const busy = ref(false)
-async function updateItem(action, table, row) {
+const { work, rows, busy, review, error, start, check, cancel, confirm, reload } =
+  useTrashReview(() => window.$msg?.success('条目已恢复'), () => ui.trashOpen)
+const tabs = computed(() => TRASH_KINDS.map(kind => ({
+  ...kind, rows: rows.value.filter(row => row.kind === kind.kind)
+})).filter(tab => tab.rows.length))
+const fmt = t => new Date(t).toLocaleString('zh-CN')
+watch(() => ui.trashOpen, open => {
+  cancel()
+  if (open) void reload()
+})
+
+async function purge(row) {
   if (busy.value) return false
   busy.value = true
+  error.value = ''
   try {
-    if (table === 'mubu') {
-      if (action === 'restore') work.mubuRestore(row.id)
-      else await work.mubuPurge(row.id)
-    } else if (action === 'restore') await work.restoreItem(table, row)
-    else await work.purgeItem(table, row)
-    window.$msg?.success(action === 'restore' ? '条目已恢复' : '条目已彻底删除')
-  } catch (e) {
-    window.$msg?.error((action === 'restore' ? '恢复失败：' : '删除失败：') + (e?.message || e))
+    await purgeTrashRow(work, row)
+    await reload()
+    window.$msg?.success('条目已彻底删除')
+  } catch (err) {
+    error.value = String(err?.message || err)
     return false
   } finally {
     busy.value = false
   }
 }
-
-const items = computed(() => work.recycleItems())
-const total = computed(
-  () => items.value.chapters.length + items.value.characters.length + items.value.mubu.length + items.value.snippets.length
-)
-const fmt = (t) => new Date(t).toLocaleString('zh-CN')
 </script>
 
 <template>
   <NModal :class="[museumPopoverClass, originalOverlayClass]" :data-glaze-light="museumLight" v-model:show="ui.trashOpen" :mask-closable="!busy" :close-on-esc="!busy" :closable="!busy" preset="card" title="回收站" style="width: 640px">
-    <p v-if="originalOverlayClass && total" class="original-dialog-note">共 {{ total }} 条已删除资料。恢复后可继续编辑；彻底删除需要确认且无法撤销。</p>
-    <NEmpty v-if="!total" description="回收站是空的" style="margin: 30px 0" />
+    <p v-if="originalOverlayClass && rows.length" class="original-dialog-note">共 {{ rows.length }} 条已删除资料。恢复后可继续编辑；彻底删除需要确认且无法撤销。</p>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <div v-if="review" style="max-height:62vh;overflow:auto">
+      <TrashReview :entry="review.row" :plan="review.plan" :busy="busy" @check="check" />
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
+        <NButton :disabled="busy" @click="cancel">取消</NButton>
+        <NButton type="primary" :loading="busy" @click="confirm">确认恢复</NButton>
+      </div>
+    </div>
+    <NEmpty v-else-if="!rows.length" description="回收站是空的" style="margin: 30px 0" />
     <NTabs v-else type="line" size="small">
-      <NTabPane :name="'ch'" :tab="`正文 (${items.chapters.length})`">
-        <div v-for="c in items.chapters" :key="c.id" class="trash-row">
-          <span style="flex: 1">{{ c.title }} <span class="dim">{{ fmt(c.deletedAt) }}</span></span>
-          <NButton size="tiny" :disabled="busy" @click="updateItem('restore', 'chapters', c)">恢复</NButton>
-          <NPopconfirm :class="[museumPopoverClass, originalOverlayClass]" :data-glaze-light="museumLight" positive-text="彻底删除" negative-text="取消" @positive-click="updateItem('purge', 'chapters', c)">
-            <template #trigger><NButton size="tiny" :disabled="busy" quaternary type="error">彻底删除</NButton></template>
-            彻底删除后无法恢复，确定？
-          </NPopconfirm>
-        </div>
-      </NTabPane>
-      <NTabPane :name="'chars'" :tab="`人物 (${items.characters.length})`">
-        <div v-for="c in items.characters" :key="c.id" class="trash-row">
-          <span style="flex: 1">{{ c.name }} <span class="dim">{{ fmt(c.deletedAt) }}</span></span>
-          <NButton size="tiny" :disabled="busy" @click="updateItem('restore', 'characters', c)">恢复</NButton>
-          <NPopconfirm :class="[museumPopoverClass, originalOverlayClass]" :data-glaze-light="museumLight" positive-text="彻底删除" negative-text="取消" @positive-click="updateItem('purge', 'characters', c)">
-            <template #trigger><NButton size="tiny" :disabled="busy" quaternary type="error">彻底删除</NButton></template>
-            彻底删除后无法恢复，确定？
-          </NPopconfirm>
-        </div>
-      </NTabPane>
-      <NTabPane :name="'lore'" :tab="`设定 (${items.mubu.length})`">
-        <div v-for="n in items.mubu" :key="n.id" class="trash-row">
-          <span style="flex: 1">{{ (n.text || '（空）').slice(0, 24) }} <span class="dim">{{ fmt(n.deletedAt) }}</span></span>
-          <NButton size="tiny" :disabled="busy" @click="updateItem('restore', 'mubu', n)">恢复</NButton>
-          <NPopconfirm :class="[museumPopoverClass, originalOverlayClass]" :data-glaze-light="museumLight" positive-text="彻底删除" negative-text="取消" @positive-click="updateItem('purge', 'mubu', n)">
-            <template #trigger><NButton size="tiny" :disabled="busy" quaternary type="error">彻底删除</NButton></template>
-            彻底删除（含其子节点）后无法恢复，确定？
-          </NPopconfirm>
-        </div>
-      </NTabPane>
-      <NTabPane :name="'sn'" :tab="`灵感 (${items.snippets.length})`">
-        <div v-for="s in items.snippets" :key="s.id" class="trash-row">
-          <span style="flex: 1">{{ (s.content || '').slice(0, 20) }} <span class="dim">{{ fmt(s.deletedAt) }}</span></span>
-          <NButton size="tiny" :disabled="busy" @click="updateItem('restore', 'snippets', s)">恢复</NButton>
-          <NPopconfirm :class="[museumPopoverClass, originalOverlayClass]" :data-glaze-light="museumLight" positive-text="彻底删除" negative-text="取消" @positive-click="updateItem('purge', 'snippets', s)">
-            <template #trigger><NButton size="tiny" :disabled="busy" quaternary type="error">彻底删除</NButton></template>
-            彻底删除后无法恢复，确定？
-          </NPopconfirm>
+      <NTabPane v-for="tab in tabs" :key="tab.kind" :name="tab.kind" :tab="tab.label + ' (' + tab.rows.length + ')'">
+        <div style="max-height:55vh;overflow:auto">
+          <div v-for="row in tab.rows" :key="row.table + ':' + row.id" class="trash-row">
+            <div style="flex:1;min-width:0;overflow-wrap:anywhere">
+              <strong>{{ row.name }}</strong> · {{ row.childCount }} 个子项
+              <div class="dim">{{ row.work }} / {{ row.path }}</div>
+              <div class="dim">{{ fmt(row.deletedAt) }} · {{ row.trashBatchId ? '批次 ' + row.trashBatchId.slice(0, 8) : '旧记录' }}</div>
+              <div v-if="row.blocked" class="dim">请先恢复所属作品。</div>
+            </div>
+            <NButton size="tiny" :disabled="busy || row.blocked" @click="start(row)">恢复</NButton>
+            <NPopconfirm v-if="row.canPurge" :class="[museumPopoverClass, originalOverlayClass]" :data-glaze-light="museumLight" positive-text="彻底删除" negative-text="取消" @positive-click="purge(row)">
+              <template #trigger>
+                <NButton size="tiny" :disabled="busy || row.blocked" quaternary type="error">彻底删除</NButton>
+              </template>
+              彻底删除「{{ row.name }}」{{ row.childCount ? '及同批 ' + row.childCount + ' 个子项' : '' }}？此操作无法撤销。
+            </NPopconfirm>
+          </div>
         </div>
       </NTabPane>
     </NTabs>

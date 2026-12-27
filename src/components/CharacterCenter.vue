@@ -237,7 +237,7 @@ const relOther = ref(null)
 const relLabel = ref('')
 const myRelations = computed(() => {
   if (!c.value) return []
-  return work.relations
+  return work.liveRelations
     .filter((r) => r.fromId === c.value.id || r.toId === c.value.id)
     .map((r) => ({ ...r, other: work.characters.find((x) => x.id === (r.fromId === c.value.id ? r.toId : r.fromId)) }))
 })

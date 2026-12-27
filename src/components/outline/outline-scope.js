@@ -7,6 +7,18 @@ export const SCOPE_METRICS = {
   threeColW: 680,
   cardMinW: 260,
   cardMaxW: 720,
+  freeMinW: 320,
+  freeMaxW: 4800,
+  freeMinH: 220,
+  freeMaxH: 2400,
+  freeBoxDefaultW: 760,
+  freeBoxDefaultH: 480,
+  freeDefaultW: 1080,
+  freeDefaultH: 340,
+  freeTopDefaultW: 420,
+  freeTopDefaultH: 680,
+  freeSidePanelW: 216,
+  freeCollapsedH: 64,
   headH: 108,
   progressH: 24,
   footH: 38,
@@ -27,6 +39,69 @@ const M = SCOPE_METRICS
 
 export function isContainer(n) {
   return n?.kind === 'container'
+}
+
+export function isCompactContainer(n) {
+  return Boolean(n && isContainer(n) && n.containerLayout === 'compact')
+}
+
+export function isFreeContainer(n) {
+  return Boolean(n && isContainer(n) && !isCompactContainer(n))
+}
+
+export function containerPreset(n) {
+  if (!isContainer(n)) return 'box'
+  if (n.containerPreset === 'box' || n.containerPreset === 'lane-h' || n.containerPreset === 'lane-v') {
+    return n.containerPreset
+  }
+  if (n.containerLayout === 'free') {
+    return n.laneHeader === 'top' ? 'lane-v' : 'lane-h'
+  }
+  return 'box'
+}
+
+export function isLanePreset(n) {
+  const p = containerPreset(n)
+  return p === 'lane-h' || p === 'lane-v'
+}
+
+export function freeContainerHeader(n) {
+  const p = containerPreset(n)
+  return p === 'lane-v' ? 'top' : p === 'lane-h' ? 'left' : 'box'
+}
+
+export function freeExpandedSize(n) {
+  const p = containerPreset(n)
+  const defW = p === 'lane-v' ? M.freeTopDefaultW : p === 'lane-h' ? M.freeDefaultW : M.freeBoxDefaultW
+  const defH = p === 'lane-v' ? M.freeTopDefaultH : p === 'lane-h' ? M.freeDefaultH : M.freeBoxDefaultH
+  const rawW = Number(n?.freeW) || (p === 'box' ? Math.max(Number(n?.w) || 0, defW) : (Number(n?.w) || defW))
+  const rawH = Number(n?.freeH) || (p === 'box' ? Math.max(Number(n?.h) || 0, defH) : (Number(n?.h) || defH))
+  return {
+    w: Math.max(M.freeMinW, Math.min(M.freeMaxW, rawW)),
+    h: Math.max(M.freeMinH, Math.min(M.freeMaxH, rawH))
+  }
+}
+
+export function freeContentBox(n, rect) {
+  if (!rect) return null
+  const p = containerPreset(n)
+  if (p === 'lane-h') {
+    const ox = M.freeSidePanelW
+    return {
+      x: rect.x + ox,
+      y: rect.y,
+      w: Math.max(0, rect.w - ox),
+      h: rect.h
+    }
+  }
+  const top = M.headH + M.progressH + M.padY
+  const bottom = M.footH + M.padY
+  return {
+    x: rect.x,
+    y: rect.y + top,
+    w: rect.w,
+    h: Math.max(0, rect.h - top - bottom)
+  }
 }
 
 export function childrenOf(nodes, parentId) {
@@ -123,6 +198,11 @@ export function nodeStats(nodes, id) {
 }
 
 export function cardWidth(n) {
+  if (isFreeContainer(n)) {
+    if (isLanePreset(n)) return freeExpandedSize(n).w
+    const cw = Number(n.collapsedW) || (!n.freeW && Number(n.w)) || M.cardW
+    return Math.max(M.cardMinW, Math.min(M.cardMaxW, cw))
+  }
   return Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(n.w) || M.cardW))
 }
 
@@ -142,6 +222,7 @@ function miniBaseHeight(n) {
 }
 
 export function adaptiveContainerWidth(nodes, node, expanded, visiting = new Set()) {
+  if (isFreeContainer(node)) return cardWidth(node)
   if (!isContainer(node) || !expanded.has(node.id)) return cardWidth(node)
   if (node.manualW && Number(node.w) > 0) return cardWidth(node)
   if (visiting.has(node.id)) return M.cardW
@@ -232,6 +313,7 @@ export function layoutMiniChildren(nodes, parent, parentRect, expanded, opts = {
 
 export function shouldShowContainerContent(nodes, node, width, height, expanded = new Set()) {
   if (!isContainer(node)) return false
+  if (isFreeContainer(node)) return expanded.has(node.id)
   const kids = childrenOf(nodes, node.id)
   if (!kids.length) return false
   const w = Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(width) || M.cardW))
@@ -248,6 +330,38 @@ export function shouldShowContainerContent(nodes, node, width, height, expanded 
 
 export function containerCardSize(nodes, node, expanded, width) {
   const open = isContainer(node) && expanded.has(node.id)
+  const p = containerPreset(node)
+  if (isFreeContainer(node)) {
+    const exp = freeExpandedSize(node)
+    if (!open) {
+      if (p === 'lane-h') {
+        const expW = width != null ? Math.max(M.freeMinW, Math.min(M.freeMaxW, Number(width) || exp.w)) : exp.w
+        return { w: expW, h: M.freeCollapsedH }
+      }
+      const boxW = width != null
+        ? Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(width) || M.cardW))
+        : (p === 'lane-v' ? Math.max(M.cardMinW, Math.min(M.cardMaxW, exp.w)) : cardWidth(node))
+      const rawH = Number(node.collapsedH) || (!node.freeH && Number(node.h)) || M.collapsedH
+      return { w: boxW, h: Math.max(M.collapsedH, rawH) }
+    }
+    const expW = width != null ? Math.max(M.freeMinW, Math.min(M.freeMaxW, Number(width) || exp.w)) : exp.w
+    return { w: expW, h: exp.h }
+  }
+  if (p === 'lane-h') {
+    const exp = freeExpandedSize(node)
+    const expW = Math.max(M.freeSidePanelW + 280, Math.min(M.freeMaxW, Number(node.w) || exp.w))
+    if (!open) return { w: expW, h: M.freeCollapsedH }
+    const kids = childrenOf(nodes, node.id)
+    if (!kids.length) return { w: expW, h: Math.max(M.containerMinH, 248) }
+    const grid = layoutMiniChildren(nodes, node, { x: M.freeSidePanelW, y: 0, w: expW - M.freeSidePanelW, h: 0 }, expanded, {
+      topOffset: 16,
+      pad: M.miniPad,
+      bottomPad: 16
+    })
+    const autoH = Math.max(248, 16 + grid.height + 16)
+    const manualH = Number(node.h) > 0 ? Math.max(220, Number(node.h)) : null
+    return { w: expW, h: manualH ?? autoH }
+  }
   const w = width ?? adaptiveContainerWidth(nodes, node, expanded)
   const kids = open ? childrenOf(nodes, node.id) : []
   /* 无手动高度时按内容自动贴合；空容器采用紧凑空态高度，不再硬留大片空白。 */
@@ -276,11 +390,16 @@ function layerWidths(nodes, layer, expanded) {
   const containers = layer.filter(isContainer).sort((a, b) => (Number(a.canvasX) || 0) - (Number(b.canvasX) || 0))
   for (let i = 0; i < containers.length; i++) {
     const n = containers[i]
-    if (expanded.has(n.id) && !n.manualW) {
+    const p = containerPreset(n)
+    if ((isFreeContainer(n) && (expanded.has(n.id) || p === 'lane-h')) || (isCompactContainer(n) && p === 'lane-h')) {
+      out.set(n.id, freeExpandedSize(n).w)
+      continue
+    }
+    if (isCompactContainer(n) && expanded.has(n.id) && !n.manualW) {
       out.set(n.id, adaptiveContainerWidth(nodes, n, expanded))
       continue
     }
-    const base = Number(n.w) ? cardWidth(n) : M.cardW
+    const base = p === 'lane-v' ? Math.max(M.cardMinW, Math.min(M.cardMaxW, freeExpandedSize(n).w)) : cardWidth(n)
     const next = containers[i + 1]
     const avail = next ? (Number(next.canvasX) || 0) - (Number(n.canvasX) || 0) - 20 : Infinity
     /* 用户手动调宽后不再被邻居压缩；旧作品没有 manualW，继续自适应收窄避免重叠。 */
@@ -292,42 +411,103 @@ function layerWidths(nodes, layer, expanded) {
 }
 
 /**
- * 当前层完整布局：直接子节点、所有就地展开的容器卡尺寸与迷你卡矩形。
+ * 当前层完整布局：直接子节点、所有就地展开的容器卡尺寸、迷你卡矩形与自由泳道内完整子节点。
  */
 export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
   const layer = layerNodes(nodes, scopeId)
   const sizes = new Map()
   const widths = layerWidths(nodes, layer, expanded)
   const mini = { items: [], byId: new Map() }
-  for (const n of layer) {
-    const drag = opts.sizeOf?.(n)
-    if (isContainer(n)) {
-      if (drag) {
-        sizes.set(n.id, {
+  const freeChildren = []
+  const freeById = new Map()
+
+  const clampDragSize = (n, drag) => {
+    const p = containerPreset(n)
+    if (isFreeContainer(n)) {
+      const open = expanded.has(n.id)
+      if (!open) {
+        if (p === 'lane-h') {
+          return { w: Math.max(M.freeMinW, Math.min(M.freeMaxW, Number(drag.w) || M.freeDefaultW)), h: M.freeCollapsedH }
+        }
+        return {
           w: Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(drag.w) || M.cardW)),
           h: Math.max(M.collapsedH, Number(drag.h) || M.collapsedH)
-        })
-      } else {
-        sizes.set(n.id, containerCardSize(nodes, n, expanded, widths.get(n.id)))
+        }
       }
-    } else {
-      sizes.set(n.id, null)
+      const defW = p === 'lane-v' ? M.freeTopDefaultW : p === 'lane-h' ? M.freeDefaultW : M.freeBoxDefaultW
+      const defH = p === 'lane-v' ? M.freeTopDefaultH : p === 'lane-h' ? M.freeDefaultH : M.freeBoxDefaultH
+      const minW = p === 'lane-h' ? M.freeSidePanelW + 220 : M.freeMinW
+      return {
+        w: Math.max(minW, Math.min(M.freeMaxW, Number(drag.w) || defW)),
+        h: Math.max(M.freeMinH, Math.min(M.freeMaxH, Number(drag.h) || defH))
+      }
     }
-    if (!isContainer(n) || !expanded.has(n.id)) continue
+    if (p === 'lane-h') {
+      const open = expanded.has(n.id)
+      return {
+        w: Math.max(M.freeSidePanelW + 280, Math.min(M.freeMaxW, Number(drag.w) || M.freeDefaultW)),
+        h: open ? Math.max(220, Math.min(M.freeMaxH, Number(drag.h) || 248)) : M.freeCollapsedH
+      }
+    }
+    return {
+      w: Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(drag.w) || M.cardW)),
+      h: Math.max(M.collapsedH, Number(drag.h) || M.collapsedH)
+    }
+  }
+
+  const expandContainer = (n, depth = 0) => {
+    if (!isContainer(n) || !expanded.has(n.id)) return
     const card = sizes.get(n.id)
-    /* 拖动中的临时坐标优先：容器本体与内部迷你卡必须使用同一实时位置。 */
+    /* 拖动中的临时坐标优先：容器本体与内部子节点必须使用同一实时位置。 */
     const pos = opts.posOf?.(n) || { x: Number(n.canvasX) || 0, y: Number(n.canvasY) || 0 }
-    const grid = layoutMiniChildren(nodes, n, { ...pos, ...card }, expanded, {
-      topOffset: M.headH + M.progressH + M.padY,
-      pad: M.miniPad,
-      bottomPad: M.padY,
-      clipId: n.id
-    })
+    if (isFreeContainer(n)) {
+      for (const child of childrenOf(nodes, n.id)) {
+        const entry = { node: child, parentId: n.id, depth: depth + 1 }
+        freeChildren.push(entry)
+        freeById.set(child.id, entry)
+        if (isContainer(child)) {
+          const childDrag = opts.sizeOf?.(child)
+          sizes.set(child.id, childDrag ? clampDragSize(child, childDrag) : containerCardSize(nodes, child, expanded))
+          expandContainer(child, depth + 1)
+        } else {
+          sizes.set(child.id, null)
+        }
+      }
+      return
+    }
+    const isSide = containerPreset(n) === 'lane-h'
+    const grid = isSide
+      ? layoutMiniChildren(nodes, n, { x: pos.x + M.freeSidePanelW, y: pos.y, w: Math.max(120, card.w - M.freeSidePanelW), h: card.h }, expanded, {
+          topOffset: 16,
+          pad: M.miniPad,
+          bottomPad: 16,
+          clipId: n.id
+        })
+      : layoutMiniChildren(nodes, n, { ...pos, ...card }, expanded, {
+          topOffset: M.headH + M.progressH + M.padY,
+          pad: M.miniPad,
+          bottomPad: M.padY,
+          clipId: n.id
+        })
     mini.items.push(...grid.items)
     for (const item of grid.items) mini.byId.set(item.node.id, item)
   }
-  const visibleIds = new Set([...layer.map((n) => n.id), ...mini.items.map((i) => i.node.id)])
-  return { scopeId, layer, sizes, mini, visibleIds }
+
+  for (const n of layer) {
+    const drag = opts.sizeOf?.(n)
+    if (isContainer(n)) {
+      sizes.set(n.id, drag ? clampDragSize(n, drag) : containerCardSize(nodes, n, expanded, widths.get(n.id)))
+    } else {
+      sizes.set(n.id, null)
+    }
+    expandContainer(n, 0)
+  }
+  const visibleIds = new Set([
+    ...layer.map((n) => n.id),
+    ...freeChildren.map((i) => i.node.id),
+    ...mini.items.map((i) => i.node.id)
+  ])
+  return { scopeId, layer, sizes, mini, freeChildren, freeById, visibleIds }
 }
 
 function rangeArrow(a) {

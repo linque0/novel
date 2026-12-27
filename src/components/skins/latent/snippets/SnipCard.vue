@@ -3,15 +3,20 @@
 import { computed } from 'vue'
 import OIcon from '../../../OIcon.vue'
 import { formatWebLinkHost } from './snippet-model.js'
+import { cardContent, cardStatus } from './snippet-reading.js'
 
 const props = defineProps({
   note: { type: Object, required: true },
   selected: Boolean,
+  dragging: Boolean,
+  pinned: Boolean,
+  editing: Boolean,
+  hasDraft: Boolean,
   group: { type: String, default: '' },
   draggable: Boolean,
   assetUrl: { type: Function, default: () => '' }
 })
-const emit = defineEmits(['select', 'edit', 'menu', 'tag', 'open-url', 'dragstart', 'dragend'])
+const emit = defineEmits(['select', 'edit', 'menu', 'tag', 'open-url', 'dragstart', 'dragend', 'pin'])
 
 const dateTag = computed(() => (props.note.date || '').slice(5).replace('-', '.'))
 const images = computed(() => props.note.images || [])
@@ -19,14 +24,8 @@ const webLinks = computed(() => props.note.webLinks || [])
 const coverSrc = computed(() => (images.value[0] ? props.assetUrl(images.value[0].assetId) : ''))
 const visibleWebLinks = computed(() => webLinks.value.slice(0, 2))
 const extraWebCount = computed(() => Math.max(0, webLinks.value.length - 2))
-const bodyText = computed(() => {
-  const raw = props.note.body?.startsWith(props.note.title + '\n')
-    ? props.note.body.slice(props.note.title.length).trimStart()
-    : props.note.body
-  if (raw) return raw
-  if (images.value.length || webLinks.value.length) return ''
-  return props.note.deletedAt ? '还没有正文。' : '还没有正文，点编辑继续写。'
-})
+const content = computed(() => cardContent(props.note))
+const status = computed(() => cardStatus(props))
 const windowSelection = () => globalThis.getSelection?.()?.toString()
 function openMenu(event) {
   const trigger = event.currentTarget
@@ -43,10 +42,11 @@ function openMenu(event) {
 <template>
   <article
     class="snip-note"
-    :class="{ selected }"
+    :class="{ selected, 'is-title-only': content.titleOnly, 'is-editing': editing, 'is-pinned': pinned, 'snip-drag-source': dragging }"
     role="button"
     tabindex="0"
-    :aria-label="'查看 ' + note.title"
+    :aria-pressed="selected"
+    :aria-label="['查看 ' + note.title, status, pinned && '已固定'].filter(Boolean).join('，')"
     aria-keyshortcuts="Shift+F10"
     :data-id="note.id"
     :data-card-color="note.cardColor"
@@ -60,7 +60,7 @@ function openMenu(event) {
     <div class="snip-note-top">
       <span>
         <time class="num">{{ dateTag ? dateTag + ' · ' : '' }}{{ note.time }}</time>
-        <span v-if="selected" class="selected-label">已选中</span>
+        <span v-if="status" class="selected-label">{{ status }}</span>
       </span>
       <span class="snip-note-actions">
         <button
@@ -75,26 +75,27 @@ function openMenu(event) {
           v-if="draggable && !note.deletedAt"
           type="button"
           class="snip-drag-handle"
-          draggable="true"
-          title="拖动图钉调整顺序或更换标签组"
-          :aria-label="'拖动「' + note.title + '」调整顺序或更换标签组'"
+          :draggable="!pinned"
+          :aria-pressed="pinned"
+          :title="pinned ? '已固定，点击允许拖动' : '拖动排序或换组，点击固定防误拖（仅本次拼板）'"
+          :aria-label="'固定「' + note.title + '」防止拖动，仅本次拼板'"
           :data-id="note.id"
           :data-group="group"
-          @dragstart="emit('dragstart', { id: note.id, group, event: $event })"
+          @dragstart="!pinned && emit('dragstart', { id: note.id, group, event: $event })"
           @dragend="emit('dragend')"
-          @click.stop
+          @click.stop="emit('pin', note.id)"
           @dblclick.stop
-        ><OIcon name="pin" :size="15" /></button>
+        ><OIcon :name="pinned ? 'lock' : 'pin'" :size="15" /></button>
       </span>
     </div>
     <h3>{{ note.title }}</h3>
     <div v-if="images.length" class="snip-card-cover">
-      <img v-if="coverSrc" :src="coverSrc" :alt="images[0]?.name || note.title" loading="lazy">
-      <span v-else class="snip-card-cover-placeholder"><OIcon name="image" :size="18" /></span>
+      <img v-if="coverSrc" :src="coverSrc" :alt="images[0]?.name || note.title" loading="lazy" decoding="async" draggable="false">
+      <span v-else class="snip-card-cover-placeholder" aria-hidden="true"><OIcon name="image" :size="18" /></span>
       <span v-if="images.length > 1" class="snip-card-cover-more num">+{{ images.length - 1 }}</span>
     </div>
-    <div v-if="bodyText" class="read-body excerpt">{{ bodyText }}</div>
-    <div v-if="visibleWebLinks.length" class="snip-card-weblinks" @click.stop @dblclick.stop>
+    <div v-if="content.body" class="read-body excerpt">{{ content.body }}</div>
+    <div v-if="visibleWebLinks.length" class="snip-card-weblinks" role="group" aria-label="网页来源" @click.stop @dblclick.stop>
       <button
         v-for="link in visibleWebLinks"
         :key="link.id"
@@ -108,20 +109,20 @@ function openMenu(event) {
       </button>
       <span v-if="extraWebCount > 0" class="snip-web-pill-more num">+{{ extraWebCount }}</span>
     </div>
-    <div class="snip-note-foot">
-      <div class="snip-tags">
+    <div v-if="content.showFooter" class="snip-note-foot">
+      <div v-if="note.tags.length" class="snip-tags">
         <button
           v-for="t in note.tags"
           :key="t"
           type="button"
           class="snip-tag"
           :data-tag="t"
+          :title="t"
           @click.stop="emit('tag', t)"
           @dblclick.stop
         >{{ t }}</button>
-        <span v-if="!note.tags.length" class="snip-tag-empty">未标记</span>
       </div>
-      <span class="snip-link-count"><OIcon name="link" :size="13" />{{ note.links.length }} 处关联</span>
+      <span v-if="note.links.length" class="snip-link-count"><OIcon name="link" :size="13" />{{ note.links.length }} 处关联</span>
     </div>
   </article>
 </template>

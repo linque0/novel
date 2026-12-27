@@ -1,0 +1,97 @@
+/* 桌面端无缝透明通顶窗口标题栏（titleBarStyle: hidden + 透明 titleBarOverlay）。
+ * 严格限定于 html[data-desktop-titlebar='overlay']，非 Electron / 插件版 / 原生无边框窗（设置、写作分析）不受影响。
+ * 背景画布（position: absolute/fixed; inset: 0）从 y=0 通顶铺满；内容区通过 padding-top 让出 32px 纯净透明拖拽带。 */
+
+html[data-desktop-titlebar='overlay'] {
+  --desktop-titlebar-h: 32px;
+}
+
+html[data-desktop-titlebar='overlay'][data-desktop-fullscreen='true'] {
+  --desktop-titlebar-h: 0px;
+}
+
+/* 顶部 32px 极致纯净透明拖拽带：左侧全留白，右侧系统原生渲染 ─ □ ×（保留 Win11 分屏贴靠）。 */
+.desktop-titlebar-drag {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--desktop-titlebar-h, 0px);
+  z-index: 55;
+  background: transparent;
+  pointer-events: auto;
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+/* 当模态弹窗、原生 dialog 或全屏浮层展开时，拖拽带让位不拦截顶部按钮。 */
+html[data-desktop-titlebar='overlay']:has(.writing-stats-full, .n-modal-container, dialog[open]) .desktop-titlebar-drag {
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+
+/* 各顶层视图通过 padding-top 避让 32px 拖拽带，使绝对/固定定位的流动背板与皮肤背景继续从 y=0 无缝延伸。 */
+html[data-desktop-titlebar='overlay'] :is(
+  .latent-shelf,
+  .original-shelf,
+  .gravity-shelf,
+  .glaze-shelf,
+  .crimson-shelf,
+  .workbench-shell,
+  .panel-host
+) {
+  box-sizing: border-box;
+  padding-top: var(--desktop-titlebar-h);
+}
+
+/* 主窗口内嵌视图（避免在拆窗 panel-host 中重复叠加 padding-top）。 */
+html[data-desktop-titlebar='overlay'] .app-root:not(.panel-host) > .sw-root,
+html[data-desktop-titlebar='overlay'] .app-root:not(.panel-host) .agent-surface,
+html[data-desktop-titlebar='overlay'] .writing-stats-full:not(.is-native-analysis) {
+  box-sizing: border-box;
+  padding-top: var(--desktop-titlebar-h);
+}
+
+/* 幻流大纲画布（outline-fusion.css 对 .outline-strict 写了 padding: 0 !important，这里显式保留顶缘 32px 避让）。 */
+html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] .outline-strict.outline-strict.outline-strict.outline-strict {
+  padding-top: var(--desktop-titlebar-h) !important;
+}
+
+/* 固定定位的侧边浮层与抽屉按透明标题带高度同步下移，避免贴顶撞到系统 ─ □ ×。 */
+html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] .lore-peek-panel {
+  top: calc(108px + var(--desktop-titlebar-h));
+}
+html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] .lore-reference-pane.overlay {
+  top: calc(110px + var(--desktop-titlebar-h));
+}
+@media (min-width: 560px) and (max-width: 899px) {
+  html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] :is(.lore-reference-pane.overlay, .lore-peek-panel) {
+    top: calc(78px + var(--desktop-titlebar-h));
+  }
+}
+@media (max-width: 559px) {
+  html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] :is(.lore-reference-pane.overlay, .lore-peek-panel) {
+    top: calc(139px + var(--desktop-titlebar-h));
+  }
+}
+
+/* 幻流模式下顶部已有 32px 通透留白，微调主顶栏与大纲顶栏为统一 66px，避免上下双重空档过宽且跨页零跳动。 */
+html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] {
+  --nsx-topbar-h: 66px;
+}
+@media (max-width: 1199px) {
+  html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] {
+    --nsx-topbar-h: 60px;
+  }
+}
+@media (max-width: 899px) {
+  html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] {
+    --nsx-topbar-h: 52px;
+  }
+}
+html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] .outline-strict.outline-strict.outline-strict.outline-strict .outline-topbar-shell:not(.is-auto),
+html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] .outline-strict.outline-strict.outline-strict.outline-strict .outline-topbar-shell.is-auto.is-expanded,
+html[data-desktop-titlebar='overlay'] body[data-skin='dsh'] .outline-strict.outline-strict.outline-strict.outline-strict .outline-topbar.outline-topbar {
+  height: var(--nsx-topbar-h, 66px);
+  min-height: var(--nsx-topbar-h, 66px);
+}

@@ -15,6 +15,9 @@ import { useShelfStore } from '../stores/shelf'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
 import { resumeChapterOf } from '../db/repo'
+import { watchShelfProgress } from '../db/shelf-progress.js'
+import { focusShelfEditor, openShelfBook, runShelfAction } from '../services/shelf-writing.js'
+import { getActiveEditor } from '../services/annotations.js'
 import { sortShelfWorks, formatShelfOpenTime } from '../services/shelf-sort'
 import { openSettings as openSettingsEntry } from '../services/settings-entry'
 
@@ -33,6 +36,19 @@ const editing = ref(null)
 const q = ref('')
 const latentShelf = ref(null)
 const opening = ref(false)
+const selectedId = ref(null)
+const retryProgress = ref(0)
+const preview = ref(null)
+
+watch([() => isLatentSkin(ui.skin) ? selectedId.value : null, retryProgress], ([id], _previous, onCleanup) => {
+  preview.value = null
+  if (!id) return
+  const subscription = watchShelfProgress(id, {
+    next(value) { if (selectedId.value === id) preview.value = value },
+    error() { if (selectedId.value === id) preview.value = { workId: id, progressFailed: true } }
+  })
+  onCleanup(() => subscription.unsubscribe())
+})
 
 /* 书架本地检索：书名 / 作者 / 类型；结果固定按最近打开时间重排 */
 const filtered = computed(() => {
@@ -64,6 +80,7 @@ watch([resumeWorkId, () => ui.skin], ([id, skin], _previous, onCleanup) => {
 }, { immediate: true })
 
 function openCreate() {
+  if (opening.value || shelf.loading || showCreate.value) return
   editing.value = null
   form.value = { title: '', author: '', genre: '其他', status: '构思', intro: '', withVolume: true }
   showCreate.value = true
@@ -73,50 +90,64 @@ function openEdit(w) {
   form.value = { title: w.title, author: w.author, genre: w.genre, status: w.status, intro: w.intro, withVolume: false }
   showCreate.value = true
 }
-async function submitCreate() {
+async function submitCreate(start = false) {
+  if (!showCreate.value || opening.value || shelf.loading) return
   if (!form.value.title.trim()) {
     msg.warning('请填写书名')
     return
   }
-  if (editing.value) {
-    await shelf.updateWork(editing.value, {
-      title: form.value.title.trim(),
-      author: form.value.author.trim(),
-      genre: form.value.genre,
-      status: form.value.status,
-      intro: form.value.intro
-    })
-    msg.success('已保存')
-  } else {
-    const created = await shelf.createWork({ ...form.value, title: form.value.title.trim() })
-    if (latentShelf.value) {
-      if (q.value && !filtered.value.some((work) => work.id === created.id)) q.value = ''
-      await nextTick()
-      latentShelf.value?.focusWork(created.id)
+  await runShelfAction(opening, async () => {
+    const { title, author, genre, status, intro, withVolume } = form.value
+    const fields = { title: title.trim(), author: author.trim(), genre, status, intro }
+    let created
+    try {
+      if (editing.value) await shelf.updateWork(editing.value, fields)
+      else created = await shelf.createWork({ ...fields, withVolume })
+    } catch {
+      msg.error(editing.value ? '作品信息未能保存，请重试' : '创建未完成，请检查书架后重试')
+      return
     }
-    msg.success('作品已创建')
-  }
-  showCreate.value = false
+    // 作品已建成。后续打开失败时从该书重试，不再提交新建表单。
+    showCreate.value = false
+    if (!created) { msg.success('已保存'); return }
+    if (q.value && !filtered.value.some(book => book.id === created.id)) q.value = ''
+    await nextTick()
+    latentShelf.value?.focusWork(created.id)
+    if (start) await openBook(created, 'chapters', 'start')
+    else msg.success('作品已创建')
+  })
 }
 
-async function onWorkClick(w) {
-  await openWorkAt(w)
+function onWorkClick(w, intent = 'browse') {
+  return openWorkAt(w, 'chapters', intent)
 }
-async function openWorkAt(w, tab = 'chapters') {
-  if (opening.value) return
-  opening.value = true
+function openWorkAt(w, tab = 'chapters', intent = 'browse') {
+  if (!w?.id || shelf.loading || showCreate.value) return
+  return runShelfAction(opening, () => openBook(w, tab, intent))
+}
+async function openBook(w, tab, intent) {
+  let chapterId
   try {
     await runFlowTransition(async () => {
-      await work.open(w.id)
+      chapterId = await openShelfBook(work, w.id, intent)
       ui.workbenchMode = tab === 'agent' && ui.experimentalAiEnabled ? 'agent' : 'writing'
       if (WORK_NAVIGATION.some(item => item.key === tab)) work.tab = tab
     }, {
       skin: ui.skin,
-      afterCommit: async () => { await nextTick(); await nextTick() }
+      afterCommit: async () => {
+        await nextTick()
+        await nextTick()
+        if (!chapterId) return
+        // EditorContent 在挂载后的 nextTick 才移入正文容器。
+        await new Promise(resolve => requestAnimationFrame(resolve))
+        if (ui.view === 'work' && ui.workbenchMode === 'writing') {
+          focusShelfEditor(work, w.id, chapterId, getActiveEditor())
+        }
+      }
     })
   } catch {
-    msg.error('作品未能打开，请重试')
-  } finally { opening.value = false }
+    msg.error(intent === 'start' ? '未能开始写作，请从已创建的作品重试' : '作品未能打开，请重试')
+  }
 }
 
 /* ---------- 设置：桌面版开独立面板窗口，网页版或无弹窗通道时在主窗口内就地打开 ---------- */
@@ -149,28 +180,31 @@ const cardMenu = (w) => [
   { label: '打开', key: 'open' },
   ...(ui.experimentalAiEnabled ? [{ label: '用恍然梦-入梦打开', key: 'agent' }] : []),
   { label: '编辑信息', key: 'edit' },
-  { label: '删除（可回收站恢复，一期先软删除）', key: 'del', props: { style: { color: ui.skin === 'gravity' ? '#f18f86' : '#c2564a' } } }
+  { label: '移入回收站…', key: 'del', props: { style: { color: ui.skin === 'gravity' ? '#f18f86' : '#c2564a' } } }
 ]
 async function onCardMenu(key, w) {
   if (key === 'open') await onWorkClick(w)
   if (key === 'agent' && ui.experimentalAiEnabled) await openWorkAt(w,'agent')
   if (key === 'edit') openEdit(w)
   if (key === 'del') {
-    await shelf.deleteWork(w)
-    msg.success('已删除')
+    if (await shelf.deleteWork(w)) msg.success('作品已移入回收站')
   }
 }
 </script>
 
 <template>
   <div style="display: flex; flex-direction: column; height: 100%">
-    <LatentShelf ref="latentShelf" v-if="isLatentSkin(ui.skin)" :works="filtered" :total="shelf.works.length" :loading="shelf.loading" :busy="opening" v-model:query="q" :open-stats="shelf.openStats" :first-chapter="firstChapter" :menu-options="cardMenu" @open="onWorkClick" @menu="onCardMenu" @create="openCreate" @settings="openSettings" @navigate="(tab, book) => openWorkAt(book, tab)" />
+    <LatentShelf ref="latentShelf" v-if="isLatentSkin(ui.skin)" v-bind="preview" :works="filtered" :total="shelf.works.length"
+      :loading="shelf.loading" :busy="opening || showCreate" v-model:query="q" :open-stats="shelf.openStats"
+      :menu-options="cardMenu" @select-work="selectedId = $event" @retry-progress="retryProgress++"
+      @open="onWorkClick" @menu="onCardMenu" @create="openCreate" @settings="openSettings" @navigate="(tab, book) => openWorkAt(book, tab)" />
     <GravityShelf v-else-if="ui.skin === 'gravity'" :works="filtered" :total="shelf.works.length" :loading="shelf.loading" :busy="opening" v-model:query="q" :open-stats="shelf.openStats" :menu-options="cardMenu" @open="onWorkClick" @menu="onCardMenu" @create="openCreate" @settings="openSettings" @navigate="(tab, book) => openWorkAt(book, tab)" />
     <GlazeShelf @select-work="glazeSelectedId = $event" v-else-if="ui.skin === 'glaze'" :works="filtered" :total="shelf.works.length" :first-chapter="firstChapter" :loading="shelf.loading" :busy="opening" v-model:query="q" :open-stats="shelf.openStats" :menu-options="cardMenu" @open="onWorkClick" @menu="onCardMenu" @create="openCreate" @settings="openSettings" @navigate="(tab, book) => openWorkAt(book, tab)" />
     <CrimsonShelf v-else-if="ui.skin === 'crimson'" :works="filtered" :total="shelf.works.length" :first-chapter="firstChapter" :loading="shelf.loading" :busy="opening" v-model:query="q" :open-stats="shelf.openStats" :menu-options="cardMenu" @open="onWorkClick" @menu="onCardMenu" @create="openCreate" @settings="openSettings" @navigate="(tab, book) => openWorkAt(book, tab)" />
     <OriginalShelf v-else :works="filtered" :total="shelf.works.length" :loading="shelf.loading" :busy="opening" v-model:query="q" :open-stats="shelf.openStats" :first-chapter="firstChapter" :menu-options="cardMenu" @select-work="originalSelectedId = $event" @open="onWorkClick" @menu="onCardMenu" @create="openCreate" @settings="openSettings" @navigate="(tab, book) => openWorkAt(book, tab)" />
     <DreamLaunchDialog v-if="ui.experimentalAiEnabled" />
-    <NModal v-model:show="showCreate" preset="card" :title="editing ? '编辑作品信息' : '新建作品'" style="width: 460px">
+    <NModal v-model:show="showCreate" preset="card" :title="editing ? '编辑作品信息' : '新建作品'"
+      :mask-closable="!opening" :close-on-esc="!opening" :closable="!opening" style="width: min(460px, 94vw)">
       <div style="display: flex; flex-direction: column; gap: 12px">
         <NInput v-model:value="form.title" placeholder="书名 *" />
         <div style="display: flex; gap: 10px">
@@ -183,9 +217,13 @@ async function onCardMenu(key, w) {
         </div>
         <NInput v-model:value="form.intro" type="textarea" placeholder="简介" :rows="3" />
         <NCheckbox v-if="!editing" v-model:checked="form.withVolume">默认创建「第一卷」</NCheckbox>
-        <div style="display: flex; justify-content: flex-end; gap: 8px">
-          <NButton @click="showCreate = false">取消</NButton>
-          <NButton type="primary" @click="submitCreate">{{ editing ? '保存' : '创建' }}</NButton>
+        <div style="display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px">
+          <NButton :disabled="opening" @click="showCreate = false">取消</NButton>
+          <NButton v-if="editing" type="primary" :disabled="opening" @click="submitCreate()">保存</NButton>
+          <template v-else>
+            <NButton :disabled="opening" @click="submitCreate()">仅创建作品</NButton>
+            <NButton type="primary" :disabled="opening" @click="submitCreate(true)">创建并开始写作</NButton>
+          </template>
         </div>
       </div>
     </NModal>
@@ -198,5 +236,5 @@ async function onCardMenu(key, w) {
 .shelf-toolbar h1 small { margin-left:8px; color:var(--text-dim); font-size:13px; }
 .shelf-toolbar .shelf-search { margin:0; }
 @media(max-width:850px) { .shelf-toolbar { flex-wrap:wrap; padding:24px 16px 0; gap:12px; } .shelf-toolbar h1 { width:100%; } .shelf-toolbar .shelf-search { flex:1; min-width:120px; max-width:none; } }
-</style>
 .cover-color-note { align-self: center; font-size: 12px; color: var(--text-dim, currentColor); }
+</style>

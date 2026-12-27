@@ -1,11 +1,10 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { useUiStore } from '../stores/ui'
-import { autosave } from '../services/autosave'
-import { originalSaveState } from '../services/original-workspace.mjs'
+import { autosave, SAVE_LABEL } from '../services/autosave'
 const ui=useUiStore(),retrying=ref(false)
-const state=computed(()=>originalSaveState(ui.autosave))
-const text=computed(()=>({saving:'保存中…',error:'保存失败',dirty:`${ui.autosave.pending} 处待保存`,saved:ui.autosave.lastSavedAt?'已保存':'自动保存就绪'}[state.value]))
+const state=computed(()=>autosave.state)
+const text=computed(()=>state.value==='saved'&&!ui.autosave.lastSavedAt?'自动保存就绪':SAVE_LABEL[state.value])
 async function retry(){if(retrying.value)return;retrying.value=true;try{await autosave.flushAll()}catch(error){ui.autosave.error=String(error?.message||'保存失败，请重试')}finally{retrying.value=false}}
 </script>
 <template><span class="ow-save-state" :data-state="state" role="status"><span aria-hidden="true">●</span>{{text}}<button v-if="state==='error'" :disabled="retrying" @click="retry">重试保存</button></span></template>

@@ -4,6 +4,7 @@ import { NDropdown } from 'naive-ui'
 import AutoHideTopbar from './AutoHideTopbar.vue'
 import { useUiStore } from '../stores/ui'
 import { useWorkStore } from '../stores/work'
+import { autosave, SAVE_LABEL } from '../services/autosave.js'
 import { popOut } from '../services/panelwindows'
 import { SKINS, isLatentSkin } from '../skins/registry'
 import { APP_NAVIGATION, WORK_NAVIGATION } from './app-navigation'
@@ -21,9 +22,9 @@ const props = defineProps({
   targetWorkId: { type: String, default: '' },
   actions: { type: Array, default: () => [] },
   /* 窄栏保存态（<560）：顶栏动作整条隐藏后，只剩这个非交互状态点告诉作者存没存 */
-  saveState: { type: String, default: 'saved' }
+  saveState: { type: String, default: '' }
 })
-const emit = defineEmits(['navigate', 'create', 'action'])
+const emit = defineEmits(['navigate', 'create', 'action', 'search-close'])
 const ui = useUiStore()
 const work = useWorkStore()
 const nsPlugin = __NS_PLUGIN__
@@ -40,18 +41,21 @@ const searchOpen = ref(false)
 const slots = useSlots()
 function toggleSearch() {
   if (!slots.search) { ui.searchOpen = true; return }
-  searchOpen.value = !searchOpen.value
-  if (searchOpen.value) nextTick(() => searchPanel.value?.querySelector('input')?.focus())
+  if (searchOpen.value) return closeSearch()
+  searchOpen.value = true
+  nextTick(() => searchPanel.value?.querySelector('input')?.focus())
 }
 function closeSearch(event) {
+  if (event?.isComposing || event?.keyCode === 229) return
   searchOpen.value = false
-  event.target.blur()
+  event?.target.blur()
+  emit('search-close')
 }
 const searchPanel = ref(null)
 const currentLabel = computed(() => APP_NAVIGATION.find(item => item.key === props.active)?.label || '')
 const narrowTitle = computed(() => (props.hasWork && props.targetTitle) ? props.targetTitle : '空想书典')
-const SAVE_LABEL = { saved: '已保存', saving: '保存中', dirty: '未保存', error: '保存失败' }
-const saveLabel = computed(() => SAVE_LABEL[props.saveState] || SAVE_LABEL.saved)
+const currentSave = computed(() => props.saveState || autosave.state)
+const saveLabel = computed(() => SAVE_LABEL[currentSave.value] || SAVE_LABEL.dirty)
 /* ⋯ 菜单分两区：「动作」由工作台注入（窄栏把顶栏按钮收进来），「模块」才是 APP_NAVIGATION。
  * 两区都带前缀键，select 时按前缀分发，路由与动作互不污染。 */
 const moreOptions = computed(() => [
@@ -152,10 +156,16 @@ watch(() => [props.active, ui.skin], async () => {
       <span class="app-topbar-current" aria-hidden="true">{{ currentLabel }}</span>
       <button v-if="nsPlugin && active === 'shelf'" type="button" class="app-topbar-create" aria-label="新书上架" @click="emit('create')">＋新书上架</button>
       <div class="app-topbar-controls">
+      <button v-if="!navigationLabel && autosave.conflicts" type="button" class="library-conflict-alert" :data-save-state="currentSave"
+        :title="saveLabel + '，查看作品库冲突'" @click="autosave.openConflicts()">
+        {{ currentSave === 'local' ? '已存到本机' : saveLabel }} · {{ autosave.conflicts }} 项作品库冲突
+      </button>
       <!-- 隐现（dsh）：右簇圆钮组，与插件版一致（已保存 + 搜索 + 统计 + 设置 + 锁定） -->
       <div v-if="latent && !navigationLabel" class="app-topbar-cluster">
-        <span class="app-topbar-save" :data-save-state="saveState" role="img" :aria-label="saveLabel" :title="saveLabel">
-          <svg class="app-topbar-save-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>
+        <span v-if="!autosave.conflicts" class="app-topbar-save" :data-save-state="currentSave" role="status" :aria-label="saveLabel" :title="saveLabel">
+          <svg class="app-topbar-save-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path :d="currentSave === 'saved' ? 'M5 12l4 4L19 6' : currentSave === 'error' ? 'M12 5v9 M12 18v1' : 'M12 5v7l5 3 M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0'"/>
+          </svg>
           <span class="app-topbar-save-text">{{ saveLabel }}</span>
         </span>
         <div class="app-topbar-search-wrap" :class="{ 'is-open': searchOpen }">
@@ -175,7 +185,7 @@ watch(() => [props.active, ui.skin], async () => {
           </svg>
         </button>
       </div>
-      <span v-else-if="!navigationLabel" class="app-topbar-save" :data-save-state="saveState" role="img" :aria-label="saveLabel" :title="saveLabel" aria-disabled="true"><span class="app-topbar-save-dot"></span></span>
+      <span v-else-if="!navigationLabel && !autosave.conflicts" class="app-topbar-save" :data-save-state="currentSave" role="status" :aria-label="saveLabel" :title="saveLabel"><span class="app-topbar-save-dot"></span></span>
       <span v-if="!latent && !navigationLabel" class="app-topbar-more-wrap"><NDropdown trigger="click" placement="bottom-end" :scrollable="latent" :style="latent ? { maxHeight: 'calc(100dvh - 90px)' } : undefined" :options="moreOptions" @select="onSelect"><button type="button" class="app-topbar-more" aria-label="更多" :title="'更多（当前：' + currentLabel + '）'">⋯</button></NDropdown></span>
       <div class="app-topbar-actions"><DreamModeEntries v-if="ui.experimentalAiEnabled && active==='shelf'" shelf :disabled="busy" @dream="ui.dreamLauncherOpen=true" /><slot name="actions" /></div>
       <div v-if="$slots['window-controls']" class="app-topbar-window-controls">
@@ -188,6 +198,10 @@ watch(() => [props.active, ui.skin], async () => {
 </template>
 
 <style>
+.app-topbar .library-conflict-alert {
+  background: transparent; border: 0; color: inherit; font: inherit; font-size: 12px;
+  cursor: pointer; text-decoration: underline; text-underline-offset: 3px; -webkit-app-region: no-drag;
+}
 .app-topbar-controls { display: contents; }
 .app-topbar-window-controls { display: flex; align-items: center; gap: 6px; flex: none; }
 .app-topbar-shell.is-auxiliary .wb-topbar-pin { display:none; }

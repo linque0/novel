@@ -18,7 +18,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'save', 'update-draft', 'add-tag', 'untag', 'unlink', 'open-link', 'convert', 'remove', 'restore', 'preview', 'cancel-edit', 'retry', 'resolve-conflict', 'open-editor', 'open-url', 'open-lightbox'])
 
 const draft = computed(() => props.draft || { title: props.note?.title || '', body: props.note?.body || '' })
-const dirty = computed(() => draft.value.title !== props.note?.title || draft.value.body !== props.note?.body)
+const dirty = computed(() => !!props.draft)
 const kindLabel = { chapter: '正文', mubu: '设定', character: '人物' }
 const kindIcon = { chapter: 'books', mubu: 'note', character: 'user' }
 
@@ -81,7 +81,7 @@ function onTag(form) {
           <label>正文<textarea name="body" :value="draft.body"></textarea></label>
           <div class="snip-edit-controls">
             <span v-if="dirty" class="snip-edit-draft">有未提交修改</span>
-            <button type="button" class="snip-soft" :disabled="busy || (!dirty && !conflict)" @click="emit('cancel-edit')">取消</button>
+            <button type="button" class="snip-soft" :disabled="busy || (!dirty && !conflict)" @click="emit('cancel-edit')">放弃草稿</button>
             <button type="submit" class="snip-primary" :disabled="busy || conflict || !dirty">保存修改</button>
           </div>
         </form>

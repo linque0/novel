@@ -124,7 +124,8 @@ body[data-skin=dsh] .settings-shell .theme-segmented-opt:hover{color:var(--panel
 body[data-skin=dsh] .settings-shell .theme-segmented-opt[aria-checked=true]{color:#1c1f2b;font-weight:600}
 body[data-skin=dsh] .settings-shell .theme-segmented-opt:active:not(:disabled){transform:none}
 @media (prefers-reduced-motion:reduce){body[data-skin=dsh] .settings-shell .theme-segmented-thumb{transition:none}}
-body[data-skin=dsh] .settings-shell .setting-row.target{animation:dsh-set-target 1.2s ease-out}
+body[data-skin=dsh] .settings-shell [data-setting].target{background:color-mix(in srgb,var(--set-accent) 10%,transparent);border-radius:8px}
+body[data-skin=dsh] .settings-shell [data-setting].target :is(:focus,[role=radio][aria-checked=true],.scale-preset-btn[aria-pressed=true]){outline:2px solid var(--set-accent);outline-offset:2px}
 body[data-skin=dsh] .settings-shell .reset-inline-note{display:flex;gap:8px;align-items:flex-start;color:var(--set-faint);font-size:11px;margin-top:15px;line-height:1.8}
 body[data-skin=dsh] .settings-shell .reset-inline-note>svg{margin-top:2px}
 
@@ -138,10 +139,10 @@ body[data-skin=dsh] .settings-shell .preview-chrome{height:35px;padding:0 16px;b
 body[data-skin=dsh] .settings-shell .preview-window.is-hidden .preview-chrome{height:6px;padding:0 16px;font-size:0;opacity:.4}
 body[data-skin=dsh] .settings-shell .preview-paper{padding:30px 29px 25px;max-height:470px;overflow:auto;scrollbar-width:thin;scrollbar-color:#7d6b8b55 transparent}
 body[data-skin=dsh] .settings-shell .preview-running{display:flex;align-items:center;gap:8px;color:var(--panel-quiet);font-size:11px;margin-bottom:21px}
-body[data-skin=dsh] .settings-shell .preview-paper h3{font:500 22px/1.55 var(--set-serif);letter-spacing:.025em;margin:0 0 20px}
-body[data-skin=dsh] .settings-shell .preview-copy{font-size:var(--preview-size,17px);font-family:var(--preview-font,var(--set-serif));line-height:1.95;letter-spacing:.015em;color:var(--panel-ink);overflow-wrap:anywhere}
-body[data-skin=dsh] .settings-shell .preview-copy p{margin:0 0 15px;text-indent:2em}
-body[data-skin=dsh] .settings-shell .preview-copy .latin-line{font-size:.9em;text-indent:0;color:var(--panel-muted);margin:21px 0 4px}
+body[data-skin=dsh] .settings-shell .preview-paper h3{font:500 22px/1.55 var(--set-serif);letter-spacing:.025em;margin:0 0 20px;overflow-wrap:anywhere}
+body[data-skin=dsh] .settings-shell .preview-copy{font-size:var(--editor-fs,17px);font-family:var(--editor-font,var(--set-serif));line-height:1.95;letter-spacing:.01em;color:var(--panel-ink);overflow-wrap:anywhere}
+body[data-skin=dsh] .settings-shell .preview-copy p{margin:0;text-indent:2em}
+body[data-skin=dsh] .settings-shell .preview-copy .latin-line{text-indent:0;color:var(--panel-ink);margin:0 0 14px;padding-bottom:12px;border-bottom:1px solid var(--panel-line)}
 body[data-skin=dsh] .settings-shell .preview-meta{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;color:var(--set-faint);font-size:11px;line-height:1.8;margin-top:15px}
 body[data-skin=dsh] .settings-shell .preview-meta>span:last-child{white-space:nowrap;font-variant-numeric:tabular-nums}
 body[data-skin=dsh] .settings-shell .preview-context{font-size:11px;color:var(--panel-quiet);line-height:1.9;margin-top:21px}
@@ -256,21 +257,24 @@ body[data-skin=dsh] .settings-shell .trash-tabs .on{background:var(--panel-activ
 body[data-skin=dsh] .settings-shell .trash-row{display:flex;align-items:center;gap:8px;padding:15px 0;border-bottom:1px solid var(--panel-line)}
 body[data-skin=dsh] .settings-shell .trash-row>div{flex:1;min-width:0}
 body[data-skin=dsh] .settings-shell .trash-row strong{display:block;font-size:13px;font-weight:500;overflow-wrap:anywhere}
-body[data-skin=dsh] .settings-shell .trash-row small{display:block;color:var(--set-faint);font-size:11px;margin-top:4px}
+body[data-skin=dsh] .settings-shell .trash-row small{display:block;color:var(--set-faint);font-size:11px;margin-top:4px;line-height:1.55;overflow-wrap:anywhere}
+body[data-skin=dsh] .settings-shell .trash-review input[type=checkbox]{accent-color:var(--panel-active);cursor:pointer}
+body[data-skin=dsh] .settings-shell .trash-review label.changed{border-inline-start:3px solid var(--panel-active);padding-inline-start:10px}
 body[data-skin=dsh] .settings-shell .trash-row .btn{font-size:11px;padding:4px 9px}
 body[data-skin=dsh] .settings-shell .stats-list{margin:0}
 body[data-skin=dsh] .settings-shell .stats-list>div{display:flex;align-items:center;justify-content:space-between;padding:12px 0;border-bottom:1px solid var(--panel-line);font-size:14px}
 body[data-skin=dsh] .settings-shell .stats-list dt{color:var(--set-muted)}
 body[data-skin=dsh] .settings-shell .stats-list dd{margin:0;font-variant-numeric:tabular-nums}
 body[data-skin=dsh] .settings-shell .save-error-banner{display:flex;align-items:center;gap:15px;padding:12px 32px;color:var(--panel-danger);background:#71424f26;border-bottom:1px solid #d28c9a33;font-size:12px}
-body[data-skin=dsh] .settings-shell .save-error-banner>span{flex:1;line-height:1.8}
+body[data-skin=dsh] .settings-shell .save-error-banner>span{flex:1;min-width:0;line-height:1.8;overflow-wrap:anywhere}
+body[data-skin=dsh] .settings-shell .save-error-banner .btn{flex:none}
+body[data-skin=dsh] .settings-shell .save-error-banner .btn[aria-disabled=true]{opacity:.65;cursor:wait}
 body[data-skin=dsh] .settings-shell .toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);border:1px solid #8e7a9c66;background:var(--panel-base);box-shadow:0 8px 35px #11091e55;border-radius:12px;padding:11px 16px;z-index:100;display:flex;align-items:center;gap:15px;max-width:calc(100vw - 24px);font-size:12px;pointer-events:none}
 body[data-skin=dsh] .settings-shell .toast>span{overflow-wrap:anywhere}
 body[data-skin=dsh] .settings-shell .toast button{color:var(--panel-accent);text-decoration:underline;text-underline-offset:4px;white-space:nowrap;pointer-events:auto}
 
 /* ---------- 设置工作区 · 关键帧（总稿 @keyframes 是全局名称，加 dsh-set- 前缀避免与其他模块撞名） ---------- */
 @keyframes dsh-set-dialog-in{from{opacity:.5;transform:translateY(7px)}to{opacity:1;transform:translateY(0)}}
-@keyframes dsh-set-target{from{background:var(--panel-accent)26}to{background:transparent}}
 
 /* ---------- 设置工作区 · 断点 1100–1320（总稿 @media(min-width:1100px) and (max-width:1320px)） ---------- */
 @media(min-width:1100px) and (max-width:1320px){

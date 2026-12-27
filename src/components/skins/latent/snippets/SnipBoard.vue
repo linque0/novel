@@ -13,6 +13,9 @@ const OFFSCREEN_LANE_CARDS = 2
 const LANE_EXPAND_STEP = 12
 
 const props = defineProps({
+  workId: { type: String, default: '' },
+  editingId: { type: String, default: '' },
+  drafts: { type: Object, default: () => ({}) },
   groups: { type: Array, required: true },
   cardSize: { type: Number, default: SNIP_CARD_SIZE.initial },
   trash: Boolean,
@@ -26,6 +29,13 @@ const props = defineProps({
 const emit = defineEmits(['select', 'edit', 'menu', 'tag', 'open-url', 'compose', 'group', 'dragstart', 'dragend', 'dragover', 'dragleave', 'drop', 'clear', 'rendered-assets'])
 
 const lanesEl = ref(null)
+// 固定用于防止误拖；同一卡片的所有分组共享，切作品即释放，不改手动排序。
+const pinned = reactive(new Set())
+watch(() => props.workId, () => pinned.clear())
+function togglePin(id) {
+  if (props.dragging || props.trash) return
+  if (!pinned.delete(id)) pinned.add(id)
+}
 const laneLimits = reactive({})
 const sentinels = new Map()
 let observer = null
@@ -175,9 +185,9 @@ defineExpose({ ensureVisible, expandLane })
   >
     <div class="snip-board-head">
       <span><OIcon name="tag" :size="14" />按标签分组</span>
-      <span v-if="!trash && groups.length" class="hint">拖动图钉调整顺序 · 跨栏更换标签组</span>
+      <span v-if="!trash && groups.length" class="hint">拖动图钉排序或换组 · 点击可临时固定</span>
     </div>
-    <div class="snip-mobile-groups" role="group" aria-label="拼板分组">
+    <div v-if="groups.length" class="snip-mobile-groups" role="group" aria-label="拼板分组">
       <button
         v-for="g in groups"
         :key="g.id"
@@ -220,7 +230,11 @@ defineExpose({ ensureVisible, expandLane })
           :group="g.id"
           :selected="n.id === selectedId"
           :asset-url="assetUrl"
-          :class="{ 'snip-drag-source': dragging?.id === n.id && dragging.group === g.id }"
+          :dragging="dragging?.id === n.id && dragging.group === g.id"
+          :pinned="!trash && pinned.has(n.id)"
+          :editing="n.id === editingId"
+          :has-draft="!trash && !!drafts[n.id]"
+          @pin="togglePin"
           :data-drop-edge="dropHint?.group === g.id && dropHint.markerId === n.id ? dropHint.edge : undefined"
           @select="emit('select', $event)"
           @edit="emit('edit', $event)"

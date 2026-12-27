@@ -212,8 +212,15 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
 .snip-note:hover { border-color: rgb(255 255 255 / .26); }
 .snip-note.selected { border-color: rgb(189 229 206 / .52); background: rgb(46 39 62 / .78); }
 .snip-note.selected:hover { border-color: rgb(189 229 206 / .72); }
-.snip-note-top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--snip-quiet); gap: 12px; }
+.snip-note:focus-visible { outline: 2px solid var(--snip-mint); outline-offset: -3px; }
+.snip-note-top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--snip-quiet); gap: 6px; }
+.snip-note-top > span:first-child { min-width: 0; display: flex; align-items: baseline; }
+.snip-note-top time { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.snip-note-top .selected-label, .snip-note-actions { flex: none; }
 .snip-note-top .selected-label { color: var(--snip-mint); margin-left: 9px; }
+.snip-note.is-editing .selected-label { color: var(--snip-lav); text-decoration: underline; text-underline-offset: 3px; }
+.snip-note.snip-drag-source { border-style: dashed; }
+.snip-note.is-pinned .snip-drag-handle { cursor: pointer; color: var(--snip-mint); background: color-mix(in srgb, var(--snip-mint) 15%, transparent); }
 .snip-note-actions { display: flex; align-items: center; gap: 4px; }
 .snip-note-actions button { display: grid; place-items: center; width: 25px; height: 25px; color: var(--snip-quiet); border-radius: 5px; }
 .snip-note-actions button:hover { color: var(--snip-mint); background: #fff1; }
@@ -222,7 +229,9 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
 .snip-note .read-body { font-size: 14px; line-height: 1.95; max-width: 44em; white-space: pre-line; color: #e4d9e7; overflow-wrap: anywhere; }
 .snip-note .excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
 .snip-note-foot { border-top: 1px solid var(--snip-rule); padding-top: 12px; margin-top: 17px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.snip-link-count { font-size: 11px; color: var(--snip-quiet); display: flex; align-items: center; gap: 5px; }
+.snip-link-count { flex: none; margin-inline-start: auto; font-size: 11px; color: var(--snip-quiet); display: flex; align-items: center; gap: 5px; }
+.snip-note-foot .snip-tags { min-width: 0; gap: 2px 10px; }
+.snip-note-foot .snip-tag { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .snip-link-count svg { width: 13px; height: 13px; }
 
 /* ---------- 拼板 ---------- */
@@ -246,7 +255,11 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
 .snip-shell .snip-lane-more:hover { border-color: rgb(189 229 206 / .42); background: rgb(189 229 206 / .08); color: var(--snip-mint); }
 .snip-lane:nth-child(2) { --snip-lane-color: rgb(42 33 50 / .68); }
 .snip-lane:nth-child(3) { --snip-lane-color: rgb(33 31 50 / .68); }
-.snip-lane .snip-note { padding: calc(18px * var(--snip-card-scale, 1)); border-radius: 13px; background: var(--snip-card-color, var(--snip-lane-color, rgb(36 30 48 / .68))); }
+.snip-lane .snip-note { padding: calc(15px * var(--snip-card-scale, 1)); border-radius: 13px; background: var(--snip-card-color, var(--snip-lane-color, rgb(36 30 48 / .68))); }
+.snip-lane .snip-note.is-title-only { padding-block: calc(10px * var(--snip-card-scale, 1)); }
+.snip-lane .snip-note.is-title-only h3 { margin: 4px 0 0; }
+.snip-lane .snip-note-foot { padding-top: 7px; margin-top: 10px; }
+.snip-lane .is-title-only .snip-note-foot { margin-top: 5px; padding-top: 0; border-top: 0; }
 .snip-lane .snip-note.selected { background: var(--snip-card-color, rgb(48 41 64 / .82)); }
 .snip-lane .snip-note h3 { font-size: calc(21px * var(--snip-card-scale, 1)); }
 .snip-lane .snip-note .read-body { font-size: 13px; }
@@ -477,9 +490,7 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
 }
 @keyframes snip-bottom-in { from { opacity: .7; transform: translateY(25px); } to { opacity: 1; transform: none; } }
 
-/* 设计稿的「首次进入 5px / 360ms 短出场」 */
-@keyframes snip-arrive { from { opacity: .6; transform: translateY(5px); } to { opacity: 1; transform: none; } }
-.snip-shell.snip-arrive { animation: snip-arrive .36s ease-out; }
+/* 页面入场由工作台统一控制，加载草稿后不再触发第二次动画。 */
 @media (prefers-reduced-motion: reduce) {
   .snip-shell, .snip-shell * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
@@ -502,7 +513,8 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
 /* ---------- 卡片封面缩略图与紧凑网址胶囊 ---------- */
 .snip-card-cover {
   position: relative;
-  margin: 0 0 11px;
+  width: 100%;
+  margin-top: 10px;
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--snip-border-soft);
@@ -511,12 +523,16 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
   max-height: 152px;
 }
 .snip-card-cover img {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
 }
 .snip-card-cover-placeholder {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   display: grid;
@@ -637,8 +653,28 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
   backdrop-filter: var(--snip-glass-filter);
   box-shadow: 0 24px 72px rgb(10 6 24 / .52);
 }
+.snip-editor-modal > .snip-save-error {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 6px 14px;
+  margin: 8px 14px 0;
+  min-width: 0;
+  max-height: 30dvh;
+  overflow: auto;
+}
+.snip-editor-modal > .snip-save-error span {
+  min-width: 0;
+  flex: 1 1 14em;
+  max-height: min(6em, 12dvh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.snip-editor-modal > .snip-save-error span[role=status] { flex-basis: 100%; }
+.snip-editor-modal > .snip-save-error button { flex: none; max-width: 100%; min-height: 28px; white-space: normal; }
+.snip-editor-modal > .snip-save-error button[aria-disabled=true] { opacity: .55; cursor: wait; }
 .snip-editor-head {
   flex: none;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -663,6 +699,9 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
   flex: none;
 }
 .snip-editor-scope-pill {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
   color: var(--snip-mint);
   padding: 2px 8px;
@@ -830,6 +869,7 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
 }
 .snip-img-tile {
   position: relative;
+  width: 100%;
   aspect-ratio: 4 / 3;
   border-radius: 12px;
   overflow: hidden;
@@ -837,6 +877,8 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
   background: rgb(255 255 255 / .04);
 }
 .snip-shell .snip-img-thumb-btn {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   display: grid;
@@ -1185,7 +1227,10 @@ body[data-skin='dsh'] .snip-shell .snip-size-slider input[type='range']:focus-vi
   }
   .snip-editor-head {
     padding: 10px 14px;
+    gap: 6px;
   }
+  .snip-editor-head-right { flex-wrap: wrap; gap: 6px; }
+  .snip-editor-modal > .snip-save-error span { flex-basis: 100%; }
   .snip-editor-hint {
     display: none;
   }

@@ -1,12 +1,15 @@
 <!-- 应用根壳层：按运行模式分发主工作台（书架/创作区）与独立面板窗口（PanelHost / 写作分析），
      统一装配 Naive UI 主题覆盖、全局弹窗、自动更新安装屏障（__updateSaveBarrier）及液态转场层。 -->
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { NConfigProvider, NMessageProvider, NDialogProvider, NButton, zhCN, dateZhCN, darkTheme } from 'naive-ui'
 import AppUpdateControls from './components/AppUpdateControls.vue'
 import { useDshOverrides } from '../plugin/dsh/theme.js'
 import { useUiStore } from './stores/ui'
-import { startAutosave } from './services/autosave'
+import { autosave, chapterSaveGuard, createSaveBarrier, startAutosave } from './services/autosave'
+import { useWorkStore } from './stores/work'
+import { saveTextFile } from './services/fileio'
+import { panelSetEntity } from './services/panelwindows'
 import { installLibrarySync } from './services/library-sync'
 import { openDbWithRetry } from './db/database'
 import Bookshelf from './components/Bookshelf.vue'
@@ -25,6 +28,7 @@ import MubuTagPanel from './components/MubuTagPanel.vue'
 import LoreRelationPanel from './components/LoreRelationPanel.vue'
 import LoreDetail from './components/LoreDetail.vue'
 import PrefBridge from './components/PrefBridge.vue'
+import LibraryConflicts from './components/LibraryConflicts.vue'
 import PanelHost from './components/PanelHost.vue'
 import FlowTransitionOverlay from './components/skins/latent/FlowTransitionOverlay.vue'
 import { flowTransition } from './services/latent/flow-transition.js'
@@ -34,6 +38,7 @@ import { useShelfStore } from './stores/shelf'
 import { installAiRuntime } from './services/ai/runtime'
 import { useAiStore } from './stores/ai'
 import { resolveSkin, isLatentSkin } from './skins/registry'
+import { DESKTOP_TITLEBAR_HEIGHT, resolveTitleBarSymbolColor, usesOverlayTitlebar } from './services/window-chrome.js'
 import { useLatentTheme, scaleNaiveOverrides } from './skins/theme-latent.js'
 import { useGlazeMuseum } from './composables/useGlazeMuseum'
 import './styles/skins/gravity.css'
@@ -59,9 +64,54 @@ installAppBus()
 /* 功能面板窗口（9.2-W5）：URL 带 ?panel=<type>:<workId>:<entityId> 时渲染精简面板布局 */
 const panelSpec = new URLSearchParams(location.search).get('panel')?.split(':')
 const panelMode = !!panelSpec
-const analysisPanel = panelSpec?.[0] === 'writing-analysis'
-const waitsForPanel = analysisPanel || panelSpec?.[0] === 'settings'
+const panelType = panelSpec?.[0] || ''
+const analysisPanel = panelType === 'writing-analysis'
+const waitsForPanel = analysisPanel || panelType === 'settings'
+const overlayTitlebar = usesOverlayTitlebar({
+  isElectron: Boolean(window.native?.isElectron),
+  hasOverlayTitlebar: Boolean(window.native?.hasOverlayTitlebar),
+  panelType
+})
+const isFullScreen = ref(false)
+let offFullScreenChange = null
 const prefsReady = ref(false)
+const saveWork = useWorkStore()
+const transferChapter = panelSpec?.[0] === 'chapter' ? id => panelSetEntity(saveWork, 'chapter', id) : null
+watch(() => saveWork.selChapterId, chapterSaveGuard(saveWork, transferChapter), { flush: 'sync' })
+
+const retryingSave = ref(false)
+async function retrySave() {
+  if (retryingSave.value) return
+  retryingSave.value = true
+  try {
+    const result = await window.__flushNow()
+    if (!await ui.retryPrefs()) throw new Error('偏好未能保存，请重试')
+    if (!autosave.isCurrent(result)) throw new Error('有新的修改尚未保存，请重试')
+    ui.autosave.notice = ''
+  } catch (error) {
+    ui.autosave.notice = error.message
+  } finally {
+    retryingSave.value = false
+  }
+}
+
+// 原生 dialog 位于顶层，外层的另存按钮不可点击。给对话框同一个副本动作。
+provide('saveDraftCopy', saveDraftCopy)
+async function saveDraftCopy() {
+  try {
+    const content = autosave.draftCopy(saveWork)
+    const result = await saveTextFile(`空想书典-稿件副本-${Date.now()}.json`, content)
+    if (result?.canceled === true) return ''
+    if (result?.canceled !== false) throw new Error('未收到文件保存结果')
+    const message = result.path ? '已另存稿件副本' : '已请求下载稿件副本'
+    window.$msg?.info(message)
+    return message
+  } catch (error) {
+    const message = '另存副本失败，' + error.message
+    window.$msg?.error(message)
+    return message
+  }
+}
 
 /* 设置页在主窗里是 ui.view='settings'，但注册表只认 shelf/work/panel 三种 surface；
  * 直接传 'settings' 会回落 original，导致设置窗丢掉当前皮肤的样式。
@@ -163,6 +213,36 @@ watch(
   { immediate: true }
 )
 
+if (overlayTitlebar) {
+  document.documentElement.dataset.desktopTitlebar = 'overlay'
+  watch(
+    isFullScreen,
+    (fs) => {
+      if (fs) document.documentElement.dataset.desktopFullscreen = 'true'
+      else delete document.documentElement.dataset.desktopFullscreen
+    },
+    { immediate: true }
+  )
+  watch(
+    () =>
+      resolveTitleBarSymbolColor({
+        skinId: activeSkin.value.id,
+        theme: ui.theme,
+        glazeLighting: ui.glazeLighting,
+        view: ui.view,
+        panelType,
+        statsAnalysisOpen: ui.statsAnalysisOpen
+      }),
+    (symbolColor) => {
+      window.native?.setTitleBarOverlay?.({
+        symbolColor,
+        height: DESKTOP_TITLEBAR_HEIGHT
+      })?.catch?.(() => {})
+    },
+    { immediate: true }
+  )
+}
+
 async function revealPanel() {
   if (!waitsForPanel) return
   // Let the themed layout commit before showing the native window.
@@ -170,24 +250,9 @@ async function revealPanel() {
   requestAnimationFrame(() => requestAnimationFrame(() => window.native?.panelReady?.()))
 }
 
-let restoreEditing
-if (window.native?.updates) {
-  window.__updateSaveBarrier = async action => {
-    if (action === 'resume') {
-      restoreEditing?.()
-      restoreEditing = undefined
-      return true
-    }
-    if (action !== 'prepare' || !prefsReady.value || !window.__flushNow) return false
-    if (!restoreEditing) {
-      const previous = document.body.inert
-      document.body.inert = true
-      restoreEditing = () => { document.body.inert = previous }
-    }
-    await window.__flushNow()
-    const preferencesSaved = await ui.retryPrefs()
-    return preferencesSaved && !ui.autosave.pending && !ui.autosave.saving && !ui.autosave.error
-  }
+if (window.native) {
+  window.__saveBarrier = createSaveBarrier(saveWork, () => prefsReady.value)
+  window.__updateSaveBarrier = action => window.__saveBarrier(action, 'update', 'update')
 }
 
 async function boot() {
@@ -215,7 +280,17 @@ async function boot() {
   await seedDevVerifyBooks()
   await shelf.refresh()
 }
-onMounted(boot)
+onMounted(() => {
+  if (overlayTitlebar) {
+    window.native?.isFullScreen?.().then((flag) => { isFullScreen.value = Boolean(flag) }).catch(() => {})
+    offFullScreenChange = window.native?.onFullScreenChange?.((flag) => { isFullScreen.value = Boolean(flag) }) || null
+  }
+  boot()
+})
+onBeforeUnmount(() => {
+  offFullScreenChange?.()
+  offFullScreenChange = null
+})
 
 /* 开发调试版专属：npm run dev 启动时把全部验证书种入书架（tools/verify-seeds.mjs 注册表）。
  * 仅 DEV 生效且只补种缺失的；正式版（app://，DEV=false）不会加载，绝不写入测试数据。 */
@@ -236,7 +311,15 @@ async function seedDevVerifyBooks() {
   <NConfigProvider :theme="nsPlugin ? dshNaiveTheme : naiveTheme" :theme-overrides="nsPlugin ? dshOverrides : overrides" :locale="zhCN" :date-locale="dateZhCN">
     <NMessageProvider>
       <NDialogProvider>
+        <div v-if="overlayTitlebar && !isFullScreen" class="desktop-titlebar-drag" aria-hidden="true"></div>
         <PrefBridge />
+        <LibraryConflicts v-if="!panelMode && prefsReady" />
+        <aside v-if="ui.autosave.notice" class="save-recovery" role="alert">
+          <span>{{ ui.autosave.error ? '保存失败。' : '' }}{{ ui.autosave.notice }}。窗口与输入已保留。</span>
+          <NButton size="small" type="primary" :loading="retryingSave" @click="retrySave">重试保存</NButton>
+          <NButton size="small" title="另存当前章与本窗口待保存条目（JSON）" @click="saveDraftCopy">另存副本</NButton>
+          <NButton size="small" @click="ui.autosave.notice = ''">收起提示</NButton>
+        </aside>
         <AppUpdateControls v-if="!nsPlugin && !panelMode && prefsReady" startup />
         <PanelHost v-if="panelMode && !analysisPanel && prefsReady" />
         <div v-else-if="!panelMode || ui.dbError" ref="flowScene" class="app-root" :class="'theme-' + ui.theme" :data-skin="activeSkin.id" :style="ui.rootStyle" :inert="ui.statsAnalysisOpen">
@@ -273,3 +356,14 @@ async function seedDevVerifyBooks() {
     </NMessageProvider>
   </NConfigProvider>
 </template>
+
+<style scoped>
+.save-recovery {
+  position: fixed; z-index: 10000; bottom: 16px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: calc(100vw - 32px); box-sizing: border-box;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px;
+  border: 1px solid var(--border, #bca993); border-radius: 10px; box-shadow: 0 5px 28px #0002;
+  color: var(--text, #33281e); background: var(--bg-panel, #fffaf3); font-size: 14px;
+}
+.save-recovery span { overflow-wrap: anywhere; max-width: 42ch; }
+</style>

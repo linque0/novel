@@ -3,7 +3,9 @@
  * updateWork 采用先 flushAll 再 refresh，避免防抖定时器未落盘时被旧库数据回盖。
  */
 import { defineStore } from 'pinia'
-import { listWorks, createWorkRow, seedWorkDefaults, softDeleteRow } from '../db/repo'
+import { listWorks, createWorkRow, seedWorkDefaults, trashRepo } from '../db/repo'
+import { confirmTrash } from '../services/trash-guards.js'
+import { withTrashWrite, trashAction } from '../services/trash-sync.js'
 import { db } from '../db/database'
 import { autosave } from '../services/autosave'
 import { useUiStore } from './ui'
@@ -68,8 +70,19 @@ export const useShelfStore = defineStore('shelf', {
       await this.refresh()
     },
     async deleteWork(work) {
-      await softDeleteRow('works', work)
-      await this.refresh()
+      if (!work?.id || work.deletedAt) return false
+      const id = work.id
+      return trashAction(async () => {
+        const impact = await trashRepo.impact(id)
+        if (!await confirmTrash('删除作品', '确认将《' + impact.title + '》移入回收站？作品包含 ' +
+          impact.text + '。此前单独删除的内容仍会保留在回收站。', '删除这部作品')) return false
+        await withTrashWrite(id, 'works', () => {
+          if (useUiStore().view === 'work') throw new Error('请先关闭正在编辑的作品。')
+          return trashRepo.remove({ table: 'works', id, workId: id, name: impact.title, impact: impact.text })
+        })
+        await this.refresh()
+        return true
+      })
     }
   }
 })

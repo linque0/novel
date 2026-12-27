@@ -10,8 +10,9 @@ import OriginalSaveStatus from './OriginalSaveStatus.vue'
 import { useOriginalPanes } from '../composables/useOriginalPanes'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
+import { useEditorMode } from '../composables/useEditorMode.js'
 import { isLatentSkin, resolveSkin } from '../skins/registry'
-import { autosave, startAutosave } from '../services/autosave'
+import { autosave, startAutosave, SAVE_LABEL, panelSelectionGuard } from '../services/autosave'
 import { panelSetEntity } from '../services/panelwindows'
 import ChapterTree from './ChapterTree.vue'
 import OutlineSidebar from './OutlineSidebar.vue'
@@ -55,6 +56,7 @@ import { useGlazeDrawers } from '../composables/useGlazeDrawers'
 
 const work = useWorkStore()
 const ui = useUiStore()
+const { mode: editorMode, switchMode } = useEditorMode(ui, work)
 const { museumActive } = useGlazeMuseum()
 const shell = ref(null)
 const { narrow, drawer, modalDrawer, closeDrawer, toggleDrawer } = useGlazeDrawers(museumActive, shell)
@@ -76,7 +78,10 @@ const status = ref('loading') // loading | ready | error
 const errMsg = ref('')
 const original=computed(()=>ui.skin==='original'&&['chapter','outline','characters','lore','snippets'].includes(spec.value?.type))
 const {mode:owMode,drawer:owDrawer,modal:owModal,close:closeOriginalPane,toggle:toggleOriginalPane}=useOriginalPanes(original,shell,computed(()=>ui.sideWidth))
-watch(()=>[ui.focusMode,ui.readMode],()=>closeOriginalPane(false))
+watch(editorMode, () => {
+  closeOriginalPane(false)
+  closeDrawer(false)
+})
 
 const PANEL_TITLES = { chapter: '正文', outline: '大纲', characters: '人物', lore: '设定', snippets: '灵感', settings: '设置', 'ai-presets': '恍然梦预设', ai: '恍然梦', agent: '恍然梦创作台' }
 const ENTITY_SEL = {
@@ -90,23 +95,12 @@ const panelTitle = computed(() => {
   return ent ? `${label} · ${ent}` : label
 })
 
-const badgeClass = computed(() => (ui.autosave.saving ? 'saving' : ui.autosave.pending ? 'dirty' : ''))
-const badgeText = computed(() => {
-  if (ui.autosave.saving) return '保存中…'
-  if (ui.autosave.pending) return `${ui.autosave.pending} 处待保存`
-  return ui.autosave.lastSavedAt ? '已保存' : '自动保存就绪'
-})
+const badgeClass = computed(() => ({ saved: '', saving: 'saving' }[autosave.state] ?? 'dirty'))
+const badgeText = computed(() => autosave.state === 'saved' && !ui.autosave.lastSavedAt
+  ? '自动保存就绪' : SAVE_LABEL[autosave.state])
 
 function closePanel() {
   window.native?.panelCloseSelf()
-}
-async function flushAndClose() {
-  if(original.value){try{await autosave.flushAll();if(ui.autosave.pending||ui.autosave.error)return;closePanel()}catch(error){ui.autosave.error=String(error?.message||'保存失败')}return}
-  try {
-    await autosave.flushAll()
-  } finally {
-    closePanel()
-  }
 }
 
 /* 侧栏宽度拖拽（与主窗口同一 appconfig 记忆） */
@@ -174,21 +168,17 @@ async function boot() {
   if (s.type === 'lore' && s.entityId) ui.mubuSelectedId = s.entityId
   if (s.type === 'snippets') work.selSnippetId = s.entityId || work.liveSnippets[0]?.id || null
   status.value = 'ready'
+  if (s.type === 'ai') window.native?.panelReady?.()
   document.title = `空想书典 · ${work.work?.title || ''} · ${panelTitle.value}`
 }
 
-/* 实体锁跟随面板当前选中（章节/人物/灵感；大纲/设定为整模块锁无需迁移） */
-const SEL_OF = {
-  chapter: () => work.selChapterId,
-  characters: () => work.selCharacterId,
-  snippets: () => work.selSnippetId
+/* 章节由 App 的 chapterSaveGuard 负责，人物和灵感仅在取得锁后切换。 */
+for (const [type, field] of Object.entries({ characters: 'selCharacterId', snippets: 'selSnippetId' })) {
+  const guard = panelSelectionGuard(work, field, id => panelSetEntity(work, type, id))
+  watch(() => work[field], (id, previous) => {
+    if (status.value === 'ready' && spec.value?.type === type) return guard(id, previous)
+  }, { flush: 'sync' })
 }
-watch(
-  () => (spec.value && SEL_OF[spec.value.type] ? SEL_OF[spec.value.type]() : null),
-  (id) => {
-    if (id && spec.value) panelSetEntity(work, spec.value.type, id)
-  }
-)
 
 const AI_PANEL_TYPES = ['ai', 'agent', 'ai-presets']
 watch(
@@ -209,7 +199,7 @@ onBeforeUnmount(() => autosave.flushAll())
 </script>
 
 <template>
-  <div ref="shell" class="app-root panel-host" :class="['theme-' + ui.theme, { 'latent-studio': writingLayout, 'outline-strict': latentOutline, 'is-latent-ai-win': latentAiWindow, 'original-workspace':original, 'is-focus':(original || writingLayout) && ui.focusMode, 'is-reading':(original || writingLayout) && ui.readMode, 'glaze-museum': museumActive, 'glaze-drawer-open': modalDrawer }]" :data-glaze-light="museumActive ? ui.glazeLighting : undefined" :data-skin="resolveSkin(ui.skin, 'panel').id" :data-module="work.tab" :data-flow="(latentContent || latentAiWindow) ? 'on' : undefined" :data-ow-directory-overlay="original && owMode.directory || undefined" :data-ow-notes-overlay="original && owMode.notes || undefined" :data-ow-open="original ? owDrawer : undefined" :style="ui.rootStyle" style="height: 100vh; display: flex; flex-direction: column">
+  <div ref="shell" class="app-root panel-host" :class="['theme-' + ui.theme, { 'latent-studio': writingLayout, 'outline-strict': latentOutline, 'is-latent-ai-win': latentAiWindow, 'original-workspace':original, 'is-focus': spec?.type === 'chapter' && editorMode === 'focus', 'is-reading': spec?.type === 'chapter' && editorMode === 'read', 'glaze-museum': museumActive, 'glaze-drawer-open': modalDrawer }]" :data-glaze-light="museumActive ? ui.glazeLighting : undefined" :data-skin="resolveSkin(ui.skin, 'panel').id" :data-module="work.tab" :data-flow="(latentContent || latentAiWindow) ? 'on' : undefined" :data-ow-directory-overlay="original && owMode.directory || undefined" :data-ow-notes-overlay="original && owMode.notes || undefined" :data-ow-open="original ? owDrawer : undefined" :style="ui.rootStyle" style="height: 100vh; display: flex; flex-direction: column">
     <div v-if="museumActive" class="gm-cornice" aria-hidden="true"><span></span><i></i><span></span></div>
     <div v-if="status === 'error'" class="empty-shelf" style="padding-top: 18vh">
       <div class="big">面板无法打开</div>
@@ -234,7 +224,7 @@ onBeforeUnmount(() => autosave.flushAll())
             {{ badgeText }}
           </span>
           <div style="flex: 1"></div>
-          <NButton size="small" @click="flushAndClose">保存并关闭</NButton>
+          <NButton size="small" @click="closePanel">保存并关闭</NButton>
           <NButton size="small" quaternary @click="closePanel"><OIcon name="close" :size="13" /></NButton>
         </div>
         <div v-if="ui.skin === 'crimson' && spec.type !== 'ai'" class="crimson-panel-bar">
@@ -246,33 +236,33 @@ onBeforeUnmount(() => autosave.flushAll())
           <ShallowDreamPanel v-if="latentAiWindow" standalone @close="closePanel" />
           <AiAssistantPanel v-else-if="!nsPlugin" />
         </div>
-        <div v-if="museumActive && narrow && spec.type !== 'ai'" class="glaze-pane-toggles" :inert="modalDrawer || owModal || undefined">
+        <div v-if="museumActive && narrow && spec.type !== 'ai' && editorMode === 'edit'" class="glaze-pane-toggles" :inert="modalDrawer || owModal || undefined">
           <button type="button" class="glaze-directory-toggle" aria-controls="glaze-panel-directory" :aria-expanded="drawer === 'directory'" @click="ui.outlineSideOpen=true;toggleDrawer('directory',$event)">目录与资料</button>
           <button v-if="spec.type === 'chapter' && work.activeChapter" type="button" class="glaze-notes-toggle" aria-controls="glaze-panel-notes" :aria-expanded="drawer === 'notes'" @click="toggleDrawer('notes',$event)">批注与资料</button>
         </div>
-        <div v-if="original && !ui.readMode && !ui.focusMode" class="ow-modulebar" :inert="owModal || undefined"><button v-if="owMode.directory" aria-controls="glaze-panel-directory" :aria-expanded="owDrawer==='directory'" @click="toggleOriginalPane('directory',$event)">目录与资料</button><h1>{{panelTitle}}</h1><button v-if="owMode.notes && spec.type==='chapter'" aria-controls="glaze-panel-notes" :aria-expanded="owDrawer==='notes'" @click="toggleOriginalPane('notes',$event)">批注与资料</button></div>
+        <div v-if="original && editorMode === 'edit'" class="ow-modulebar" :inert="owModal || undefined"><button v-if="owMode.directory" aria-controls="glaze-panel-directory" :aria-expanded="owDrawer==='directory'" @click="toggleOriginalPane('directory',$event)">目录与资料</button><h1>{{panelTitle}}</h1><button v-if="owMode.notes && spec.type==='chapter'" aria-controls="glaze-panel-notes" :aria-expanded="owDrawer==='notes'" @click="toggleOriginalPane('notes',$event)">批注与资料</button></div>
         <div v-if="spec.type !== 'ai'" class="panel-body" :class="{ 'writing-layout-host': writingLayout }"><button v-if="owModal" type="button" class="ow-scrim" aria-label="关闭资料面板" tabindex="-1" @click="closeOriginalPane()"></button>
-          <WritingSidePanels v-if="writingLayout && !ui.focusMode && !ui.readMode" directory :notes="!!work.activeChapter"
+          <WritingSidePanels v-if="writingLayout && editorMode === 'edit'" directory :notes="!!work.activeChapter"
             directory-id="glaze-writing-directory" notes-id="glaze-panel-notes">
             <template #directory>
               <div class="side-panel" aria-label="章节栏">
-                <ChapterTree in-panel collapsible-panel @read="ui.readMode=true" @collapse="ui.setPref('sidePanelOpen', false)" />
+                <ChapterTree in-panel collapsible-panel @read="switchMode('read')" @collapse="ui.setPref('sidePanelOpen', false)" />
               </div>
             </template>
             <template #notes><RightPanel aria-label="批注与资料" /></template>
           </WritingSidePanels>
           <button v-if="modalDrawer" type="button" class="glaze-drawer-scrim" aria-label="关闭侧栏" tabindex="-1" @click="closeDrawer()"></button>
-          <div v-if="!writingLayout && ui.skin !== 'crimson' && !ownsWorkspace" id="glaze-panel-directory" v-show="original && owMode.directory || museumActive && narrow || (spec.type !== 'outline' || ui.outlineSideOpen) && (spec.type !== 'chapter' || (!ui.readMode && !ui.focusMode))" class="side-panel" :data-ow-pane="original ? 'directory' : undefined" :class="{ 'glaze-drawer-visible': drawer === 'directory' }" data-glaze-drawer="directory" :role="original && owMode.directory || museumActive && narrow ? 'dialog' : undefined" :aria-modal="owModal && owDrawer==='directory' || museumActive && narrow && drawer === 'directory' ? true : undefined" aria-label="目录与资料" :inert="original && owMode.directory && owDrawer!=='directory' || museumActive && narrow && drawer !== 'directory' || undefined" :style="{ width: ui.sideWidth + 'px', '--glaze-side-width': ui.sideWidth + 'px' }">
+          <div v-if="editorMode === 'edit' && !writingLayout && ui.skin !== 'crimson' && !ownsWorkspace" id="glaze-panel-directory" v-show="original && owMode.directory || museumActive && narrow || (spec.type !== 'outline' || ui.outlineSideOpen)" class="side-panel" :data-ow-pane="original ? 'directory' : undefined" :class="{ 'glaze-drawer-visible': drawer === 'directory' }" data-glaze-drawer="directory" :role="original && owMode.directory || museumActive && narrow ? 'dialog' : undefined" :aria-modal="owModal && owDrawer==='directory' || museumActive && narrow && drawer === 'directory' ? true : undefined" aria-label="目录与资料" :inert="original && owMode.directory && owDrawer!=='directory' || museumActive && narrow && drawer !== 'directory' || undefined" :style="{ width: ui.sideWidth + 'px', '--glaze-side-width': ui.sideWidth + 'px' }">
             <button v-if="original && owMode.directory" type="button" class="ow-pane-close" @click="closeOriginalPane()">关闭目录 ×</button>
             <button v-if="museumActive" type="button" class="glaze-drawer-close" aria-label="关闭目录与资料" @click="closeDrawer()">关闭 ×</button>
             <GlazeArtwork v-if="museumActive" compact />
-            <ChapterTree v-if="spec.type === 'chapter'" in-panel @read="ui.readMode=true" />
+            <ChapterTree v-if="spec.type === 'chapter'" in-panel @read="switchMode('read')" />
             <OutlineSidebar v-else-if="spec.type === 'outline'" />
             <CharacterList v-else-if="spec.type === 'characters'" />
             <MubuTree v-else-if="spec.type === 'lore'" />
             <SnippetList v-else-if="spec.type === 'snippets'" />
           </div>
-          <div v-if="!writingLayout && ui.skin !== 'crimson' && !ownsWorkspace" v-show="(spec.type !== 'outline' || ui.outlineSideOpen) && (spec.type !== 'chapter' || (!ui.readMode && !ui.focusMode))" class="side-resizer" title="拖拽调整侧栏宽度（双击恢复默认）" @mousedown="startSideResize" @dblclick="ui.setPref('sideWidth', 252)"></div>
+          <div v-if="!writingLayout && ui.skin !== 'crimson' && !ownsWorkspace" v-show="(spec.type !== 'outline' || ui.outlineSideOpen) && (spec.type !== 'chapter' || editorMode === 'edit')" class="side-resizer" title="拖拽调整侧栏宽度（双击恢复默认）" @mousedown="startSideResize" @dblclick="ui.setPref('sideWidth', 252)"></div>
           <button
             v-if="ui.skin !== 'crimson' && !latentOutline && spec.type === 'outline' && !ui.outlineSideOpen"
             class="ol-side-rail"
@@ -299,7 +289,7 @@ onBeforeUnmount(() => autosave.flushAll())
             <MubuView v-else-if="spec.type === 'lore'" />
             <SnippetCenter v-else-if="spec.type === 'snippets'" />
           </div>
-          <RightPanel v-if="!writingLayout && spec.type === 'chapter' && ui.skin !== 'crimson'" id="glaze-panel-notes" :data-ow-pane="original ? 'notes' : undefined" :original-drawer="original && owMode.notes" @original-close="closeOriginalPane()" :class="{ 'glaze-drawer-visible': drawer === 'notes' }" data-glaze-drawer="notes" :role="original && owMode.notes || museumActive && narrow ? 'dialog' : undefined" :aria-modal="owModal && owDrawer==='notes' || museumActive && narrow && drawer === 'notes' ? true : undefined" aria-label="批注与资料" :inert="original && owMode.notes && owDrawer!=='notes' || museumActive && narrow && drawer !== 'notes' || undefined" @glaze-close="closeDrawer()" />
+          <RightPanel v-if="editorMode === 'edit' && !writingLayout && spec.type === 'chapter' && ui.skin !== 'crimson'" id="glaze-panel-notes" :data-ow-pane="original ? 'notes' : undefined" :original-drawer="original && owMode.notes" @original-close="closeOriginalPane()" :class="{ 'glaze-drawer-visible': drawer === 'notes' }" data-glaze-drawer="notes" :role="original && owMode.notes || museumActive && narrow ? 'dialog' : undefined" :aria-modal="owModal && owDrawer==='notes' || museumActive && narrow && drawer === 'notes' ? true : undefined" aria-label="批注与资料" :inert="original && owMode.notes && owDrawer!=='notes' || museumActive && narrow && drawer !== 'notes' || undefined" @glaze-close="closeDrawer()" />
         </div>
         <DLinkPopover />
         <RevisionsModal />

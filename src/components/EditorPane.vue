@@ -11,6 +11,9 @@ import ChapterTitleField from './ChapterTitleField.vue'
 import WritingLayoutHandle from './writing-layout/WritingLayoutHandle.vue'
 import { useWritingPaperLayout } from './writing-layout/useWritingPaperLayout.js'
 import './writing-layout/writing-layout.css'
+import '../styles/editor-mode.css'
+import { useEditorEscape, useEditorMode } from '../composables/useEditorMode.js'
+import { canEditManuscript, finishReadingReturn, writingBookmarkFor } from '../services/editor-mode.js'
 import { isLatentSkin } from '../skins/registry'
 import '../styles/writing-paper.css'
 import '../styles/studio-writing.css'
@@ -30,6 +33,7 @@ import { useUiStore } from '../stores/ui'
 import { autosave } from '../services/autosave'
 import { db } from '../db/database.js'
 import { fmtNum } from '../services/wordcount'
+import { textToEditorHtml } from '../services/chapter-history.js'
 import { FontSize, MarkHighlight } from '../services/richtext'
 import { isImageExt } from '../services/fileio'
 import { DlLinkMark } from '../services/doublelinks'
@@ -52,7 +56,13 @@ import { collectProseMatchRanges } from '../services/chapter-search.js'
 
 const work = useWorkStore()
 const ui = useUiStore()
-/* 隐现（dsh）皮肤：标题区按插件版版式（大标题 + 拉丁章号副标题 + 朱线 + 字数目标行），设计里没有章序号轨 */
+const { mode, modeSave, switchMode } = useEditorMode(ui, work)
+const exitButton = ref(null)
+const headingCollapsed = ref(false)
+function toggleHeading() {
+  if (mode.value === 'edit' && !autosave.composing) headingCollapsed.value = !headingCollapsed.value
+}
+/* 隐现与插件共用章头排版。 */
 const latentSkin = computed(() => isLatentSkin(ui.skin))
 /* 写作头顶的拉丁章号：第 N 章 → CHAPTER ONE…；超过 20 章退回 CHAPTER {N}（只读展示，不可编辑） */
 const LATIN_ORDINALS = ['ONE','TWO','THREE','FOUR','FIVE','SIX','SEVEN','EIGHT','NINE','TEN','ELEVEN','TWELVE','THIRTEEN','FOURTEEN','FIFTEEN','SIXTEEN','SEVENTEEN','EIGHTEEN','NINETEEN','TWENTY']
@@ -150,6 +160,8 @@ async function bindWritingPosition(ed, chapter, position) {
 const handoffTokens=new Set(),handoffPending=ref(false)
 function prepareHandoff(e){if(e.detail?.pending)handoffTokens.add(e.detail.token);else handoffTokens.delete(e.detail?.token);handoffPending.value=handoffTokens.size>0}
 const chapterPopped = computed(() => !!work.activeChapter && isPopped(work, 'chapter', work.activeChapter.id))
+const compactHeading = computed(() => headingCollapsed.value && !!work.activeChapter &&
+  mode.value === 'edit' && !chapterPopped.value && ui.workbenchMode !== 'agent')
 const paperEnabled = computed(() => latentSkin.value && !ui.readMode && !ui.focusMode && !chapterPopped.value && !!work.activeChapter)
 const {
   editorWrap, paperFrame, actual: paperSize, minimum: paperMin, limits: paperLimits,
@@ -157,7 +169,9 @@ const {
   move: movePaper, end: endPaper, cancel: cancelPaper, nudge: nudgePaper, reset: resetPaper
 } = useWritingPaperLayout(ui, paperEnabled)
 let refreshGeneration=0,refreshingEditor=false,remoteRefreshNeeded=false
-watch([chapterPopped, () => ui.readMode, handoffPending], async ([popped, reading, handing], [wasPopped, wasReading]) => {
+const mayWrite = () => canEditManuscript(ui, chapterPopped.value, handoffPending.value, refreshingEditor)
+
+watch([chapterPopped, () => ui.readMode, handoffPending], async ([popped, , handing], [wasPopped]) => {
   if(wasPopped&&!popped)remoteRefreshNeeded=true
   if(popped||handing){refreshGeneration++;editor.value?.setEditable(false,false);return}
   if(remoteRefreshNeeded){
@@ -171,14 +185,20 @@ watch([chapterPopped, () => ui.readMode, handoffPending], async ([popped, readin
       // A remote writer owns the new content and history. Recreate before allowing local input.
       mountEditor()
       refreshingEditor=false
-      editor.value?.setEditable(!ui.readMode,false)
+      editor.value?.setEditable(mayWrite(), false)
     }catch(e){window.$msg?.error('同步最新正文失败，暂保持只读：'+e.message)}
     return
   }
   if(refreshingEditor)return
-  editor.value?.setEditable(!popped && !reading, false)
-  /* 退出阅读恢复编辑并回焦（选区由 ProseMirror state 保留） */
-  if (wasReading && !reading) editor.value?.commands.focus()
+  editor.value?.setEditable(mayWrite(), false)
+})
+
+watch(mode, async next => {
+  await nextTick()
+  if (next !== 'read' && editor.value && !editor.value.view.dom.isConnected) await nextFrame()
+  if (mode.value !== next || !editorWrap.value?.getClientRects().length) return
+  if (next === 'read') exitButton.value?.focus({ preventScroll: true })
+  else if (mayWrite() && editor.value?.isEditable) editor.value.view.focus()
 })
 
 /* 阅读模式：全书章序巨排号（依 treeData 平坦序补零） */
@@ -199,15 +219,6 @@ function toggleCrimsonBookmark() {
 async function popChapter() {
   if (!work.activeChapter) return
   await popOut(work, 'chapter', work.activeChapter.id, `${work.work?.title || ''} · ${work.activeChapter.title}`)
-}
-
-/* 阅读模式 Esc 两级：抽屉开着先关抽屉，否则退出阅读 */
-function onReadKey(e) {
-  if (!ui.readMode || e.key !== 'Escape' || e.defaultPrevented) return
-  if (document.querySelector('.n-modal')) return // 改名弹窗等自行处理
-  e.preventDefault()
-  if (readDrawer.value) readDrawer.value = false
-  else ui.readMode = false
 }
 
 let savedSelRange = null // 右键时刻的选区快照（浏览器/PM 可能在右键流程中塌缩选区）
@@ -267,11 +278,12 @@ function toEditorHtml(ch) {
   if (!ch) return ''
   if (ch.fmt === 'html') return ch.content || ''
   const text = ch.content || ''
+  if (ch.fmt === 'text') return textToEditorHtml(text)
   if (!text.trim()) return ''
   try {
     return marked.parse(text, { async: false, breaks: true })
   } catch {
-    return '<p>' + text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\n/g, '</p><p>') + '</p>'
+    return textToEditorHtml(text)
   }
 }
 
@@ -307,8 +319,9 @@ function mountEditor() {
   work.writingRestore = null
   editor.value = new Editor({
     content: toEditorHtml(ch),
+    parseOptions: { preserveWhitespace: ch.fmt === 'text' || ch.fmt === 'html' },
     extensions,
-    editable: !chapterPopped.value && !handoffPending.value && !ui.readMode,
+    editable: mayWrite(),
     editorProps: {
       handleDOMEvents: {
         // 超链接在系统默认浏览器打开，不劫持应用窗口
@@ -328,13 +341,15 @@ function mountEditor() {
           return true
         }
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-          if(ui.skin==='original'&&ui.workbenchMode!=='agent'){autosave.flushAll().then(()=>{if(ui.autosave.error||ui.autosave.pending)window.$msg?.error('仍有内容未保存，请重试保存');else window.$msg?.success('已保存')}).catch(e=>window.$msg?.error('保存失败：'+e.message))}else{autosave.flushAll();window.$msg?.success('已保存')}
+          e.preventDefault()
+          if (e.isComposing || _view.composing) window.$msg?.warning('请先完成输入法组字，再保存')
+          else void autosave.saveNow()
           return true
         }
         return false
       },
-      handlePaste: (_view, event) => handleImages(event.clipboardData?.files),
-      handleDrop: (_view, event) => handleImages(event.dataTransfer?.files)
+      handlePaste: (_view, event) => mayWrite() && handleImages(event.clipboardData?.files),
+      handleDrop: (_view, event) => mayWrite() && handleImages(event.dataTransfer?.files)
     },
     onUpdate: ({ editor: ed }) => {
       if (work.selChapterId === id && !chapterPopped.value && !handoffPending.value && !refreshingEditor) {
@@ -354,6 +369,24 @@ function mountEditor() {
     void syncChapterSearchAfterMount(searchingThisChapter ? ui.chapterSearch.matchIndex : 0, true)
   }
 }
+
+// 同章恢复不会触发切章 watcher。只在事务成功后替换文档，避免 onUpdate 把原格式回写成 HTML。
+work.$onAction(({ name, args, after }) => {
+  if (name !== 'rollbackChapter' || args[0] !== work.selChapterId) return
+  const chapter = work.activeChapter
+  const ed = editor.value
+  if (!ed?.isEditable || chapterPopped.value || handoffPending.value || refreshingEditor) {
+    throw new Error('当前编辑器只读，请返回正文编辑状态后再试')
+  }
+  after(() => {
+    if (ed !== editor.value || ed.isDestroyed || chapter !== work.activeChapter) return
+    savedSelRange = null
+    ed.commands.setContent(toEditorHtml(chapter), false, { preserveWhitespace: chapter.fmt !== 'md' })
+    writingSession?.edited()
+    if (chapterSearchActive.value) scheduleChapterSearchSync()
+    window.dispatchEvent(new Event('writing-document-changed'))
+  })
+})
 
 /* ---------- 正文检索无侵入双层高亮与章内跳转 ---------- */
 watch([editor, () => shallow.highlight], ([ed, anchor]) => {
@@ -447,18 +480,12 @@ function closeEditorSearch() {
   ui.clearChapterSearch()
   clearChapterHighlights()
 }
+useEditorEscape({ editorWrap, mode, switchMode, drawer: readDrawer, search: chapterSearchActive, closeSearch: closeEditorSearch })
 function onSearchNavKey(e) {
-  if (!chapterSearchActive.value || e.defaultPrevented) return
+  if (!chapterSearchActive.value || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
   if (e.key === 'F3') {
     e.preventDefault()
     stepChapterSearch(e.shiftKey ? -1 : 1)
-    return
-  }
-  if (e.key === 'Escape') {
-    const t = e.target
-    if (t?.closest?.('.ct-search, .n-modal')) return
-    e.preventDefault()
-    closeEditorSearch()
   }
 }
 watch(
@@ -476,6 +503,7 @@ watch(
 watch(
   () => work.selChapterId,
   () => {
+    finishReadingReturn(ui, work)
     autosave.flushAll()
     if (readDrawer.value) readDrawer.value = false // 抽屉内切章即收起
     mountEditor()
@@ -483,7 +511,6 @@ watch(
 )
 onMounted(() => {
   mountEditor()
-  window.addEventListener('keydown', onReadKey)
   window.addEventListener('keydown', onSearchNavKey)
   window.addEventListener('chapter-edit-handoff',prepareHandoff)
 })
@@ -496,7 +523,6 @@ onBeforeUnmount(() => {
   setActiveEditor(null)
   editor.value?.destroy()
   editor.value = null
-  window.removeEventListener('keydown', onReadKey)
   window.removeEventListener('keydown', onSearchNavKey)
   window.removeEventListener('chapter-edit-handoff',prepareHandoff)
 })
@@ -504,11 +530,20 @@ onBeforeUnmount(() => {
 // Reading mode moves the same editor into a different scroll host, without replacing its state.
 watch([() => ui.readMode, () => ui.skin], async ([reading], [wasReading]) => {
   const position = wasReading ? readingBookmark : writingSession?.snapshot()
-  if (reading && !wasReading) readingBookmark=position
+  if (reading && !wasReading) {
+    readingBookmark = { ...position, workId: work.work?.id, searchNonce: ui.chapterSearch.nonce }
+  } else if (!reading && wasReading) {
+    readDrawer.value = false
+    if (position?.workId === work.work?.id && ui.chapterSearch.nonce !== position.searchNonce) closeEditorSearch()
+  }
   detachWritingPosition()
   await nextTick()
+  if (ui.readMode !== reading) return
   if (editor.value && work.activeChapter) {
-    bindWritingPosition(editor.value,work.activeChapter,!reading && position?.chapterId===work.selChapterId ? position : null)
+    const restore = reading ? null : writingBookmarkFor(work, position)
+    // 同一轮切章可能已挂载新编辑器，替换它的临时位置监听。
+    detachWritingPosition()
+    bindWritingPosition(editor.value, work.activeChapter, restore)
   }
   if (!reading) readingBookmark=null
 })
@@ -530,6 +565,7 @@ function openHistory() {
 }
 
 /* ---------- 正文字数目标底栏（每章目标；appconfig wordgoal:<workId> 持久化，即时保存） ---------- */
+const goalAction = computed(() => work.wordGoal > 0 ? '修改每章字数目标' : '设定每章字数目标')
 const goalShow = ref(false)
 const goalInput = ref(null)
 /** 进度条填充宽度（显示层钳制 0–100；百分比文字不钳制，可显示 108% 超额） */
@@ -557,10 +593,20 @@ async function clearGoal() {
   <!-- 旧皮肤沿用原有模块助手入口。 -->
   <TaskLauncher v-if="ui.experimentalAiEnabled && !ui.isStudioSkin && !ui.readMode && !latentSkin" module="chapters" />
   <div ref="editorWrap" class="editor-wrap" :data-paper-adjustable="paperEnabled || undefined" :style="paperWrapStyle"
-    :data-writing-paper="ui.writingPaperStyle" :data-paper-skin="ui.skin" :data-paper-theme="ui.theme" :data-paper-quiet="ui.readMode || ui.focusMode" :class="{ 'read-mode': ui.readMode, 'rail-collapsed': ui.skin === 'crimson' && railCollapsed }">
-    <div class="editor-head" v-if="work.activeChapter && !ui.readMode && !ui.isStudioSkin">
-      <!-- 隐现皮肤：标题区按插件版版式——大标题 + 拉丁章号副标题 + 朱线 + 字数目标行；
-           状态下拉与历史收进工具栏「更多功能」弹层（见下方 #more-end）。旧皮肤保持原有横排。 -->
+    :data-writing-paper="ui.writingPaperStyle" :data-paper-skin="ui.skin" :data-paper-theme="ui.theme" :data-paper-quiet="mode !== 'edit'"
+    :data-editor-mode="mode" :class="{ 'read-mode': ui.readMode, 'is-compact-heading': compactHeading, 'rail-collapsed': ui.skin === 'crimson' && railCollapsed }">
+    <div v-if="mode !== 'edit'" class="ed-mode-bar" role="group" aria-label="正文模式">
+      <strong>{{ ui.readMode ? '阅读模式' : '沉浸写作' }}</strong>
+      <span class="ed-compact-title" :title="work.activeChapter?.title">{{ work.activeChapter?.title }}</span>
+      <span v-if="mode === 'focus'" class="ed-mode-save" role="status" :data-save-state="modeSave.state" :title="modeSave.title">{{ modeSave.label }}</span>
+      <button v-if="ui.readMode && work.activeChapter" type="button" :aria-expanded="readDrawer" @click="readDrawer = true">目录</button>
+      <button ref="exitButton" type="button" data-act="exit-editor-mode" aria-keyshortcuts="Escape"
+        :aria-label="ui.readMode ? '退出阅读' : '退出沉浸'" @click="switchMode('edit')">
+        {{ ui.readMode ? '退出阅读' : '退出沉浸' }}<kbd>Esc</kbd>
+      </button>
+    </div>
+    <div class="editor-head" v-if="work.activeChapter && mode === 'edit' && !compactHeading && !ui.isStudioSkin">
+      <!-- 展开时保留章题、英文章号、朱线与独立字数行。 -->
       <div v-if="latentSkin" class="ed-head-latent">
         <div class="ed-head-main">
           <ChapterTitleField
@@ -579,7 +625,8 @@ async function clearGoal() {
             <span class="goal-track" aria-hidden="true"><i :style="{ width: goalFill }"></i></span>
             <NPopover :show="goalShow" trigger="click" :show-arrow="false" placement="bottom-start" @update:show="toggleGoal">
               <template #trigger>
-                <button class="goal-text" type="button" :title="work.wordGoal > 0 ? '修改每章字数目标' : '设定每章字数目标'">{{ headWords }}</button>
+                <button class="goal-text" type="button" :aria-expanded="goalShow" :aria-label="headWords + '，' + goalAction"
+                  :title="goalAction">{{ headWords }}</button>
               </template>
               <div class="wg-goal-pop">
                 <div class="wg-goal-title">每章字数目标</div>
@@ -629,7 +676,7 @@ async function clearGoal() {
     </div>
     <template v-if="!work.activeChapter">
       <div v-if="ui.skin==='crimson' && !ui.readMode" class="crimson-editor-stage">
-        <CrimsonChapterRail v-model:collapsed="railCollapsed" @bookmark="toggleCrimsonBookmark" @read="ui.readMode = true" @window="popChapter" @search="ui.searchOpen = true" @history="openHistory" />
+        <CrimsonChapterRail v-model:collapsed="railCollapsed" @bookmark="toggleCrimsonBookmark" @read="switchMode('read')" @window="popChapter" @search="ui.searchOpen = true" @history="openHistory" />
         <section class="crimson-book"><div class="crimson-page writing-paper-surface"><div class="empty-shelf" style="padding-top:140px"><div class="big">笔落惊风雨</div><p>选择或新建一个卷，点击目录下方「＋」开始写作。</p></div></div></section>
       </div>
       <div v-else class="empty-shelf" style="padding-top: 140px">
@@ -641,11 +688,12 @@ async function clearGoal() {
       <!-- 赤月戏：章节目录收纳写作入口，稿本直接使用工作区高度。 -->
       <template v-if="ui.skin === 'crimson' && !ui.readMode">
         <div v-show="!chapterPopped" class="crimson-editor-stage">
-          <CrimsonChapterRail v-model:collapsed="railCollapsed" @bookmark="toggleCrimsonBookmark" @read="ui.readMode = true" @window="popChapter" @search="ui.searchOpen = true" @history="openHistory" />
+          <CrimsonChapterRail v-show="!ui.focusMode" v-model:collapsed="railCollapsed" @bookmark="toggleCrimsonBookmark" @read="switchMode('read')" @window="popChapter" @search="ui.searchOpen = true" @history="openHistory" />
           <section class="crimson-book">
             <div class="crimson-page writing-paper-surface" @mousedown.capture="onMouseDownCapture" @contextmenu.capture="onContextMenu">
-              <div class="crimson-type-tools">
-                <EditorToolbar v-show="!chapterPopped" compact paper-controls :key="work.selChapterId" :editor="editor">
+              <div v-show="!ui.focusMode" class="crimson-type-tools">
+                <EditorToolbar v-show="!chapterPopped" compact paper-controls :key="work.selChapterId" :editor="editor"
+                  :compact-heading="compactHeading" @toggle-heading="toggleHeading">
                   <template #paper><WritingPaperPicker /></template>
                   <template #bar-end>
                     <div class="editor-bar-status">
@@ -656,7 +704,7 @@ async function clearGoal() {
                   </template>
                 </EditorToolbar>
               </div>
-              <div class="crimson-page-head">
+              <div v-if="!compactHeading && !ui.focusMode" class="crimson-page-head">
                 <small class="crimson-page-eyebrow">{{ work.work?.title || '作品' }} / {{ crimsonVolume }}</small>
                 <svg class="crimson-ornament" viewBox="0 0 120 12" aria-hidden="true"><path d="M2 6h44M74 6h44M60 1l5 5-5 5-5-5z" /></svg>
                 <ChapterTitleField :key="work.activeChapter.id" class="crimson-chapter-title" :value="work.activeChapter.title" :chapter-id="work.activeChapter.id" :work-id="work.work.id" :layout-key="[ui.skin,ui.editorFont,ui.editorLatin,ui.fontSize].join(':')" :readonly="chapterPopped" @commit="onTitle" />
@@ -665,7 +713,7 @@ async function clearGoal() {
               <div id="crimson-writing-editor" style="display:contents"></div>
               <div class="crimson-folio">{{ chapterNo }}</div>
             </div>
-            <aside class="crimson-margin writing-paper-surface">
+            <aside v-show="!ui.focusMode" class="crimson-margin writing-paper-surface">
               <div class="crimson-margin-head">
                 <div class="crimson-section-head"><h2>页边留白</h2><span>壹</span></div>
               </div>
@@ -677,7 +725,8 @@ async function clearGoal() {
         </div>
       </template>
       <template v-else>
-        <EditorToolbar v-show="!chapterPopped && !ui.readMode" paper-controls :bookmark-control="ui.skin!=='gravity'&&ui.skin!=='glaze'" :key="work.selChapterId" :editor="editor">
+        <EditorToolbar v-show="!chapterPopped && mode === 'edit'" paper-controls :bookmark-control="ui.skin!=='gravity'&&ui.skin!=='glaze'" :key="work.selChapterId" :editor="editor"
+          :compact-heading="compactHeading" @toggle-heading="toggleHeading">
           <template #paper><WritingPaperPicker /></template>
           <!-- 编辑皮肤：状态 / 字数 / 历史 归到顶栏右端（原版仍是自己的 .editor-head 一行） -->
           <template v-if="ui.isStudioSkin" #bar-end>
@@ -693,7 +742,6 @@ async function clearGoal() {
             <div class="editor-bar-status" @click.stop @mousedown.stop>
               <NSelect size="tiny" :value="work.activeChapter.status" :options="STATUS_OPTS" :disabled="chapterPopped" placeholder="章节状态" style="width:84px" @click.stop @mousedown.stop @update:value="v => work.setChapterStatus(work.activeChapter.id, v)" />
               <NButton size="tiny" quaternary @click.stop="openHistory" @mousedown.stop>历史</NButton>
-              <NButton v-if="!ui.focusMode" size="tiny" quaternary @click.stop="ui.focusMode = true">沉浸写作</NButton>
             </div>
           </template>
         </EditorToolbar>
@@ -707,13 +755,13 @@ async function clearGoal() {
           <span class="ed-search-nav">
             <button type="button" class="ed-search-btn" :disabled="searchMatchTotal <= 1" title="上一处 (Shift+F3)" aria-label="上一处" @click="stepChapterSearch(-1)">↑</button>
             <button type="button" class="ed-search-btn" :disabled="searchMatchTotal <= 1" title="下一处 (F3)" aria-label="下一处" @click="stepChapterSearch(1)">↓</button>
-            <button type="button" class="ed-search-btn ed-search-close" title="关闭章内高亮 (Esc)" aria-label="关闭章内高亮" @click="closeEditorSearch">×</button>
+            <button type="button" class="ed-search-btn ed-search-close" :title="mode === 'edit' ? '关闭章内高亮 (Esc)' : '关闭章内高亮'" aria-label="关闭章内高亮" @click="closeEditorSearch">×</button>
           </span>
         </div>
         <div ref="paperFrame" v-show="!chapterPopped" class="writing-paper-frame" :data-custom-height="paperFrameStyle ? true : undefined" :style="paperFrameStyle">
         <div class="rich-host paper-texture writing-paper-surface" @mousedown.capture="onMouseDownCapture" @contextmenu.capture="onContextMenu">
           <div class="ed-read-col">
-            <header v-if="ui.isStudioSkin && !ui.readMode" class="gravity-manuscript-head">
+            <header v-if="ui.isStudioSkin && mode === 'edit' && !compactHeading" class="gravity-manuscript-head">
               <div class="gravity-manuscript-location"><span>{{ work.liveVolumes.find(v => v.id === work.activeChapter.volumeId)?.title || '未分卷' }}</span><b>{{ chapterNo }}</b></div>
               <div class="editor-head">
                 <ChapterTitleField :key="work.activeChapter.id" class="title-input" :value="work.activeChapter.title" :chapter-id="work.activeChapter.id" :work-id="work.work.id" :layout-key="[ui.skin,ui.editorFont,ui.editorLatin,ui.fontSize].join(':')" :readonly="chapterPopped" @commit="onTitle" />
@@ -749,7 +797,7 @@ async function clearGoal() {
       <!-- 正文字数目标底栏（v1.0.27）：本章字数 / 进度条 / 目标对照；点击右侧设定每章目标，即时持久化。
            隐现的字数目标已在章头 .ed-goal 里，底栏不再出现。 -->
       <Teleport defer :to="ui.skin === 'crimson' && !ui.readMode ? '#crimson-margin-foot' : '#app'" :disabled="ui.skin !== 'crimson' || ui.readMode">
-        <div v-if="work.activeChapter && !ui.readMode && !latentSkin" class="editor-foot">
+        <div v-if="work.activeChapter && mode === 'edit' && !latentSkin" class="editor-foot">
         <span class="wg-num">本章 <b>{{ fmtNum(work.activeChapter.wordCount || 0) }}</b> 字</span>
         <div class="wg-track" :class="{ done: work.goalProgress.done }" aria-hidden="true">
           <div class="wg-fill" :style="{ width: goalFill }"></div>
@@ -792,9 +840,9 @@ async function clearGoal() {
         <OIcon name="caret-right" :size="13" />
       </button>
       <div v-if="ui.readMode && !chapterPopped" class="ed-read-count">{{ work.activeChapter.wordCount || 0 }} 字</div>
-      <NDrawer :class="museumPopoverClass" :data-glaze-light="museumLight" v-if="ui.readMode" v-model:show="readDrawer" placement="left" :width="300" :close-on-esc="false">
+      <NDrawer class="ed-read-drawer" :class="museumPopoverClass" :data-glaze-light="museumLight" v-if="ui.readMode" v-model:show="readDrawer" placement="left" :width="300" :close-on-esc="false">
         <NDrawerContent title="目录" closable :native-scrollbar="false" body-content-style="padding: 6px 10px 10px;">
-          <ChapterTree navigation-only />
+          <ChapterTree navigation-only @navigate="readDrawer = false" />
         </NDrawerContent>
       </NDrawer>
     </template>

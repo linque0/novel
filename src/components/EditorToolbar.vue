@@ -4,19 +4,20 @@ const { originalOverlayClass }=useOriginalAppearance()
 import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 const { museumPopoverClass, museumLight } = useGlazeMuseum()
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { NButton, NSelect, NPopover, NColorPicker } from 'naive-ui'
+import { NButton, NSelect, NPopover, NColorPicker, NDropdown } from 'naive-ui'
+import { useEditorMode } from '../composables/useEditorMode.js'
+import WritingFormatButtons from './writing-layout/WritingFormatButtons.vue'
+import { foldWritingFormats } from './writing-layout/layout.mjs'
 import OIcon from './OIcon.vue'
 import { useUiStore } from '../stores/ui'
 import { useWorkStore } from '../stores/work'
 import { useAiStore } from '../stores/ai'
 import { isLatentSkin } from '../skins/registry'
 
-const props = defineProps({ editor: { type: Object, required: true }, compact: { type: Boolean, default: false },paperControls:{type:Boolean,default:false},bookmarkControl:{type:Boolean,default:true} })
+const props = defineProps({ editor: { type: Object, required: true }, compact: Boolean, compactHeading: Boolean, paperControls: Boolean, bookmarkControl: Boolean })
+const emit = defineEmits(['toggle-heading'])
 const ui=useUiStore()
-/* 隐现皮肤用插件版工具栏布局：主行只放 撤销/重做 │ B I U S │ 正文 H1-H3 │ 更多功能 ⌄ │ 发给恍然梦，
- * 字号/颜色/底色/链接/对齐/列表/引用/清除都只在右键快捷栏（EditorContextMenu）出现，弹层不重复一遍；
- * 弹层只留右键够不着、或需要多展开一级才有替代的条目：书签、阅读模式、导入/导出正文、章节状态。
- * 四套旧皮肤保持桌面原有平铺结构不动。 */
+/* 隐现按实际稿宽收放格式命令，其他皮肤保留各自的工具栏。 */
 const latent = computed(() => isLatentSkin(ui.skin))
 /* 原版与赤月戏：窄栏弹层同样按右键去重（对齐/列表/引用/清除已在右键）；引力、琉光已弃用，不改。 */
 const slimMore = computed(() => ui.skin === 'original' || ui.skin === 'crimson')
@@ -90,12 +91,14 @@ function toggleBm() {
   window.$msg?.success(added ? '已加入书签' : '已移除书签')
 }
 
-/* 阅读模式入口（隐现「更多功能」内）。与 Workbench 齿轮菜单写同一个 ui.readMode，
- * 不新增第二套状态：两条入口进的是同一个只读视图。 */
-function enterReading() {
-  if (!work.activeChapter) return
-  ui.readMode = true
+const { mode, modeSave, switchMode, canEnterMode } = useEditorMode(ui, work)
+const modeOptions = [
+  { label: '阅读模式', key: 'read' },
+  { label: '沉浸写作', key: 'focus' }
+]
+function chooseMode(next) {
   moreShow.value = false
+  switchMode(next)
 }
 
 /* 正文导入 / 导出：弹层只负责开对话框，具体流程仍走 ui.importOpen / ui.exportOpen
@@ -164,28 +167,33 @@ const isActive = (name, attrs) => {
   void tick.value
   return props.editor.isActive(name, attrs)
 }
+const foldFormats = computed(() => latent.value && foldWritingFormats(toolbarWidth.value, ui.uiFontScale))
+function finishFormat(event) {
+  if (!event.target.closest('button')) return
+  moreShow.value = false
+  refocus()
+}
 </script>
 
 <template>
-  <div ref="toolbar" class="editor-toolbar" :class="{compact:isCompact,'has-paper-controls':paperControls}" @click="refocus">
+  <div ref="toolbar" class="editor-toolbar" :class="{ compact: isCompact, 'has-paper-controls': paperControls, 'is-narrow': toolbarWidth < 560 }" @click="refocus">
+    <div v-if="mode === 'edit' && ui.workbenchMode !== 'agent'" class="ed-mode-controls" @click.stop>
+      <NDropdown trigger="click" :options="modeOptions" @select="chooseMode">
+        <button type="button" class="tb ed-mode-picker" :disabled="!canEnterMode" data-act="editor-mode"
+          aria-label="编辑模式，切换正文模式" aria-haspopup="menu" title="切换正文模式">编辑 ⌄</button>
+      </NDropdown>
+      <template v-if="compactHeading">
+        <b class="ed-compact-title" :title="work.activeChapter.title">{{ work.activeChapter.title || '未命名章节' }}</b>
+        <span class="ed-mode-save" role="status" :data-save-state="modeSave.state" :title="modeSave.title">{{ modeSave.label }}</span>
+      </template>
+      <button type="button" class="tb ed-heading-toggle" data-act="toggle-heading" :aria-expanded="!compactHeading"
+        @click="emit('toggle-heading')">{{ compactHeading ? '展开章头' : '收起章头' }}</button>
+    </div>
     <button class="tb" data-act="undo" title="撤销" @click="chain().undo().run()">↶</button>
     <button class="tb" data-act="redo" title="重做" @click="chain().redo().run()">↷</button>
     <span class="tb-sep" />
 
-    <button class="tb" data-act="bold" :class="{ on: isActive('bold') }" title="加粗" @click="chain().toggleBold().run()"><b>B</b></button>
-    <button class="tb" data-act="italic" :class="{ on: isActive('italic') }" title="斜体" @click="chain().toggleItalic().run()"><i>I</i></button>
-    <button class="tb" data-act="underline" :class="{ on: isActive('underline') }" title="下划线" @click="chain().toggleUnderline().run()"><u>U</u></button>
-    <button class="tb" data-act="strike" :class="{ on: isActive('strike') }" title="删除线" @click="chain().toggleStrike().run()"><s>S</s></button>
-    <span class="tb-sep" />
-
-    <!-- 隐现皮肤下正文/H1-H3 始终可见（插件版设计），旧皮肤保持原有的窄栏折叠行为 -->
-    <template v-if="!isCompact || latent">
-      <button class="tb" data-act="paragraph" :class="{ on: isActive('paragraph') }" title="正文" @click="chain().setParagraph().run()">正文</button>
-      <button class="tb" data-act="h1" :class="{ on: isActive('heading', { level: 1 }) }" title="标题一" @click="chain().toggleHeading({ level: 1 }).run()">H1</button>
-      <button class="tb" data-act="h2" :class="{ on: isActive('heading', { level: 2 }) }" title="标题二" @click="chain().toggleHeading({ level: 2 }).run()">H2</button>
-      <button class="tb" data-act="h3" :class="{ on: isActive('heading', { level: 3 }) }" title="标题三" @click="chain().toggleHeading({ level: 3 }).run()">H3</button>
-      <span class="tb-sep" />
-    </template>
+    <WritingFormatButtons v-if="!foldFormats" :chain="chain" :is-active="isActive" :headings="!isCompact || latent" />
 
     <!-- 正文字号（从设置页移至正文工具栏主行：紧凑徽标 + 点击弹出「− / 滑杆 / ＋」精调浮层） -->
     <NPopover
@@ -302,14 +310,16 @@ const isActive = (name, attrs) => {
     </NPopover>
     </template>
 
-    <!-- 隐现皮肤唯一的「更多功能」：格式类条目（字号/颜色/底色/链接/对齐/列表/引用/清除）与右键快捷栏
-         完全重合，已按插件版口径整块删除；这里只留右键够不着、或右键没有的书签、阅读模式、
-         导入导出与章节状态。纸面模式在隐现下不提供，弹层里也不放 #paper。 -->
+    <!-- 隐现：窄栏和紧凑章头的格式命令随「更多功能」展开。 -->
     <NPopover v-if="latent" :class="[museumPopoverClass,originalOverlayClass]" :data-glaze-light="museumLight" trigger="click" :show-arrow="false" placement="bottom-start" :show="moreShow" @update:show="(v) => (moreShow = v)">
       <template #trigger>
-        <button class="tb" data-act="more-features" title="更多功能：书签、阅读模式、导入与导出正文、章节状态与历史">更多功能 ⌄</button>
+        <button type="button" class="tb" data-act="more-features" :aria-expanded="moreShow"
+          :title="foldFormats ? '更多功能：文字与段落格式、书签、导入导出及章节管理' : '更多功能：书签、阅读模式、导入与导出正文、章节状态与历史'">更多功能 ⌄</button>
       </template>
       <div class="tb-more tb-more-features">
+        <div v-if="foldFormats" class="tb-writing-formats" role="group" aria-label="文字与段落格式" @click="finishFormat">
+          <WritingFormatButtons :chain="chain" :is-active="isActive" headings in-menu />
+        </div>
         <button
           v-if="bookmarkControl"
           class="tb"
@@ -319,9 +329,8 @@ const isActive = (name, attrs) => {
           :title="bmOn ? '移除书签' : '收藏本书签'"
           @click="toggleBm"
         ><OIcon :name="bmOn ? 'star-filled' : 'star'" :size="14" /><span>{{ bmOn ? '移除书签' : '收藏书签' }}</span></button>
-        <!-- 阅读模式：工具栏在阅读态整体隐藏（EditorPane 的 v-show），所以这里只作为「进入」入口；
-             退出走 Esc 与齿轮菜单的「退出阅读」，不在弹层里重复一份够不着的按钮。 -->
-        <button class="tb tb-read" data-act="reading-mode" title="阅读模式：隐藏工具栏与侧栏，限宽只读" @click="enterReading"><OIcon name="books" :size="14" /><span>阅读模式</span></button>
+        <button type="button" class="tb tb-read" data-act="reading-mode" title="阅读模式：隐藏工具栏与侧栏，限宽只读" @click.stop="chooseMode('read')"><OIcon name="books" :size="14" /><span>阅读模式</span></button>
+        <button type="button" class="tb" data-act="focus-mode" @click.stop="chooseMode('focus')">沉浸写作</button>
         <span class="tb-sep" />
         <button class="tb" data-act="import" title="导入正文：txt / md / docx / pdf / epub / 图片，可分章导入" @click="openImport"><OIcon name="upload" :size="14" /><span>导入正文…</span></button>
         <button class="tb" data-act="export" title="导出正文：TXT / Markdown / Word，可按章节勾选" @click="openExport"><OIcon name="download" :size="14" /><span>导出正文…</span></button>

@@ -1,15 +1,15 @@
-<!-- 正文导出对话框：按卷/章勾选范围，支持 TXT / Markdown / Word(.docx) 三种格式，
-     并在超出大批量阈值时分流为「单文件合并」「ZIP 分章打包」或「逐章分批写入同目录」。 -->
+<!-- 正文导出与设置窗口共用选章、命名、预览与写入结果。 -->
 <script setup>
-import { computed, ref, watch } from 'vue'
-import { NModal, NButton, NCheckbox, NInputNumber, useMessage } from 'naive-ui'
+import { computed, watch } from 'vue'
+import { NModal, NButton, NCheckbox, useMessage } from 'naive-ui'
 import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 import { useOriginalAppearance } from '../composables/useOriginalAppearance.js'
-import { collectExportChapters } from '../db/repo'
+import { useChapterExport } from '../composables/useChapterExport.js'
 import { isLatentSkin } from '../skins/registry'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
-import { exportBookWithFilter, exportChapterRowsSequential, exportRowsAsZip, exportSingleChapter } from '../services/exporter'
+import { EXPORT_FORMATS, EXPORT_MODES } from '../services/export-plan.js'
+import ExportPreview from './ExportPreview.vue'
 import OIcon from './OIcon.vue'
 
 const work = useWorkStore()
@@ -19,136 +19,24 @@ const { museumPopoverClass, museumLight } = useGlazeMuseum()
 const { originalOverlayClass } = useOriginalAppearance()
 const latent = computed(() => isLatentSkin(ui.skin))
 
-const fmt = ref('txt')
-const picked = ref(new Set())
-const busy = ref(false)
-const zip = ref(false)
-const merge = ref(false)
-const threshold = ref(30) // 大批量阈值（用户可改，存 appconfig）
-const formats = [
-  { k: 'txt', label: 'TXT 纯文本' },
-  { k: 'md', label: 'Markdown' },
-  { k: 'docx', label: 'Word' }
-]
+const {
+  format, mode, picked, rows, groups, allOn, plan, busy, report, canStop, stopping, exportLabel,
+  toggleAll, groupOn, groupPartial, toggleChapters, reset, stop, run
+} = useChapterExport(() => work.work, () => work.volumes, () => work.chapters)
 
-const live = computed(() => work.chapters.filter((c) => !c.deletedAt))
-const groups = computed(() => {
-  const vols = work.volumes.filter((v) => !v.deletedAt).sort((a, b) => a.sortOrder - b.sortOrder)
-  const out = []
-  const used = new Set()
-  for (const v of vols) {
-    const chs = live.value.filter((c) => c.volumeId === v.id).sort((a, b) => a.sortOrder - b.sortOrder)
-    if (chs.length || vols.length > 1) out.push({ id: v.id, label: v.title || '未命名卷', chapters: chs })
-    for (const c of chs) used.add(c.id)
-  }
-  const loose = live.value.filter((c) => !used.has(c.id) && !vols.some((v) => v.id === c.volumeId))
-  if (loose.length) out.push({ id: '__loose__', label: '未分卷章节', chapters: loose.sort((a, b) => a.sortOrder - b.sortOrder) })
-  return out
-})
-const allIds = computed(() => groups.value.flatMap((g) => g.chapters.map((c) => c.id)))
-const allOn = computed(() => allIds.value.length > 0 && allIds.value.every((id) => picked.value.has(id)))
-const pickedRows = computed(() => collectExportChapters(work.volumes, work.chapters, picked.value))
-/* 大批量：仅按选中章节数是否超过阈值判定（整卷/全选本身不强制，
-   例如全书只有 8 章时全选仍走逐章分批导出） */
-const isBulk = computed(() => pickedRows.value.length > threshold.value)
-const exportLabel = computed(() => {
-  const count = pickedRows.value.length
-  if (!count) return '导出正文'
-  if (zip.value) return `打包导出 ${count} 章`
-  if (isBulk.value) return merge.value ? `合并导出 ${count} 章` : '选择导出方式…'
-  if (count === 1) return `导出「${(pickedRows.value[0].ch.title || '未命名章节').slice(0, 10)}」`
-  return `逐章导出 ${count} 章`
-})
-
-watch(
-  () => ui.exportOpen,
-  (open) => {
-    if (open) {
-      picked.value = new Set(allIds.value)
-      fmt.value = 'txt'
-      zip.value = false
-      merge.value = false
-      loadThreshold()
-    }
-  }
-)
-async function loadThreshold() {
-  try {
-    const { db } = window.__ns
-    const row = await db.appconfig.get('exportBatchThreshold')
-    threshold.value = Number(row?.value) || 30
-  } catch {}
-}
-async function saveThreshold(v) {
-  threshold.value = v || 30
-  try {
-    const { db } = window.__ns
-    await db.appconfig.put({ key: 'exportBatchThreshold', value: threshold.value })
-  } catch {}
-}
-
-function toggleAll() {
-  picked.value = new Set(allOn.value ? [] : allIds.value)
-  merge.value = false
-}
-function groupOn(g) {
-  return g.chapters.length > 0 && g.chapters.every((c) => picked.value.has(c.id))
-}
-function toggleGroup(g) {
-  const checked = !groupOn(g)
-  for (const { id } of g.chapters) {
-    if (checked) picked.value.add(id)
-    else picked.value.delete(id)
-  }
-  merge.value = false
-}
-function toggleCh(id, on) {
-  if (on) picked.value.add(id)
-  else picked.value.delete(id)
-  merge.value = false
-}
-function toggleZip() {
-  zip.value = !zip.value
-  merge.value = false
-}
-function chooseMerge() {
-  zip.value = false
-  merge.value = true
-}
+watch(() => ui.exportOpen, (open) => {
+  if (open) reset()
+}, { immediate: true })
 
 async function doExport() {
-  const rows = pickedRows.value
-  if (busy.value || !work.work || !rows.length) return
-  if (isBulk.value && !merge.value && !zip.value) {
-    msg.warning('请选择「合并为单个文件」或开启「ZIP 打包」')
-    return
-  }
-  busy.value = true
-  let completed = false
   try {
-    if (zip.value) {
-      const r = await exportRowsAsZip(work.work, rows, fmt.value)
-      completed = !r?.canceled
-      if (completed) msg.success(`已导出 ZIP 压缩包（${rows.length} 章 · ${fmt.value.toUpperCase()}）`)
-    } else if (isBulk.value) {
-      const r = await exportBookWithFilter(work.work, work.volumes, work.chapters, fmt.value, new Set(picked.value))
-      completed = !r?.canceled
-      if (completed) msg.success(`已合并导出 ${rows.length} 章（${fmt.value.toUpperCase()}）`)
-    } else if (rows.length === 1) {
-      const r = await exportSingleChapter(work.work, work.volumes, rows[0].ch, fmt.value)
-      completed = !r?.canceled
-      if (completed) msg.success(`已导出「${rows[0].ch.title || '未命名章节'}」`)
-    } else {
-      const r = await exportChapterRowsSequential(work.work, work.volumes, work.chapters, rows, fmt.value)
-      completed = r.exported === rows.length && !r.canceledAt
-      if (!completed) msg.warning(`已导出 ${r.exported} 章，在「${r.canceledAt || '未命名章节'}」处取消`)
-      else msg.success(`已导出 ${r.exported} 章至 ${r.dir || '所选目录'}（${fmt.value.toUpperCase()}）`)
-    }
+    const result = await run()
+    if (!result?.complete) return
+    if (result.browser) msg.info(result.message)
+    else msg.success(result.message)
+    ui.exportOpen = false
   } catch (e) {
-    msg.error('导出失败：' + (e.message || e))
-  } finally {
-    busy.value = false
-    if (completed) ui.exportOpen = false
+    msg.error('导出失败，' + (e.message || e))
   }
 }
 </script>
@@ -177,18 +65,18 @@ async function doExport() {
         </div>
       </div>
     </template>
-    <p v-if="originalOverlayClass" class="original-dialog-note">选择需要导出的章节，按卷序与章序生成文件。已选 {{ pickedRows.length }} / {{ allIds.length }} 章。</p>
+    <p v-if="originalOverlayClass" class="original-dialog-note">选择需要导出的章节，按卷序与章序生成文件。已选 {{ plan.entries.length }} / {{ rows.length }} 章。</p>
     <fieldset class="original-export-options exp-options" :disabled="busy">
       <div class="exp-tree">
         <div class="exp-all">
-          <NCheckbox :checked="allOn" :disabled="busy || !allIds.length" :indeterminate="pickedRows.length > 0 && !allOn" @update:checked="toggleAll">
-            全选章节<span v-if="!latent">（{{ allIds.length }}）</span>
+          <NCheckbox :checked="allOn" :disabled="busy || !rows.length" :indeterminate="plan.entries.length > 0 && !allOn" @update:checked="toggleAll">
+            全选章节<span v-if="!latent">（{{ rows.length }}）</span>
           </NCheckbox>
-          <span v-if="latent" class="exp-count">共 {{ allIds.length }} 章</span>
+          <span v-if="latent" class="exp-count">共 {{ rows.length }} 章</span>
         </div>
-        <div v-for="g in groups" :key="g.id" class="exp-group">
+        <div v-for="g in groups" :key="g.id ?? '__loose__'" class="exp-group">
           <div class="exp-vol">
-            <NCheckbox :checked="groupOn(g)" :disabled="busy || !g.chapters.length" :indeterminate="!groupOn(g) && g.chapters.some(c => picked.has(c.id))" @update:checked="toggleGroup(g)">
+            <NCheckbox :checked="groupOn(g)" :disabled="busy || !g.chapters.length" :indeterminate="groupPartial(g)" @update:checked="(v) => toggleChapters(g.chapters, v)">
               <span class="exp-title" :title="g.label">{{ g.label }}</span>
               <span class="exp-vol-count">（{{ g.chapters.length }}）</span>
             </NCheckbox>
@@ -200,41 +88,39 @@ async function doExport() {
               class="exp-ch"
               :checked="picked.has(c.id)"
               :disabled="busy"
-              @update:checked="(v) => toggleCh(c.id, v)"
+              @update:checked="(v) => toggleChapters([c], v)"
             >
               <span class="exp-title" :title="c.title || '未命名章节'">{{ c.title || '未命名章节' }}</span>
             </NCheckbox>
           </div>
         </div>
-        <p v-if="!allIds.length" class="original-dialog-note exp-empty" role="status">当前作品没有可导出的正文。</p>
+        <p v-if="!rows.length" class="original-dialog-note exp-empty" role="status">当前作品没有可导出的正文。</p>
       </div>
-      <div class="exp-fmt" role="group" aria-label="导出选项">
+      <div class="exp-fmt" role="group" aria-label="文件格式">
         <span class="exp-fmt-label">格式</span>
-        <button type="button" v-for="f in formats" :key="f.k" class="om-chip" :class="{ on: fmt === f.k }" :aria-pressed="fmt === f.k" @click="fmt = f.k">{{ f.label }}</button>
-        <button type="button" class="om-chip exp-zip" :class="{ on: zip }" :aria-pressed="zip" @click="toggleZip">ZIP 打包</button>
+        <button
+          v-for="item in EXPORT_FORMATS" :key="item.value" type="button" class="om-chip"
+          :class="{ on: format === item.value }" :aria-pressed="format === item.value" @click="format = item.value"
+        >{{ item.label }}</button>
       </div>
-      <p v-if="zip" class="exp-zip-note">每章一个 {{ formats.find(f => f.k === fmt).label }} 文件，按卷分目录。</p>
-      <div v-if="isBulk" class="exp-bulk">
-        <div v-if="!zip" class="exp-bulk-tip">
-          已超过 {{ threshold }} 章。可合并为单个文件，或开启 ZIP 打包。
-        </div>
-        <button type="button" class="exp-bulk-opt" :class="{ on: merge && !zip }" :aria-pressed="merge && !zip" @click="chooseMerge">
-          合并为单个文件
-        </button>
-        <div class="exp-bulk-th">
-          <span>大批量阈值</span>
-          <NInputNumber :value="threshold" :disabled="busy" size="tiny" :min="2" :max="500" :step="1" style="width: 90px" @update:value="saveThreshold" />
-          <span>章，修改后自动保存</span>
-        </div>
+      <div class="exp-fmt" role="group" aria-label="导出方式">
+        <span class="exp-fmt-label">方式</span>
+        <button
+          v-for="item in EXPORT_MODES" :key="item.value" type="button" class="om-chip"
+          :class="{ on: mode === item.value }" :aria-pressed="mode === item.value" @click="mode = item.value"
+        >{{ item.label }}</button>
       </div>
+      <ExportPreview :plan="plan" :report="report" />
     </fieldset>
     <template #footer>
       <div class="original-dialog-actions exp-actions">
         <span v-if="latent || busy" class="exp-selection" role="status">
-          {{ busy ? `正在导出 ${pickedRows.length} 章…` : `已选 ${pickedRows.length} / ${allIds.length} 章` }}
+          {{ stopping ? '正在停止…' : busy ? `正在导出 ${plan.entries.length} 章…` : `已选 ${plan.entries.length} / ${rows.length} 章` }}
         </span>
-        <NButton size="small" :disabled="busy" @click="ui.exportOpen = false">取消</NButton>
-        <NButton size="small" type="primary" :loading="busy" :disabled="busy || !pickedRows.length" @click="doExport">
+        <NButton size="small" :disabled="busy && !canStop" @click="busy ? stop() : (ui.exportOpen = false)">
+          {{ busy ? '停止导出' : '取消' }}
+        </NButton>
+        <NButton size="small" type="primary" :loading="busy" :disabled="busy || !plan.entries.length" @click="doExport">
           {{ exportLabel }}
         </NButton>
       </div>
@@ -299,56 +185,15 @@ async function doExport() {
   color: var(--text-dim);
 }
 .exp-fmt .om-chip { background: transparent; font-family: inherit; }
-.exp-zip { margin-inline-start: 4px; }
-.exp-zip-note {
-  color: var(--text-dim);
-  font-size: var(--fs-sm);
-  margin: 8px 0 0;
-}
 .exp-empty { padding: 8px 0; }
-.exp-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-
-.exp-bulk {
-  margin-top: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: var(--space-2);
-}
-.exp-bulk-tip {
-  font-size: var(--fs-sm);
-  color: var(--warning);
-  margin-bottom: var(--space-2);
-}
-.exp-bulk-opt {
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  font: inherit;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: var(--space-2);
-  cursor: pointer;
-  transition: border-color var(--dur-fast, 120ms) ease, background 120ms ease;
-}
-.exp-bulk-opt:hover {
-  border-color: var(--border-strong);
-}
-.exp-bulk-opt.on {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-.exp-bulk-th {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--fs-xs);
-  color: var(--text-dim);
-  margin-top: var(--space-2);
-}
+.exp-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 
 </style>
 
 <style>
+.export-dialog:not(.latent-export-dialog).n-card { max-height: calc(100dvh - 48px); }
+.export-dialog:not(.latent-export-dialog) > .n-card-content { min-height: 0; overflow: auto; }
+
 body[data-skin='dsh'] .n-modal-container:has(.latent-export-dialog) > .n-modal-mask {
   background-color: rgb(25 16 33 / .3);
 }
@@ -476,14 +321,10 @@ body[data-skin='dsh'] .latent-export-dialog .n-card-header {
 .latent-export-dialog .exp-count,
 .latent-export-dialog .exp-selection,
 .latent-export-dialog .exp-fmt-label,
-.latent-export-dialog .exp-zip-note,
-.latent-export-dialog .exp-bulk-th,
-.latent-export-dialog .exp-bulk-tip { color: var(--export-quiet); font-size: 12px; }
-.latent-export-dialog .exp-fmt { gap: 6px; margin-top: 14px; }
-.latent-export-dialog :is(.exp-fmt, .exp-zip-note, .exp-bulk) { flex: none; }
+.latent-export-dialog .export-preview { color: var(--export-quiet); font-size: 12px; }
+.latent-export-dialog .exp-fmt { flex: none; gap: 6px; margin-top: 12px; }
 .latent-export-dialog .exp-fmt-label { margin-inline-end: 4px; }
-.latent-export-dialog .exp-fmt .om-chip,
-.latent-export-dialog .exp-bulk-opt {
+.latent-export-dialog .exp-fmt .om-chip {
   border: 1px solid var(--export-line);
   border-radius: var(--nsx-pill, 999px);
   background: var(--export-wash);
@@ -492,16 +333,12 @@ body[data-skin='dsh'] .latent-export-dialog .n-card-header {
   line-height: 1.4;
   padding: 6px 10px;
 }
-.latent-export-dialog .exp-fmt .om-chip:hover,
-.latent-export-dialog .exp-bulk-opt:hover { border-color: var(--export-quiet); }
-.latent-export-dialog .exp-fmt .om-chip.on,
-.latent-export-dialog .exp-bulk-opt.on {
+.latent-export-dialog .exp-fmt .om-chip:hover { border-color: var(--export-quiet); }
+.latent-export-dialog .exp-fmt .om-chip.on {
   background: var(--export-accent-wash);
   border-color: var(--export-accent);
   color: var(--export-accent);
 }
-.latent-export-dialog .exp-bulk { border-color: var(--export-line); padding: 8px 10px; }
-.latent-export-dialog .exp-actions { flex-wrap: wrap; }
 .latent-export-dialog .exp-selection { margin-inline-end: auto; }
 .latent-export-dialog .exp-actions .n-button {
   --n-border-radius: var(--nsx-pill, 999px) !important;
@@ -535,7 +372,7 @@ body[data-skin='dsh'] .latent-export-dialog .n-card-header {
   --n-border-pressed: 1px solid transparent !important;
   --n-border-focus: 1px solid transparent !important;
 }
-.latent-export-dialog :is(.om-chip, .exp-bulk-opt):focus-visible,
+.latent-export-dialog .om-chip:focus-visible,
 .latent-export-dialog .n-button:focus-visible,
 .latent-export-dialog .n-checkbox:focus-visible,
 .latent-export-dialog .n-card-header__close:focus-visible {

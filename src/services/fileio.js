@@ -41,16 +41,40 @@ export function pickFiles(exts) {
   })
 }
 
-/** 保存文本/二进制文件：Electron 走保存对话框（isBase64 走 Buffer 写入；dirPath 给定时跳过对话框直接写该目录），浏览器触发下载 */
+/** 保存其他文本/二进制文件，正文导出单独使用防覆盖接口。 */
 export async function saveTextFile(defaultName, content, opts = {}) {
   if (window.native?.isElectron) {
-    return window.native.saveFile({ defaultName, content, isBase64: !!opts.isBase64, dirPath: opts.dirPath || null })
+    return window.native.saveFile({ defaultName, content, isBase64: !!opts.isBase64 })
   }
+  downloadFile(defaultName, content, opts)
+  return { canceled: false }
+}
+
+function downloadFile(defaultName, content, opts) {
   const blob = opts.isBase64
     ? new Blob([Uint8Array.from(atob(content), (c) => c.charCodeAt(0))], { type: opts.mime || 'application/octet-stream' })
     : new Blob([content], { type: 'text/plain;charset=utf-8' })
   triggerDownload(blob, defaultName)
-  return { canceled: false }
+  return { canceled: false, downloadStarted: true }
+}
+
+function saveNativeManuscript(payload) {
+  if (!window.native?.saveManuscript) throw new Error('当前窗口不支持安全导出，请重启应用后重试')
+  return window.native.saveManuscript(payload)
+}
+
+export const manuscriptFiles = {
+  get browser() { return !window.native?.isElectron },
+  async prepare(chapterPaths) {
+    const target = await saveNativeManuscript({ chapterPaths })
+    if (!target?.session) return target
+    return { ...target, stop: () => saveNativeManuscript({ session: target.session, stop: true }) }
+  },
+  save(defaultName, content, opts) {
+    if (this.browser) return downloadFile(defaultName, content, opts)
+    const { isBase64, session, index } = opts
+    return saveNativeManuscript({ defaultName, content, isBase64, session, index })
+  }
 }
 
 export function triggerDownload(blob, filename) {

@@ -66,8 +66,8 @@ html body[data-skin='dsh'] {
   background: var(--ns-bg, #151517);
   color: var(--ns-label-1, #f9fafb);
   font-size: var(--ns-font-size, 14px);
-  color-scheme: dark;
-  /* 顶栏高度随宽度分档（64/52/44），覆盖式抽屉 / 遮罩 / 关闭键必须跟着走，
+  color-scheme: var(--panel-scheme, dark);
+  /* 顶栏高度随宽度分档，覆盖式抽屉 / 遮罩 / 关闭键必须跟着走，
      否则顶栏变高后覆盖层仍从 36px 起算，正好压住顶栏。 */
   --ns-topbar-h: var(--nsx-topbar-h, 36px);
 }
@@ -260,9 +260,7 @@ html body[data-skin='dsh'] .app-topbar-shell :is(.app-topbar, .original-shelf .a
   height: 13px;
   flex: none;
 }
-html body[data-skin='dsh'] .app-topbar-shell :is(.app-topbar, .original-shelf .app-topbar) .app-topbar-save[data-save-state='saving']{color:var(--ns-warn, #f59e0b);}
-html body[data-skin='dsh'] .app-topbar-shell :is(.app-topbar, .original-shelf .app-topbar) .app-topbar-save[data-save-state='dirty']{color:var(--ns-warn, #f59e0b);}
-html body[data-skin='dsh'] .app-topbar-shell :is(.app-topbar, .original-shelf .app-topbar) .app-topbar-save[data-save-state='error']{color:var(--ns-error, #f25a5a);}
+/* 保存、冲突和忙碌状态统一由 topbar.css 给出底色和标识。 */
 
 html body[data-skin='dsh'] .app-topbar-shell :is(.app-topbar, .original-shelf .app-topbar) .app-topbar-round{
   display: inline-flex;
@@ -447,30 +445,13 @@ body[data-skin='dsh'] .original-shelf :is(button, input, select):focus-visible {
 /* ==================== 顶栏 ==================== */
 body[data-skin='dsh'] .app-topbar-shell .wb-topbar-pin{display:none;}
 
-/* ⋯ 菜单（窄栏的导航出口）：弹层同样走宿主令牌，不留 naive 的浅色面板。 */
-/* ==================== 基础变量与全局 ==================== */
-body[data-skin='dsh'] .n-dropdown-menu {
-  padding: 4px;
-  border: 0.5px solid var(--ns-border-2, rgba(255, 255, 255, 0.12));
-  border-radius: var(--ns-radius-sm, 8px);
-  background-color: var(--ns-layer-2, #2c2c2e);
-  box-shadow: 0 8px 24px var(--ns-shadow, rgba(0, 0, 0, 0.55));
-}
-/* 浅色主题下 naive 把选项文字写死成 #333639，落在深色面板上等于看不见：连子元素一起改。 */
-body[data-skin='dsh'] :is(.n-dropdown-option-body, .n-dropdown-option-body__label, .n-dropdown-option-body__prefix, .n-dropdown-option-body__suffix) {
+/* 菜单间距只在基础层定义，前景、背景和交互状态见 language.css。 */
+body[data-skin='dsh'] .n-dropdown-menu { padding: 4px; }
+body[data-skin='dsh'] .n-dropdown-option-body {
+  padding: 6px 10px;
   border-radius: 6px;
-  color: var(--ns-label-2, #cfd3d6);
   font: 400 12px/1.4 'Microsoft YaHei', system-ui, sans-serif;
 }
-body[data-skin='dsh'] .n-dropdown-option-body{padding:6px 10px;}
-body[data-skin='dsh'] .n-dropdown-option-body--disabled,
-body[data-skin='dsh'] .n-dropdown-option-body--disabled .n-dropdown-option-body__label{color:var(--ns-caption, #81858c);}
-body[data-skin='dsh'] .n-dropdown-option-body:hover {
-  background-color: var(--ns-hover, rgba(255, 255, 255, 0.06));
-  color: var(--ns-label-1, #f9fafb);
-}
-
-
 /* ===== 5. 工作台 / 正文页（M1-C2）=====
  * 纸面换成玻璃（撤掉纸纹、装订、米色与阴影），正文 36em 居中、行高 1.9，
  * 工具栏压到 34px 并中性化，章节栏行 34px / 圆角走 --nsx-pill / 选中 --ns-active，右资料栏去装饰。
@@ -1147,13 +1128,6 @@ body[data-skin=dsh] .ldt-page{top:var(--ns-topbar-h, 36px);}
 
 body[data-skin=dsh] :is(.n-modal.n-card,.n-modal .n-card) {
   box-sizing:border-box;
-  background:var(--nsx-glass-1, var(--ns-layer-1, #232324));
-  -webkit-backdrop-filter:blur(18px) saturate(1.4);
-  backdrop-filter:blur(18px) saturate(1.4);
-  border:1px solid var(--nsx-line, var(--ns-border-2, rgba(255, 255, 255, .12)));
-  border-radius:var(--nsx-radius-lg, 16px);
-  box-shadow:var(--nsx-shadow-2, 0 18px 48px rgba(0, 0, 0, .56), 0 2px 8px rgba(0, 0, 0, .4));
-  color:var(--ns-label-2, #cfd3d6);
   max-width:calc(100vw - 24px);
 }
 
@@ -1163,7 +1137,7 @@ body[data-skin=dsh] .n-modal .n-card-header {
 }
 
 body[data-skin=dsh] .n-modal .n-card-header__main {
-  color:var(--ns-label-1, #f9fafb);
+  color:var(--panel-ink);
   font-family:var(--nsx-serif, "Noto Serif SC", serif);
   font-size:16px;
   font-weight:600;
@@ -1523,119 +1497,7 @@ body[data-skin=dsh] .n-switch .n-switch__button {
 /* ==================== 设定 ==================== */
 body[data-skin=dsh] [data-module=lore] .ob-row{padding-left:2px;}
 
-/* ==================== 基础变量与全局 ==================== */
-
-html body[data-skin=dsh] {
-  --nsx-glass-1: color-mix(in srgb, var(--ns-layer-1, #fafafa) 66%, transparent);
-  --nsx-glass-2: color-mix(in srgb, var(--ns-layer-1, #fafafa) 46%, transparent);
-  --nsx-glass-3: color-mix(in srgb, var(--ns-layer-1, #fafafa) 26%, transparent);
-  --nsx-line: var(--ns-border-2, rgba(15, 17, 21, .1));
-  --nsx-ink-1: var(--ns-label-1, #0f1115);
-  --nsx-ink-2: var(--ns-label-2, #61666b);
-  --nsx-ink-3: var(--ns-caption, #81858c);
-  --nsx-blur: 18px;
-  --nsx-pill: 999px;
-  --nsx-radius-lg: 16px;
-  --nsx-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", serif;
-  --nsx-sans: -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-  --nsx-shadow-1: 0 1px 2px rgba(15, 17, 21, .06), 0 6px 18px rgba(15, 17, 21, .08);
-  --nsx-shadow-2: 0 12px 36px rgba(15, 17, 21, .16), 0 2px 6px rgba(15, 17, 21, .08);
-  --nsx-topbar-h: 64px;
-  --ns-topbar-h: calc(var(--nsx-topbar-h) + 16px);
-}
-
-html body[data-ns-panel-theme='dark'][data-skin=dsh] {
-  --nsx-glass-1: color-mix(in srgb, var(--ns-layer-1, #232324) 88%, transparent);
-  --nsx-glass-2: color-mix(in srgb, var(--ns-layer-1, #232324) 70%, transparent);
-  --nsx-glass-3: color-mix(in srgb, var(--ns-layer-1, #232324) 50%, transparent);
-  --nsx-line: var(--ns-border-2, rgba(255, 255, 255, .12));
-  --nsx-ink-1: var(--ns-label-1, #f9fafb);
-  --nsx-ink-2: var(--ns-label-2, #cfd3d6);
-  --nsx-ink-3: var(--ns-caption, #81858c);
-  --nsx-blur: 24px;
-  --nsx-shadow-1: 0 1px 2px rgba(0, 0, 0, .36), 0 10px 28px rgba(0, 0, 0, .44);
-  --nsx-shadow-2: 0 18px 48px rgba(0, 0, 0, .56), 0 2px 8px rgba(0, 0, 0, .4);
-}
-
-/* ==================== 顶栏 ==================== */
-
-html body[data-skin=dsh] .app-topbar-shell .wb-topbar-content {
-  background:transparent;
-  box-shadow:none;
-}
-
-/* ==================== 书架 ==================== */
-
-html body[data-skin=dsh] :is(.app-topbar,.original-shelf .app-topbar) {
-  box-sizing:border-box;
-  height:var(--nsx-topbar-h);
-  margin:8px;
-  padding:0 8px 0 14px;
-  gap:12px;
-  border:1px solid var(--nsx-line);
-  border-radius:var(--nsx-pill);
-  background:var(--nsx-glass-1);
-  -webkit-backdrop-filter:blur(var(--nsx-blur)) saturate(1.6);
-  backdrop-filter:blur(var(--nsx-blur)) saturate(1.6);
-  box-shadow:var(--nsx-shadow-1);
-  color:var(--nsx-ink-1);
-  transition:background-color .24s ease,border-color .24s ease,box-shadow .24s ease;
-}
-html body[data-skin=dsh] :is(.app-topbar,.original-shelf .app-topbar) .app-topbar-brand-text{font-family:var(--nsx-serif);}
-
-html body[data-skin=dsh] :is(.app-topbar,.original-shelf .app-topbar) .app-topnav {
-  flex:0 1 auto;
-  margin-inline:auto;
-  justify-content:center;
-  gap:2px;
-  height:auto;
-  min-width:0;
-  max-width:100%;
-  padding:4px;
-  border-radius:var(--nsx-pill);
-  overflow-x:auto;
-  overflow-y:hidden;
-  scrollbar-width:none;
-}
-
-html body[data-skin=dsh] :is(.app-topbar,.original-shelf .app-topbar) .app-topnav-item.active {
-  background:var(--nsx-ink-1);
-  color:#fff;
-}
-
-html body[data-skin=dsh] :is(.app-topbar,.original-shelf .app-topbar) .app-topnav {
-  scroll-behavior:smooth;
-  overscroll-behavior-x:contain;
-  scroll-snap-type:x proximity;
-}
-
-html body[data-skin=dsh] :is(.app-topbar,.original-shelf .app-topbar) [data-topbar-search] {
-  display:flex;
-  align-items:center;
-  flex:0 0 auto;
-  box-sizing:border-box;
-  width:260px;
-  height:34px;
-  padding:0 14px;
-  border:1px solid var(--nsx-line);
-  border-radius:var(--nsx-pill);
-  background:var(--nsx-glass-3);
-  color:var(--nsx-ink-2);
-  font:400 13px/1 var(--nsx-sans);
-}
-
-/* ==================== 基础变量与全局 ==================== */
-
-html body[data-skin=dsh] :is(.n-modal,.n-card,.n-popover,.n-dropdown-menu,.n-dialog) {
-  background-color:var(--nsx-glass-1);
-  -webkit-backdrop-filter:blur(var(--nsx-blur)) saturate(1.4);
-  backdrop-filter:blur(var(--nsx-blur)) saturate(1.4);
-  border:1px solid var(--nsx-line);
-  border-radius:var(--nsx-radius-lg);
-  box-shadow:var(--nsx-shadow-2);
-  color:var(--nsx-ink-1);
-}
-
+/* --nsx-*、胶囊导航及通用弹层只在 language.css 定义。 */
 /* ============================================================================
    8. 设定 · A 条目编写：按原型量值 1:1 移植
    依据 docs/前端美化/设定-融合总稿-20261105/（studio.css 的 workspace/pane/nav-*，
@@ -2237,7 +2099,7 @@ body[data-skin=dsh] [data-module=lore] .ob-row.ns-row-on {
   box-shadow: inset 2px 0 #9ec3ac;
 }
 body[data-skin=dsh] [data-module=lore] .ob-row.ns-row-on .ob-text{color:#f4eef7;}
-/* 层级引导线：绝定位 1px，left 由模板按 (depth-1)*22+12 给出（原型 .row-guides i） */
+/* 层级竖线的横坐标由 lore-free-tree.css 按父行的折叠按钮中心计算。 */
 body[data-skin=dsh] [data-module=lore] .ob-row .ob-guide {
   position: absolute;
   top: 0;
@@ -2248,6 +2110,11 @@ body[data-skin=dsh] [data-module=lore] .ob-row .ob-guide {
   border: 0;
   background: rgb(255 255 255 / .13);
   z-index: 0;
+}
+/* 拖动副本挂在 body 下，原行的竖线不能在副本内占据 flex 宽度。 */
+body[data-skin=dsh] [data-lore-sort-ghost] .ob-guide {
+  position: absolute;
+  visibility: hidden;
 }
 /* 圆点 / 折叠键 / 拖动柄：与 themes.css 同一套几何（逐字同值）。
  * 圆点只用 ::before 绝对居中，折叠箭头归 .ob-fold-toggle 的 caret，::after 一律 content:none；
@@ -2262,19 +2129,19 @@ html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .
 html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-fold-toggle > svg { width: 12px; height: 12px; transform: rotate(90deg); transition: transform .15s; }
 html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-fold-toggle.folded > svg { transform: none; }
 
-html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-bullet {
+html body[data-skin=dsh] :is([data-module=lore] .lore-main .lore-surface, [data-lore-sort-ghost]) .ob-row > .ob-bullet {
   flex: none; box-sizing: border-box; width: 21px; min-width: 21px; height: 27px; margin: 0; padding: 0;
   border: 0; background: transparent; position: relative; cursor: pointer;
 }
-html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-bullet::before {
+html body[data-skin=dsh] :is([data-module=lore] .lore-main .lore-surface, [data-lore-sort-ghost]) .ob-row > .ob-bullet::before {
   content: ''; position: absolute; left: 50%; top: 50%; width: 5px; height: 5px;
   margin: 0; transform: translate(-50%, -50%); border-radius: 50%; background: #c5b5d2;
   transition: width .12s ease, height .12s ease, background .12s ease;
 }
-html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-bullet.has-children::before {
+html body[data-skin=dsh] :is([data-module=lore] .lore-main .lore-surface, [data-lore-sort-ghost]) .ob-row > .ob-bullet.has-children::before {
   width: 7px; height: 7px; background: #c9b9d7; box-shadow: 0 0 0 3px rgb(255 255 255 / .10);
 }
-html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-bullet::after { content: none; }
+html body[data-skin=dsh] :is([data-module=lore] .lore-main .lore-surface, [data-lore-sort-ghost]) .ob-row > .ob-bullet::after { content: none; }
 html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-bullet.folded::before { display: block; }
 html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-bullet.folded::after { content: none; }
 html body[data-skin=dsh] [data-module=lore] .lore-main .lore-surface .ob-row > .ob-bullet:hover { background: rgb(255 255 255 / .08); border-radius: 4px; }

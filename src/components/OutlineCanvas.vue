@@ -20,11 +20,16 @@ import {
 } from './outline/canvas-model'
 import { CanvasRouteCache } from './outline/canvas-route-cache.js'
 import { flattenRelations } from './outline/canvas-relations.js'
+import { containerAvoidance, containerRemovalText } from './outline/container-view.js'
 import {
   SCOPE_METRICS,
   buildLayerLayout,
   containerCardSize,
   descendantsOf,
+  freeContainerHeader,
+  freeContentBox,
+  freeExpandedSize,
+  isFreeContainer,
   nodeStats,
   packLayer,
   projectRelations,
@@ -34,6 +39,7 @@ import {
   scopeStats,
   shouldShowContainerContent
 } from './outline/outline-scope.js'
+import { exportOutlineCanvas } from '../services/outline-export.js'
 import {
   CONTAINER_COLORS,
   PAPER_KINDS,
@@ -83,7 +89,18 @@ const AI_UNSET_HINT = '恍然梦未配置：请先在设置中完成恍然梦配
 const live = computed(() => work.liveOlnodes())
 const nodeIndex = computed(() => new Map(live.value.map(n=>[n.id,n])))
 const nodeById = (id) => nodeIndex.value.get(id)
-const posOf = (n) => dragPos.get(n.id) || (n.canvasX != null ? { x: n.canvasX, y: n.canvasY } : null)
+// 只依赖已保存的位置与展开状态，拖动中的指针帧不参与重排。
+const previewOffsets = computed(() => {
+  const open = expandedSet.value
+  const layer = live.value.filter(n => (n.parentId || null) === scopeId.value && n.canvasX != null)
+  if (!layer.some(n => open.has(n.id))) return new Map()
+  return containerAvoidance(layer.map(n => ({
+    id: n.id, pin: n.pin, open: open.has(n.id), x: n.canvasX, y: n.canvasY,
+    ...(n.kind === 'container' ? containerCardSize(live.value, n, open) : effSize(n, cardDensity.value))
+  })))
+})
+const posOf = n => dragPos.get(n.id) || (n.canvasX == null ? null :
+  { x: n.canvasX, y: n.canvasY + (previewOffsets.value.get(n.id) || 0) })
 const sizeOf = (n) => dragSize.get(n.id) || effSize(n, cardDensity.value)
 const kidsOf = (n) => live.value.filter((k) => k.parentId === n.id)
 
@@ -108,6 +125,9 @@ const layerLayout = computed(() => buildLayerLayout(live.value, scopeId.value, e
   posOf: (n) => posOf(n)
 }))
 const visNodes = computed(() => layerLayout.value.layer)
+const freeChildren = computed(() => layerLayout.value.freeChildren || [])
+const freeChildNodes = computed(() => freeChildren.value.map((i) => i.node))
+const renderNodes = computed(() => [...visNodes.value, ...freeChildNodes.value])
 const miniItems = computed(() => layerLayout.value.mini.items)
 const miniById = computed(() => layerLayout.value.mini.byId)
 const visibleIdSet = computed(() => layerLayout.value.visibleIds)
@@ -141,7 +161,8 @@ const routeDraft = ref(null)
 const relationEntries = computed(() => flattenRelations(live.value))
 const obstacleRects = computed(() => {
   const out = []
-  for (const n of visNodes.value) {
+  for (const n of renderNodes.value) {
+    if (isFreeContainer(n) && isExpanded(n.id)) continue
     const r = rectOf(n)
     if (r) out.push({ ...r, id: n.id, shape: n.kind === 'event' ? n.shape : null })
   }
@@ -151,7 +172,7 @@ const obstacleRects = computed(() => {
   return out
 })
 const containerIds = computed(() => new Set([
-  ...visNodes.value.filter(n => n.kind === 'container').map(n => n.id),
+  ...renderNodes.value.filter(n => n.kind === 'container' && !(isFreeContainer(n) && isExpanded(n.id))).map(n => n.id),
   ...miniItems.value.filter(i => i.node.kind === 'container').map(i => i.node.id)
 ]))
 const portsOf = n => shapePorts(rectOf(n), n.kind === 'event' ? n.shape : null)
@@ -491,7 +512,42 @@ const volumeMenuOptions = computed(() => {
   }
   return out
 })
+const containerMenuOptions = [
+  { label: '普通容器（卡片网格）', key: 'container:grid' },
+  { type: 'divider', key: 'container-divider' },
+  { label: '横向泳道（左标题栏）', key: 'container:lane-left' },
+  { label: '纵向分栏（顶标题栏）', key: 'container:lane-top' }
+]
 function onModuleSelect(kind, key) {
+  if (kind === 'container') {
+    if (key === 'container:lane-left') {
+      return startPlacement('container', {
+        title: '新泳道',
+        containerLayout: 'free',
+        laneHeader: 'left',
+        w: SCOPE_METRICS.freeDefaultW,
+        h: SCOPE_METRICS.freeDefaultH,
+        freeW: SCOPE_METRICS.freeDefaultW,
+        freeH: SCOPE_METRICS.freeDefaultH,
+        manualW: true,
+        manualH: true
+      })
+    }
+    if (key === 'container:lane-top') {
+      return startPlacement('container', {
+        title: '新分栏',
+        containerLayout: 'free',
+        laneHeader: 'top',
+        w: SCOPE_METRICS.freeTopDefaultW,
+        h: SCOPE_METRICS.freeTopDefaultH,
+        freeW: SCOPE_METRICS.freeTopDefaultW,
+        freeH: SCOPE_METRICS.freeTopDefaultH,
+        manualW: true,
+        manualH: true
+      })
+    }
+    return startPlacement('container')
+  }
   if (kind === key) return startPlacement(kind)
   const prefix = kind === 'anchor' ? 'chapter:' : 'volume:'
   const entries = kind === 'anchor' ? work.liveChapters : work.liveVolumes
@@ -742,10 +798,11 @@ const miniDrag = ref(null)
 function miniDropTarget(node, pt) {
   const desc = new Set(work.olnodeDescendants(node.id).map((d) => d.id))
   let best = null
-  for (const id of containerIds.value) {
+  for (const c of renderNodes.value) {
+    if (c.kind !== 'container') continue
+    const id = c.id
     if (id === node.id || desc.has(id)) continue
-    const c = nodeById(id)
-    const r = c ? rectOf(c) : null
+    const r = rectOf(c)
     if (!r) continue
     if (pt.x < r.x || pt.x > r.x + r.w || pt.y < r.y || pt.y > r.y + r.h) continue
     const area = r.w * r.h
@@ -753,18 +810,23 @@ function miniDropTarget(node, pt) {
   }
   return best
 }
-function miniLayerRects(excludeId) {
+function miniLayerRects(excludeId, includeFreeContainers = false) {
   const out = []
-  for (const n of visNodes.value) if (n.id !== excludeId) { const r = rectOf(n); if (r) out.push(r) }
+  for (const n of renderNodes.value) {
+    if (n.id === excludeId) continue
+    if (!includeFreeContainers && isFreeContainer(n) && isExpanded(n.id)) continue
+    const r = rectOf(n)
+    if (r) out.push(r)
+  }
   for (const it of miniItems.value) if (it.node.id !== excludeId) { const r = rectOf(it.node); if (r) out.push(r) }
   return out
 }
-/* 落点坐标：回到当前层时按鼠标落点放置；移入其它容器时按该容器既有子模块范围追加。 */
+/* 落点坐标：回到当前层或落入展开态自由泳道时按鼠标落点放置；移入其它容器时按该容器既有子模块范围追加。 */
 function miniPlacement(node, targetParentId, dropPoint) {
   const size = effSize(node, cardDensity.value)
-  if ((targetParentId || null) === scopeId.value && dropPoint) {
-    /* 拖出容器时以落点为中心放置（只做真实重叠避让，不做大间距平移——
-     * 旧口径 24px 余量会把卡片推离鼠标几百像素）。 */
+  const targetNode = targetParentId ? nodeById(targetParentId) : null
+  const freeTarget = Boolean(targetNode && isFreeContainer(targetNode) && isExpanded(targetNode.id))
+  if (((targetParentId || null) === scopeId.value || freeTarget) && dropPoint) {
     const start = { x: snap(dropPoint.x - size.w / 2), y: snap(dropPoint.y - size.h / 2) }
     const occupied = miniLayerRects(node.id)
     const clash = occupied.some((r) => start.x < r.x + r.w && start.x + size.w > r.x && start.y < r.y + r.h && start.y + size.h > r.y)
@@ -821,7 +883,12 @@ function applyMiniDrop(node, item, drop) {
   const hit = miniDropTarget(node, drop)
   if (hit) {
     if (hit.id === parentId) reorderMini(node, parentId, drop)
-    else moveMiniTo(node, hit.id, null)
+    else {
+      const hitNode = nodeById(hit.id)
+      const intoFree = Boolean(hitNode && isFreeContainer(hitNode) && isExpanded(hitNode.id))
+      moveMiniTo(node, hit.id, intoFree ? drop : null)
+      if (intoFree) ensureLaneFitsChild(hit.id, node.id)
+    }
     return
   }
   const clip = item.clipId && nodeById(item.clipId)
@@ -926,7 +993,7 @@ function onDrawerInlineEdit() {
 }
 const sats = computed(() => {
   const out = []
-  for (const n of visNodes.value) {
+  for (const n of renderNodes.value) {
     if (!['event', 'note', 'anchor', 'container', 'textbox'].includes(n.kind)) continue
     const p = posOf(n)
     const s = sizeOf(n)
@@ -955,7 +1022,7 @@ const bounds = computed(() => {
     x1 = Math.max(x1, r.x + r.w)
     y1 = Math.max(y1, r.y + r.h)
   }
-  for (const n of visNodes.value) eat(rectOf(n))
+  for (const n of renderNodes.value) eat(rectOf(n))
   for (const item of miniItems.value) eat(rectOf(item.node) || item.rect)
   for (const s of sats.value) eat({ x: s.x, y: s.y, w: 150, h: 22 })
   if (x0 === Infinity) return { x: 0, y: 0, w: 600, h: 400 }
@@ -1003,6 +1070,16 @@ function fitLayer(readable = false) {
 function fitView() {
   fitLayer(false)
 }
+function shiftNodeTree(id, dx, dy) {
+  if (!dx && !dy) return
+  const n = nodeById(id)
+  if (!n) return
+  const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(n.id)] : [n]
+  for (const g of group) {
+    if (g.canvasX == null || g.canvasY == null) continue
+    work.olnodeSetCanvas(g.id, Math.round(g.canvasX + dx), Math.round(g.canvasY + dy))
+  }
+}
 function tidyAll() {
   const width = Math.max(900, (canvasEl.value?.clientWidth || 1200) / Math.max(0.6, zoom.value) - 80)
   const packed = packLayer(live.value, scopeId.value, (n) => (
@@ -1010,7 +1087,14 @@ function tidyAll() {
   ), { maxWidth: width })
   if (!packed.positions.size) return
   work.olnodePushUndo(true)
-  applyPositions(packed.positions)
+  for (const [id, p] of packed.positions) {
+    const n = nodeById(id)
+    if (n && n.kind === 'container' && n.canvasX != null && n.canvasY != null) {
+      shiftNodeTree(id, p.x - n.canvasX, p.y - n.canvasY)
+    } else {
+      work.olnodeSetCanvas(id, p.x, p.y)
+    }
+  }
   dragPos.clear()
   nextTick(() => fitView())
 }
@@ -1035,8 +1119,8 @@ function canvasPt(e) {
   return { x: (e.clientX - r.left - tx.value) / zoom.value, y: (e.clientY - r.top - ty.value) / zoom.value }
 }
 function hitConnTarget(pt, exclude = new Set()) {
-  // 拖线目标优先命中子模块（事件/便签/引用卡/锚点/卷），其次无子模块的容器；迷你卡也是可连接目标。
-  const nodes = [...visNodes.value, ...miniItems.value.map((i) => i.node)].reverse()
+  // 拖线目标优先命中子模块（事件/便签/引用卡/锚点/卷），其次无子模块的容器；迷你卡与自由泳道子节点均支持连线。
+  const nodes = [...renderNodes.value, ...miniItems.value.map((i) => i.node)].reverse()
   for (const n of nodes) {
     if (exclude.has(n.id) || n.kind === 'container') continue
     const r = rectOf(n)
@@ -1161,38 +1245,6 @@ function topLevelAncestor(id) {
   return null
 }
 
-function collisionShift(anchorId, before, after) {
-  const delta = after.h - before.h
-  if (delta <= 0) return []
-  const moved = []
-  const left = Math.min(before.x, after.x)
-  const right = Math.max(before.x + before.w, after.x + after.w)
-  for (const sib of visNodes.value) {
-    if (sib.id === anchorId) continue
-    const r = rectOf(sib)
-    if (!r) continue
-    const overlapsX = r.x < right + 10 && left < r.x + r.w + 10
-    if (!overlapsX) continue
-    if (r.y < before.y + before.h - 8) continue
-    moved.push(sib.id)
-  }
-  if (!moved.length) return []
-  work.olnodePushUndo(true)
-  for (const id of moved) {
-    const n = nodeById(id)
-    if (n) work.olnodeSetCanvas(id, n.canvasX ?? 0, (n.canvasY ?? 0) + delta)
-  }
-  nextTick(() => {
-    for (const id of moved) {
-      canvasEl.value?.querySelector(`[data-node-id="${id}"]`)?.animate(
-        [{ transform: `translateY(${-delta}px)` }, { transform: 'none' }],
-        { duration: 220, easing: 'cubic-bezier(.2,.7,.2,1)' }
-      )
-    }
-  })
-  return moved
-}
-
 function toggleInline(id) {
   const n = nodeById(id)
   if (!n || n.kind !== 'container') return
@@ -1200,13 +1252,259 @@ function toggleInline(id) {
   const anchorId = topLevelAncestor(id) || id
   const anchor = nodeById(anchorId)
   const before = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value) } : null
-  work.olnodeClearSize(id)
   setExpanded(id, nextOpen)
   nextTick(() => {
     const after = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value) } : null
-    if (before && after) collisionShift(anchorId, before, after)
     nextTick(() => fitIfTinyDelta(after, before))
   })
+}
+const nodeDrag = ref(null)
+const laneSnapGuides = ref([])
+const laneColorOpen = ref(false)
+watch(() => work.selOlnodeId, () => { laneColorOpen.value = false })
+
+function laneChildBounds(laneId) {
+  const kids = kidsOf({ id: laneId })
+  if (!kids.length) return null
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const k of kids) {
+    const r = rectOf(k)
+    if (!r) continue
+    minX = Math.min(minX, r.x)
+    minY = Math.min(minY, r.y)
+    maxX = Math.max(maxX, r.x + r.w)
+    maxY = Math.max(maxY, r.y + r.h)
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null
+}
+
+function ensureLaneFitsChild(laneId, childId) {
+  const lane = nodeById(laneId)
+  const child = nodeById(childId)
+  if (!lane || !child || !isFreeContainer(lane) || !isExpanded(lane.id)) return
+  const lr = rectOf(lane)
+  const cr = rectOf(child)
+  if (!lr || !cr) return
+  const pad = 20
+  const top = freeContainerHeader(lane) === 'top'
+  const hx = top ? 0 : SCOPE_METRICS.freeHeaderLeftW
+  const hy = top ? SCOPE_METRICS.freeHeaderTopH : 0
+  const needLeft = Math.min(lr.x, cr.x - hx - pad)
+  const needTop = Math.min(lr.y, cr.y - hy - pad)
+  const needRight = Math.max(lr.x + lr.w, cr.x + cr.w + pad)
+  const needBottom = Math.max(lr.y + lr.h, cr.y + cr.h + pad)
+  const nextW = Math.min(SCOPE_METRICS.freeMaxW, Math.round(needRight - needLeft))
+  const nextH = Math.min(SCOPE_METRICS.freeMaxH, Math.round(needBottom - needTop))
+  if (needLeft !== lr.x || needTop !== lr.y) work.olnodeSetCanvas(lane.id, Math.round(needLeft), Math.round(needTop))
+  if (nextW > lr.w || nextH > lr.h) work.olnodeSetSize(lane.id, nextW, nextH)
+}
+
+function toggleContainerLayout(id) {
+  const n = nodeById(id)
+  if (!n || n.kind !== 'container') return
+  const toFree = !isFreeContainer(n)
+  work.olnodePushUndo(true)
+  work.olnodeSetContainerLayout(id, toFree ? 'free' : 'grid')
+  if (toFree) {
+    setExpanded(id, true)
+    const nx = Number(n.canvasX) || 0
+    const ny = Number(n.canvasY) || 0
+    const exp = freeExpandedSize(n)
+    const content = freeContentBox(n, { x: nx, y: ny, w: exp.w, h: exp.h })
+    const kids = kidsOf(n)
+    const needPlace = kids.some((k) => {
+      if (k.canvasX == null || k.canvasY == null) return true
+      const ks = effSize(k, cardDensity.value)
+      return k.canvasX < content.x + 8 || k.canvasX + ks.w > nx + exp.w - 8 || k.canvasY < content.y + 8 || k.canvasY + ks.h > ny + exp.h - 8
+    })
+    if (kids.length && needPlace) arrangeLaneChildren(n, { pushUndo: false })
+    window.$msg?.success('已切换为自由泳道')
+  } else {
+    window.$msg?.success('已恢复网格容器')
+  }
+}
+
+function arrangeLaneChildren(lane, { pushUndo = true } = {}) {
+  if (!lane || !isFreeContainer(lane)) return false
+  const kids = kidsOf(lane)
+  if (!kids.length) return false
+  const top = freeContainerHeader(lane) === 'top'
+  const nx = Number(lane.canvasX) || 0
+  const ny = Number(lane.canvasY) || 0
+  const exp = freeExpandedSize(lane)
+  const hx = top ? 0 : SCOPE_METRICS.freeHeaderLeftW
+  const hy = top ? SCOPE_METRICS.freeHeaderTopH : 0
+  const pad = 24
+  const gapX = 28
+  const gapY = 24
+  const originX = nx + hx + pad
+  const originY = ny + hy + pad
+  const ordered = kids.slice().sort((a, b) => (
+    top
+      ? ((a.canvasY ?? 0) - (b.canvasY ?? 0)) || ((a.canvasX ?? 0) - (b.canvasX ?? 0))
+      : ((a.canvasX ?? 0) - (b.canvasX ?? 0)) || ((a.canvasY ?? 0) - (b.canvasY ?? 0))
+  ))
+  if (pushUndo) work.olnodePushUndo(true)
+  let maxRight = originX
+  let maxBottom = originY
+  if (!top) {
+    const maxRowW = Math.max(exp.w - hx - pad * 2, 760)
+    let cx = originX
+    let cy = originY
+    let rowH = 0
+    for (const k of ordered) {
+      const ks = k.kind === 'container' ? containerCardSize(live.value, k, expandedSet.value) : effSize(k, cardDensity.value)
+      if (cx > originX && cx + ks.w > originX + maxRowW) {
+        cx = originX
+        cy += rowH + gapY
+        rowH = 0
+      }
+      if (k.kind === 'container' && k.canvasX != null && k.canvasY != null) shiftNodeTree(k.id, cx - k.canvasX, cy - k.canvasY)
+      else work.olnodeSetCanvas(k.id, Math.round(cx), Math.round(cy))
+      maxRight = Math.max(maxRight, cx + ks.w)
+      maxBottom = Math.max(maxBottom, cy + ks.h)
+      cx += ks.w + gapX
+      rowH = Math.max(rowH, ks.h)
+    }
+  } else {
+    const maxColH = Math.max(exp.h - hy - pad * 2, 560)
+    let cx = originX
+    let cy = originY
+    let colW = 0
+    for (const k of ordered) {
+      const ks = k.kind === 'container' ? containerCardSize(live.value, k, expandedSet.value) : effSize(k, cardDensity.value)
+      if (cy > originY && cy + ks.h > originY + maxColH) {
+        cy = originY
+        cx += colW + gapX
+        colW = 0
+      }
+      if (k.kind === 'container' && k.canvasX != null && k.canvasY != null) shiftNodeTree(k.id, cx - k.canvasX, cy - k.canvasY)
+      else work.olnodeSetCanvas(k.id, Math.round(cx), Math.round(cy))
+      maxRight = Math.max(maxRight, cx + ks.w)
+      maxBottom = Math.max(maxBottom, cy + ks.h)
+      cy += ks.h + gapY
+      colW = Math.max(colW, ks.w)
+    }
+  }
+  const fitW = Math.min(SCOPE_METRICS.freeMaxW, Math.max(SCOPE_METRICS.freeMinW, top ? maxRight - nx + pad : Math.max(exp.w, maxRight - nx + pad)))
+  const fitH = Math.min(SCOPE_METRICS.freeMaxH, Math.max(SCOPE_METRICS.freeMinH, top ? Math.max(exp.h, maxBottom - ny + pad) : maxBottom - ny + pad))
+  work.olnodeSetSize(lane.id, Math.round(fitW), Math.round(fitH))
+  return true
+}
+
+function tidyLane(id) {
+  const lane = nodeById(id)
+  if (!lane || !isFreeContainer(lane)) return
+  if (!isExpanded(lane.id)) setExpanded(lane.id, true)
+  if (arrangeLaneChildren(lane, { pushUndo: true })) {
+    window.$msg?.success(`已整理「${lane.title || '自由泳道'}」内节点`)
+  }
+}
+
+function toggleLaneHeader(id) {
+  const n = nodeById(id)
+  if (!n || !isFreeContainer(n)) return
+  const nextPos = freeContainerHeader(n) === 'top' ? 'left' : 'top'
+  work.olnodePushUndo(true)
+  work.olnodeSetLaneHeader(id, nextPos)
+  const kids = kidsOf(n)
+  const nx = Number(n.canvasX) || 0
+  const ny = Number(n.canvasY) || 0
+  const exp = freeExpandedSize(n)
+  if (!kids.length) {
+    work.olnodeSetSize(id, nextPos === 'top' ? SCOPE_METRICS.freeTopDefaultW : SCOPE_METRICS.freeDefaultW, nextPos === 'top' ? SCOPE_METRICS.freeTopDefaultH : SCOPE_METRICS.freeDefaultH)
+    return
+  }
+  const bounds = laneChildBounds(id)
+  if (!bounds) return
+  const minX = nx + (nextPos === 'left' ? SCOPE_METRICS.freeHeaderLeftW + 18 : 18)
+  const minY = ny + (nextPos === 'top' ? SCOPE_METRICS.freeHeaderTopH + 18 : 18)
+  const pushX = bounds.minX < minX ? Math.ceil(minX - bounds.minX) : 0
+  const pushY = bounds.minY < minY ? Math.ceil(minY - bounds.minY) : 0
+  if (pushX || pushY) {
+    for (const k of kids) shiftNodeTree(k.id, pushX, pushY)
+  }
+  const needW = Math.min(SCOPE_METRICS.freeMaxW, Math.max(exp.w, Math.ceil(bounds.maxX + pushX + 24 - nx)))
+  const needH = Math.min(SCOPE_METRICS.freeMaxH, Math.max(exp.h, Math.ceil(bounds.maxY + pushY + 24 - ny)))
+  if (needW > exp.w || needH > exp.h) work.olnodeSetSize(id, needW, needH)
+}
+
+function addSiblingLane(laneId) {
+  const ref = nodeById(laneId)
+  if (!ref || !isFreeContainer(ref)) return
+  const r = rectOf(ref)
+  if (!r) return
+  const header = freeContainerHeader(ref)
+  const exp = freeExpandedSize(ref)
+  const gap = 12
+  const x = Math.round(header === 'top' ? r.x + r.w + gap : r.x)
+  const y = Math.round(header === 'top' ? r.y : r.y + r.h + gap)
+  const curColor = branchColor(ref)
+  const ci = PALETTE.indexOf(curColor)
+  const nextColor = PALETTE[((ci < 0 ? 0 : ci) + 1) % PALETTE.length]
+  work.olnodePushUndo(true)
+  const row = work.olnodeAdd(ref.parentId || null, {
+    kind: 'container',
+    title: header === 'top' ? '新分栏' : '新泳道',
+    containerLayout: 'free',
+    laneHeader: header,
+    color: nextColor,
+    w: exp.w,
+    h: exp.h,
+    freeW: exp.w,
+    freeH: exp.h,
+    manualW: true,
+    manualH: true,
+    canvasX: x,
+    canvasY: y
+  })
+  if (!row) return
+  setExpanded(row.id, true)
+  work.selOlnodeId = row.id
+  nextTick(() => {
+    const el = canvasEl.value
+    if (!el) return
+    const nr = rectOf(row)
+    if (!nr) return
+    const right = tx.value + (nr.x + nr.w) * zoom.value
+    const bottom = ty.value + (nr.y + nr.h) * zoom.value
+    if (right > el.clientWidth - 24) tx.value -= Math.min(right - el.clientWidth + 48, nr.w * zoom.value * 0.7)
+    if (bottom > el.clientHeight - 36) ty.value -= Math.min(bottom - el.clientHeight + 60, nr.h * zoom.value * 0.7)
+  })
+}
+
+const selectedFreeLane = computed(() => {
+  const id = work.selOlnodeId
+  if (!id || draggingId.value || resizing.value || connecting.value || editText.value || ctxMenu.value || blankCtx.value || wrapOpen.value) return null
+  const n = nodeById(id)
+  if (!n || !isFreeContainer(n) || !visibleIdSet.value.has(n.id)) return null
+  return n
+})
+const laneToolbarStyle = computed(() => {
+  const n = selectedFreeLane.value
+  const el = canvasEl.value
+  if (!n || !el) return {}
+  const r = rectOf(n)
+  if (!r) return {}
+  const box = el.getBoundingClientRect()
+  const cx = box.left + tx.value + (r.x + r.w / 2) * zoom.value
+  const topY = box.top + ty.value + r.y * zoom.value
+  const botY = box.top + ty.value + (r.y + r.h) * zoom.value
+  const placeBelow = topY - 46 < Math.max(64, box.top - 24)
+  const left = Math.max(box.left + 210, Math.min(box.right - 210, cx))
+  const top = placeBelow
+    ? Math.min(box.bottom - 28, Math.max(box.top + 12, botY + 10))
+    : Math.max(68, Math.min(box.bottom - 44, topY - 10))
+  return {
+    left: Math.round(left) + 'px',
+    top: Math.round(top) + 'px',
+    transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)'
+  }
+})
+function applyLaneColor(laneId, color) {
+  work.olnodePushUndo()
+  work.olnodeSetColor(laneId, color)
+  laneColorOpen.value = false
 }
 function fitIfTinyDelta(after, before) {
   if (!after || !before) return
@@ -1223,11 +1521,12 @@ function scopeSubtreeNodes() {
   return scopeId.value ? descendantsOf(live.value, scopeId.value) : live.value.slice()
 }
 function expandAllDeep() {
-  const ids = scopeSubtreeNodes().filter((n) => n.kind === 'container' && kidsOf(n).length).map((n) => n.id)
+  const ids = scopeSubtreeNodes().filter((n) => n.kind === 'container' && (kidsOf(n).length || isFreeContainer(n))).map((n) => n.id)
   if (!ids.length) return
   const list = new Set(work.canvasPrefs.expanded || [])
   for (const id of ids) {
-    work.olnodeClearSize(id)
+    const node = nodeById(id)
+    if (node && !isFreeContainer(node)) work.olnodeClearSize(id)
     list.add(id)
   }
   work.canvasPrefs.expanded = [...list]
@@ -1239,7 +1538,8 @@ function collapseAllDeep() {
   if (!ids.size) return
   const list = new Set(work.canvasPrefs.expanded || [])
   for (const id of ids) {
-    work.olnodeClearSize(id)
+    const node = nodeById(id)
+    if (node && !isFreeContainer(node)) work.olnodeClearSize(id)
     list.delete(id)
   }
   work.canvasPrefs.expanded = [...list]
@@ -1250,7 +1550,7 @@ function overview() {
   const list = new Set(work.canvasPrefs.expanded || [])
   for (const n of visNodes.value) {
     if (n.kind === 'container') {
-      work.olnodeClearSize(n.id)
+      if (!isFreeContainer(n)) work.olnodeClearSize(n.id)
       list.delete(n.id)
     }
   }
@@ -1259,7 +1559,49 @@ function overview() {
   nextTick(() => fitLayer(false))
 }
 
-/* ---------- 节点拖动（容器连带后代；落点几何归组） ---------- */
+/* ---------- 泳道磁吸对齐辅助 ---------- */
+function snapFreeLane(n, nextX, nextY, size) {
+  const threshold = 12 / Math.max(0.4, zoom.value)
+  const gap = 12
+  const siblings = visNodes.value.filter((x) => x.id !== n.id && isFreeContainer(x))
+  let bestDx = null
+  let bestDy = null
+  let guideV = null
+  let guideH = null
+  const testX = (delta, lineX, o) => {
+    const abs = Math.abs(delta)
+    if (abs <= threshold && (bestDx === null || abs < Math.abs(bestDx))) {
+      bestDx = delta
+      guideV = { orientation: 'v', pos: lineX, from: Math.min(nextY, o.y) - 24, to: Math.max(nextY + size.h, o.y + o.h) + 24 }
+    }
+  }
+  const testY = (delta, lineY, o) => {
+    const abs = Math.abs(delta)
+    if (abs <= threshold && (bestDy === null || abs < Math.abs(bestDy))) {
+      bestDy = delta
+      guideH = { orientation: 'h', pos: lineY, from: Math.min(nextX, o.x) - 24, to: Math.max(nextX + size.w, o.x + o.w) + 24 }
+    }
+  }
+  for (const sib of siblings) {
+    const o = rectOf(sib)
+    if (!o) continue
+    testX(o.x - nextX, o.x, o)
+    testX(o.x + o.w - (nextX + size.w), o.x + o.w, o)
+    testX(o.x + o.w + gap - nextX, o.x + o.w + gap, o)
+    testX(o.x - gap - (nextX + size.w), o.x - gap, o)
+    testY(o.y - nextY, o.y, o)
+    testY(o.y + o.h - (nextY + size.h), o.y + o.h, o)
+    testY(o.y + o.h + gap - nextY, o.y + o.h + gap, o)
+    testY(o.y - gap - (nextY + size.h), o.y - gap, o)
+  }
+  const guides = []
+  if (guideV) guides.push(guideV)
+  if (guideH) guides.push(guideH)
+  laneSnapGuides.value = guides
+  return { x: nextX + (bestDx || 0), y: nextY + (bestDy || 0) }
+}
+
+/* ---------- 节点拖动（泳道空白平移、标题栏刚性拖带、拖卡自动扩边与落点归组） ---------- */
 function onNodeDown(e, n) {
   if (e.button !== 0) return
   if (e.target.closest('button, input, textarea, a, .oc-apt, .oc-mini, .oc-rs')) return
@@ -1268,75 +1610,216 @@ function onNodeDown(e, n) {
     if ((n.parentId || null) === scopeId.value) togglePick(n.id)
     return
   }
+  if (isFreeContainer(n) && isExpanded(n.id) && e.target.closest?.('.oc-lane-body')) {
+    e.stopPropagation()
+    selectedEdgeKey.value = null
+    flowMode.value = 'idle'
+    closeFloaters()
+    const panStart = { x: e.clientX, y: e.clientY, tx: tx.value, ty: ty.value }
+    pointerGesture(e, (ev) => {
+      tx.value = panStart.tx + (ev.clientX - panStart.x)
+      ty.value = panStart.ty + (ev.clientY - panStart.y)
+    }, (ev, moved) => {
+      if (!moved) work.selOlnodeId = n.id
+    })
+    return
+  }
   e.stopPropagation()
-  selectedEdgeKey.value=null;flowMode.value='idle'
+  selectedEdgeKey.value = null
+  flowMode.value = 'idle'
   work.selOlnodeId = n.id
   closeFloaters()
   const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(n.id)] : [n]
+  const draggingFreeLane = isFreeContainer(n)
+  const laneRect0 = draggingFreeLane ? rectOf(n) : null
+  const curParentNode = n.kind !== 'container' && n.parentId ? nodeById(n.parentId) : null
+  const startLane = curParentNode && isFreeContainer(curParentNode) && isExpanded(curParentNode.id)
+    ? { id: curParentNode.id, header: freeContainerHeader(curParentNode), ...(rectOf(curParentNode) || {}) }
+    : null
+  const cardSize0 = n.kind !== 'container' ? sizeOf(n) : null
+  const descIds = n.kind !== 'container' ? new Set(work.olnodeDescendants(n.id).map((d) => d.id)) : null
+  const EXIT_BUF = 52
+  const EXPAND_PAD = 20
+
+  const findContainerAtCenter = (cx, cy, excludeId = null) => {
+    let best = null
+    let bestArea = Infinity
+    for (const c of renderNodes.value) {
+      if (c.kind !== 'container' || c.id === n.id || c.id === excludeId || descIds?.has(c.id)) continue
+      const box = rectOf(c)
+      if (!box || cx < box.x || cx > box.x + box.w || cy < box.y || cy > box.y + box.h) continue
+      const area = box.w * box.h
+      if (area < bestArea) {
+        bestArea = area
+        best = c
+      }
+    }
+    return best
+  }
+
   draggingId.value = n.id
-  const start = { mx: e.clientX, my: e.clientY, origins: group.map(g => ({ id: g.id, x: g.canvasX ?? 0, y: g.canvasY ?? 0 })) }
-  const finish=()=>{dragPos.clear();draggingId.value=null}
-  pointerGesture(e,ev=>{
-    const dx=(ev.clientX-start.mx)/zoom.value,dy=(ev.clientY-start.my)/zoom.value
-    for(const o of start.origins) dragPos.set(o.id,{x:snap(o.x+dx),y:snap(o.y+dy)})
-  },(ev,moved)=>{
-    if(moved) {
+  const offsetY = previewOffsets.value.get(n.id) || 0
+  const start = { mx: e.clientX, my: e.clientY, origins: group.map((g) => ({ id: g.id, x: g.canvasX ?? 0, y: (g.canvasY ?? 0) + offsetY })) }
+  const finish = () => {
+    dragPos.clear()
+    if (startLane) dragSize.delete(startLane.id)
+    draggingId.value = null
+    nodeDrag.value = null
+    laneSnapGuides.value = []
+  }
+  pointerGesture(e, (ev) => {
+    const dx = (ev.clientX - start.mx) / zoom.value
+    const dy = (ev.clientY - start.my) / zoom.value
+    let sdx = snap(start.origins[0].x + dx) - start.origins[0].x
+    let sdy = snap(start.origins[0].y + dy) - start.origins[0].y
+    if (draggingFreeLane && laneRect0) {
+      const snapped = snapFreeLane(n, start.origins[0].x + sdx, start.origins[0].y + sdy, { w: laneRect0.w, h: laneRect0.h })
+      sdx = snapped.x - start.origins[0].x
+      sdy = snapped.y - start.origins[0].y
+    }
+    for (const o of start.origins) dragPos.set(o.id, { x: Math.round(o.x + sdx), y: Math.round(o.y + sdy) })
+
+    if (n.kind !== 'container' && cardSize0) {
+      const cardX = Math.round(start.origins[0].x + sdx)
+      const cardY = Math.round(start.origins[0].y + sdy)
+      const cx = cardX + cardSize0.w / 2
+      const cy = cardY + cardSize0.h / 2
+      if (startLane && Number.isFinite(startLane.x)) {
+        const other = findContainerAtCenter(cx, cy, startLane.id)
+        const inSoftBounds = !other &&
+          cx >= startLane.x - EXIT_BUF && cx <= startLane.x + startLane.w + EXIT_BUF &&
+          cy >= startLane.y - EXIT_BUF && cy <= startLane.y + startLane.h + EXIT_BUF
+        if (inSoftBounds) {
+          const hx = startLane.header === 'left' ? SCOPE_METRICS.freeHeaderLeftW : 0
+          const hy = startLane.header === 'top' ? SCOPE_METRICS.freeHeaderTopH : 0
+          const needLeft = Math.min(startLane.x, cardX - hx - EXPAND_PAD)
+          const needTop = Math.min(startLane.y, cardY - hy - EXPAND_PAD)
+          const needRight = Math.max(startLane.x + startLane.w, cardX + cardSize0.w + EXPAND_PAD)
+          const needBottom = Math.max(startLane.y + startLane.h, cardY + cardSize0.h + EXPAND_PAD)
+          const nextW = Math.min(SCOPE_METRICS.freeMaxW, Math.round(needRight - needLeft))
+          const nextH = Math.min(SCOPE_METRICS.freeMaxH, Math.round(needBottom - needTop))
+          if (needLeft !== startLane.x || needTop !== startLane.y || nextW !== startLane.w || nextH !== startLane.h) {
+            dragPos.set(startLane.id, { x: Math.round(needLeft), y: Math.round(needTop) })
+            dragSize.set(startLane.id, { w: nextW, h: nextH })
+          } else {
+            dragPos.delete(startLane.id)
+            dragSize.delete(startLane.id)
+          }
+          nodeDrag.value = { nodeId: n.id, targetLaneId: null, detachingLaneId: null }
+        } else {
+          dragPos.delete(startLane.id)
+          dragSize.delete(startLane.id)
+          nodeDrag.value = { nodeId: n.id, targetLaneId: other?.id || null, detachingLaneId: startLane.id }
+        }
+      } else {
+        const hit = findContainerAtCenter(cx, cy, null)
+        nodeDrag.value = { nodeId: n.id, targetLaneId: hit?.id || null, detachingLaneId: null }
+      }
+    }
+  }, (ev, moved) => {
+    if (moved) {
+      const expandedPos = startLane ? dragPos.get(startLane.id) : null
+      const expandedSize = startLane ? dragSize.get(startLane.id) : null
+      const stayExpanded = Boolean(startLane && (expandedPos || expandedSize))
       work.olnodePushUndo(true)
-      const undoLength=work.olUndo.length
-      for(const o of start.origins) {const p=dragPos.get(o.id);if(p) work.olnodeSetCanvas(o.id,p.x,p.y)}
-      if(n.kind!=='container') reparentAfterDrop(n,canvasPt(ev))
-      // Reparent uses the normal store command; collapse its snapshot into this gesture.
-      work.olUndo.splice(undoLength)
+      for (const o of start.origins) {
+        const p = dragPos.get(o.id)
+        if (p) work.olnodeSetCanvas(o.id, p.x, p.y)
+      }
+      if (stayExpanded) {
+        if (expandedPos) work.olnodeSetCanvas(startLane.id, expandedPos.x, expandedPos.y)
+        if (expandedSize) work.olnodeSetSize(startLane.id, expandedSize.w, expandedSize.h)
+      } else if (n.kind !== 'container') {
+        const targetId = reparentAfterDrop(n, canvasPt(ev))
+        if (targetId) ensureLaneFitsChild(targetId, n.id)
+      }
     }
     finish()
-  },finish)
+  }, finish)
 }
-/* 拖入即归组：落点中心命中当前层的容器卡 → 改父。
- * 分层视图里“拖出容器”不再自动回根——子节点只在容器内部可见，移出请走抽屉/右键「移出上一层」。 */
+/* 拖入即归组：落点中心命中容器 → 改父；从展开态自由泳道拖出空白处 → 自动解除归属回当前层。 */
+function findFreeContainerAt(pt, excludeIds = new Set()) {
+  if (!pt) return null
+  let best = null
+  for (const c of renderNodes.value) {
+    if (!isFreeContainer(c) || !isExpanded(c.id) || excludeIds.has(c.id)) continue
+    const r = rectOf(c)
+    if (!r || pt.x < r.x || pt.x > r.x + r.w || pt.y < r.y || pt.y > r.y + r.h) continue
+    const area = r.w * r.h
+    if (!best || area < best.area) best = { node: c, area }
+  }
+  return best?.node || null
+}
 function reparentAfterDrop(n, pt) {
   const p = posOf(n)
-  if (!p) return
+  if (!p) return null
   const cx = p.x + sizeOf(n).w / 2
   const cy = p.y + sizeOf(n).h / 2
   const desc = new Set(work.olnodeDescendants(n.id).map((d) => d.id))
   const curParent = n.parentId || null
+  const curParentNode = curParent ? nodeById(curParent) : null
   const inBox = (box) => box && cx >= box.x && cx <= box.x + box.w && cy >= box.y && cy <= box.y + box.h
   let landed = null
-  for (const c of [...visNodes.value].reverse()) {
+  let bestArea = Infinity
+  for (const c of renderNodes.value) {
     if (c.kind !== 'container' || c.id === n.id || desc.has(c.id)) continue
-    if (inBox(rectOf(c))) {
+    const box = rectOf(c)
+    if (!inBox(box)) continue
+    const area = box.w * box.h
+    if (area < bestArea) {
+      bestArea = area
       landed = c
-      break
     }
   }
   if (landed && landed.id !== curParent) {
-    work.olnodeMoveTo(n.id, landed.id)
+    work.olnodeMoveTo(n.id, landed.id, null, null, { recordUndo: false })
     flashIds.add(landed.id)
     setTimeout(() => flashIds.delete(landed.id), 1600)
-    window.$msg?.success(`已归入「${landed.title || '容器'}」，可就地展开或进入编辑`)
+    window.$msg?.success(
+      isFreeContainer(landed)
+        ? `已归入泳道「${landed.title || '自由泳道'}」`
+        : `已归入「${landed.title || '容器'}」，可就地展开或进入编辑`
+    )
+    return landed.id
   }
+  if (!landed && curParent !== scopeId.value && curParentNode && isFreeContainer(curParentNode) && isExpanded(curParentNode.id)) {
+    work.olnodeMoveTo(n.id, scopeId.value, null, null, { recordUndo: false })
+    window.$msg?.success(`已移出泳道「${curParentNode.title || '自由泳道'}」`)
+  }
+  return null
 }
 
-/* ---------- 模块八向边缘拖拽调整大小（n/w 方向同步移动原点；拖拽中短过渡实时跟手，落库取整） ---------- */
+/* ---------- 模块八向边缘拖拽调整大小（n/w 方向同步移动原点；泳道缩放保护内部子节点不溢出） ---------- */
 const resizing = ref(false)
 const resizeSmooth = ref(false) // 容器大盒子：调整过程用过渡动画平滑跟随鼠标
 function startResize(e, n, dir) {
   if (e.button !== 0) return
   e.stopPropagation()
   e.preventDefault()
+  const isFree = isFreeContainer(n)
+  const freeOpen = isFree && isExpanded(n.id)
+  const freeTop = isFree && freeContainerHeader(n) === 'top'
+  if (isFree && !freeOpen) {
+    if (!freeTop && (dir === 'n' || dir === 's')) return
+    if (freeTop && (dir === 'e' || dir === 'w')) return
+  }
   resizing.value = n.id
-  resizeSmooth.value = n.kind === 'container'
+  resizeSmooth.value = n.kind === 'container' && !isFree
   const current = rectOf(n) || effSize(n, cardDensity.value)
   const base = { w: current.w, h: current.h }
-  const p0 = dragPos.get(n.id) || { x: n.canvasX ?? 0, y: n.canvasY ?? 0 }
-  const minW = n.kind === 'container' ? SCOPE_METRICS.cardMinW : 96
-  const maxW = n.kind === 'container' ? SCOPE_METRICS.cardMaxW : Infinity
-  const minH = n.kind === 'container' ? SCOPE_METRICS.collapsedH : 36
+  const p0 = posOf(n) || { x: 0, y: 0 }
+  const minW = isFree ? SCOPE_METRICS.freeMinW : n.kind === 'container' ? SCOPE_METRICS.cardMinW : 96
+  const maxW = isFree ? SCOPE_METRICS.freeMaxW : n.kind === 'container' ? SCOPE_METRICS.cardMaxW : Infinity
+  const minH = isFree ? SCOPE_METRICS.freeMinH : n.kind === 'container' ? SCOPE_METRICS.collapsedH : 36
+  const maxH = isFree ? SCOPE_METRICS.freeMaxH : Infinity
+  const childBox = freeOpen ? laneChildBounds(n.id) : null
+  const childPad = 16
+  const hx = freeTop ? 0 : SCOPE_METRICS.freeHeaderLeftW
+  const hy = freeTop ? SCOPE_METRICS.freeHeaderTopH : 0
   const mx = e.clientX
   const my = e.clientY
-  /* 拖拽方向决定可变轴：未拖的轴保持原值不落库（否则横拖会把高度钉死在当前值） */
-  const canW = dir.includes('e') || dir.includes('w')
-  const canH = dir.includes('n') || dir.includes('s')
+  const canW = (dir.includes('e') || dir.includes('w')) && !(isFree && !freeOpen && freeTop)
+  const canH = (dir.includes('n') || dir.includes('s')) && !(isFree && !freeOpen && !freeTop)
   const apply = (ev) => {
     const dx = (ev.clientX - mx) / zoom.value
     const dy = (ev.clientY - my) / zoom.value
@@ -1344,37 +1827,47 @@ function startResize(e, n, dir) {
     let h = base.h
     let x = p0.x
     let y = p0.y
-    if (dir.includes('e')) w = Math.min(maxW, Math.max(minW, base.w + dx))
-    if (dir.includes('s')) h = Math.max(minH, base.h + dy)
-    if (dir.includes('w')) {
-      w = Math.min(maxW, Math.max(minW, base.w - dx))
-      x = p0.x + (base.w - w)
+    if (canW && dir.includes('e')) {
+      const floorW = childBox ? Math.max(minW, childBox.maxX + childPad - p0.x) : minW
+      w = Math.min(maxW, Math.max(floorW, base.w + dx))
     }
-    if (dir.includes('n')) {
-      h = Math.max(minH, base.h - dy)
-      y = p0.y + (base.h - h)
+    if (canH && dir.includes('s')) {
+      const floorH = childBox ? Math.max(minH, childBox.maxY + childPad - p0.y) : minH
+      h = Math.min(maxH, Math.max(floorH, base.h + dy))
+    }
+    if (canW && dir.includes('w')) {
+      const rightEdge = p0.x + base.w
+      const floorW = childBox ? Math.max(minW, rightEdge - (childBox.minX - hx - childPad)) : minW
+      w = Math.min(maxW, Math.max(floorW, base.w - dx))
+      x = rightEdge - w
+    }
+    if (canH && dir.includes('n')) {
+      const bottomEdge = p0.y + base.h
+      const floorH = childBox ? Math.max(minH, bottomEdge - (childBox.minY - hy - childPad)) : minH
+      h = Math.min(maxH, Math.max(floorH, base.h - dy))
+      y = bottomEdge - h
     }
     dragSize.set(n.id, { w, h })
-    if (dir.includes('w') || dir.includes('n')) dragPos.set(n.id, { x: Math.round(x), y: Math.round(y) })
-    if (n.kind === 'container' && kidsOf(n).length) {
+    if ((canW && dir.includes('w')) || (canH && dir.includes('n'))) dragPos.set(n.id, { x: Math.round(x), y: Math.round(y) })
+    if (n.kind === 'container' && !isFree && kidsOf(n).length) {
       resizePreviewExpanded.set(n.id, shouldShowContainerContent(live.value, n, w, h, expandedSet.value))
     }
   }
-  const finish=()=>{dragSize.delete(n.id);dragPos.delete(n.id);resizePreviewExpanded.delete(n.id);resizing.value=false;resizeSmooth.value=false}
-  pointerGesture(e,apply,(ev,moved)=>{
-    const size=dragSize.get(n.id),pos=dragPos.get(n.id)
-    if(moved) {
+  const finish = () => { dragSize.delete(n.id); dragPos.delete(n.id); resizePreviewExpanded.delete(n.id); resizing.value = false; resizeSmooth.value = false }
+  pointerGesture(e, apply, (ev, moved) => {
+    const size = dragSize.get(n.id), pos = dragPos.get(n.id)
+    if (moved) {
       work.olnodePushUndo(true)
-      if(pos) work.olnodeSetCanvas(n.id,pos.x,pos.y)
-      if(size) {
-        work.olnodeSetSize(n.id,canW?size.w:null,canH?size.h:null)
-        if(n.kind==='container' && kidsOf(n).length) {
+      if (pos) work.olnodeSetCanvas(n.id, pos.x, pos.y)
+      if (size) {
+        work.olnodeSetSize(n.id, canW ? size.w : null, canH ? size.h : null)
+        if (n.kind === 'container' && !isFree && kidsOf(n).length) {
           setExpanded(n.id, shouldShowContainerContent(live.value, n, size.w, size.h, expandedSet.value))
         }
       }
     }
     finish()
-  },finish)
+  }, finish)
 }
 
 /* ---------- 容器右键色彩快捷栏（v0.4.2） ---------- */
@@ -1419,18 +1912,45 @@ function onCanvasCtx(e) {
   }
   if (e.target.closest?.('.oc-node, .oc-elabel, .oc-edge-hit, .oc-eedit, .rg-eedit, .oc-ctx')) return // 节点/连线/标签/浮层/菜单上不弹创建菜单（容器右键走调色板，连线右键开编辑浮层）
   const pt = canvasPt(e)
-  blankCtx.value = { x: e.clientX, y: e.clientY, px: pt.x, py: pt.y }
+  blankCtx.value = { x: e.clientX, y: e.clientY, px: pt.x, py: pt.y, laneId: null }
+}
+function onLaneBodyCtx(e, n) {
+  const pt = canvasPt(e)
+  blankCtx.value = { x: e.clientX, y: e.clientY, px: pt.x, py: pt.y, laneId: n.id }
+}
+function openLaneCtxFromBlank() {
+  const st = blankCtx.value
+  blankCtx.value = null
+  if (!st?.laneId) return
+  work.selOlnodeId = st.laneId
+  ctxMenu.value = { x: st.x, y: st.y, nodeId: st.laneId }
 }
 function onWheelC(e) {
   blankCtx.value = null
   onWheel(e)
 }
-function createAt(kind) {
+function createAt(kind, extra = {}) {
   const st = blankCtx.value
   blankCtx.value = null
   if (!st) return
-  addNodeAt(kind, { x: st.px, y: st.py }, kind === 'note' ? { title: '新便签' } : {})
+  const fields = kind === 'note' ? { title: '新便签', ...extra } : { ...extra }
+  const row = addNodeAt(kind, { x: st.px, y: st.py }, fields)
+  if (row && extra.containerLayout === 'free') setExpanded(row.id, true)
+  else if (row && row.parentId) ensureLaneFitsChild(row.parentId, row.id)
 }
+function applyCanvasHistory(direction) {
+  if (work.aiApplying) return
+  placement.cancel()
+  cancelGesture?.()
+  const changed = direction === 'undo' ? work.olnodeUndo() : work.olnodeRedo()
+  if (!changed) return
+  selectedEdgeKey.value = null
+  flowMode.value = 'idle'
+  closeFloaters()
+  if (drawerId.value && !nodeById(drawerId.value)) drawerId.value = null
+  for (const id of picked) if (!nodeById(id)) picked.delete(id)
+}
+
 /* Delete 键删除选中模块（输入态不劫持） */
 function onKey(e) {
   if (e.key === 'Escape') {
@@ -1445,6 +1965,8 @@ function onKey(e) {
     drawerId.value = null
     searchOpen.value = false
     groupDetailsOpen.value = false
+    laneColorOpen.value = false
+    if (selectedFreeLane.value) work.selOlnodeId = null
     return
   }
   const t = e.target
@@ -1460,9 +1982,8 @@ function onKey(e) {
     if (selectedEdge.value) {e.preventDefault();deleteSelectedEdge();return}
     if (work.selOlnodeId && visibleIdSet.value.has(work.selOlnodeId)) {
       e.preventDefault()
-      work.olnodeRemove(work.selOlnodeId)
-      work.selOlnodeId = null
-      drawerId.value = null
+      const node = nodeById(work.selOlnodeId)
+      if (node) onRemove(node)
     }
     return
   }
@@ -1474,20 +1995,17 @@ function onKey(e) {
     const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
     const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
     work.olnodePushUndo()
-    work.olnodeSetCanvas(n.id, (n.canvasX ?? 0) + dx, (n.canvasY ?? 0) + dy)
+    shiftNodeTree(n.id, dx, dy)
     return
   }
-  if (!(e.ctrlKey || e.metaKey)) return
-  cancelGesture?.()
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing || e.defaultPrevented) return
+  if (t?.closest?.('select, [role="textbox"], [role="dialog"], .n-modal')) return
   const k = e.key.toLowerCase()
-  if (k === 'z' && !e.shiftKey) {
-    e.preventDefault()
-    work.olnodeUndo()
-  } else if (k === 'y' || (k === 'z' && e.shiftKey)) {
-    e.preventDefault()
-    work.olnodeRedo()
-  }
-}function onNodeCtx(e, n) {
+  if (k !== 'z' && k !== 'y') return
+  e.preventDefault()
+  applyCanvasHistory(k === 'z' && !e.shiftKey ? 'undo' : 'redo')
+}
+function onNodeCtx(e, n) {
   e.preventDefault()
   work.selOlnodeId = n.id
   ctxMenu.value = { x: e.clientX, y: e.clientY, nodeId: n.id }
@@ -1503,7 +2021,14 @@ function ctxAct(kind) {
   else if (kind === 'mtype') cycleMtype(n)
   else if (kind === 'pin') work.olnodeSetPin(n.id, !n.pin)
   else if (kind === 'fold') work.olnodeToggleFold(n.id)
-  else if (kind === 'settings') {
+  else if (kind === 'layout') {
+    ctxMenu.value = null
+    toggleContainerLayout(n.id)
+    return
+  } else if (kind === 'laneHeader') {
+    toggleLaneHeader(n.id)
+    return
+  } else if (kind === 'settings') {
     ctxMenu.value = null
     drawerId.value = n.id
     return
@@ -1640,7 +2165,7 @@ function hostAllowed(endpoint,exclude) {
 }
 function snapEndpoint(pt,exclude) {
   const radius=12/zoom.value
-  const nodes=[...visNodes.value, ...miniItems.value.map(i=>i.node)].reverse().sort((a,b)=>(a.kind==='container')-(b.kind==='container'))
+  const nodes=[...renderNodes.value, ...miniItems.value.map(i=>i.node)].reverse().sort((a,b)=>(a.kind==='container')-(b.kind==='container'))
   let best=null
   for(const n of nodes) for(const [side,p] of Object.entries(portsOf(n))) {
     const d=Math.hypot(p.x-pt.x,p.y-pt.y)
@@ -1855,6 +2380,11 @@ function closeFloaters() {
   editTitle.value = null
 }
 function onWinDown(e) {
+  if (laneColorOpen.value && !e.target.closest?.('.oc-lane-toolbar')) laneColorOpen.value = false
+  if (selectedFreeLane.value && e.target.closest?.('.oc-canvas') && !e.target.closest?.('.oc-node, .oc-mini, .oc-lane-toolbar, .oc-ctx, .oc-edge-hit, .oc-elabel, .oc-junc-hit')) {
+    work.selOlnodeId = null
+  }
+  if (e.target.closest?.('.oc-lane-toolbar')) return
   if (!e.target.closest?.('.oc-edge-hit,.oc-elabel,.oc-route-handle,.oc-endpoint,.oc-endpoint-control,.oc-edge-tools,.oc-eedit,.oc-apt,.oc-junc')) {selectedEdgeKey.value=null;flowMode.value='idle'}
   /* 浮层与其落点数据（edgeCtx）同生共死：点浮层/连线外即一并关闭 */
   if (edgeEdit.value && !e.target.closest?.('.oc-eedit, .oc-edge-hit, .oc-elabel')) {
@@ -1872,17 +2402,45 @@ function onWinDown(e) {
 }
 
 /* ---------- 节点操作 ---------- */
+function dissolveContainer(n) {
+  if (!n || n.kind !== 'container' || work.aiApplying) return
+  const plan = work.olnodeDissolvePlan(n.id)
+  if (!plan) return
+  const note = plan.keepNote ? '摘要或容器自身的连线会保留在同名便签中。' : ''
+  if (!window.confirm('解散「' + (n.title || '容器') + '」？内部 ' + plan.count + ' 个模块将移到上一层，保留原有连线。' + note)) return
+  if (!work.olnodeDissolve(n.id)) return
+  drawerId.value = null
+  ctxMenu.value = null
+  work.selOlnodeId = null
+  window.$msg?.success('已解散，可撤销')
+}
+
 function onRemove(n) {
-  const kids = work.olnodeChildren(n.id).length
+  const kids = work.olnodeDescendants(n.id).length
   const label = n.title || KIND_META[n.kind]?.label || '模块'
-  if (kids && !window.confirm(`删除「${label}」及其全部 ${kids} 个子模块？`)) return
+  if (kids && !window.confirm(containerRemovalText(label, kids))) return
   const removedScope = scopeId.value && (scopeId.value === n.id || work.olnodeDescendants(n.id).some((d) => d.id === scopeId.value))
   if (work.selOlnodeId === n.id || work.olnodeDescendants(n.id).some((d) => d.id === work.selOlnodeId)) work.selOlnodeId = null
   drawerId.value = null
   work.olnodeRemove(n.id)
   if (removedScope) nextTick(() => focusScope(n.parentId || null, { animate: false, restore: false }))
 }
-function onDblNode(n) {
+function onDblNode(n, event) {
+  if (isFreeContainer(n)) {
+    if (!isExpanded(n.id)) {
+      toggleInline(n.id)
+      return
+    }
+    if (!event?.target?.closest?.('.oc-lane-head')) {
+      if (event) {
+        const row = addNodeAt('event', canvasPt(event))
+        if (row && row.parentId === n.id) ensureLaneFitsChild(n.id, row.id)
+      }
+      return
+    }
+    drawerId.value = n.id
+    return
+  }
   if (n.kind === 'anchor' && n.refId) {
     work.navTo('chapters', n.refId)
     return
@@ -1977,7 +2535,7 @@ function nodeStyle(n) {
     // 非容器一律显式高度：与 rectOf（连线锚点/容器派生盒）一致，高度拖拽才能生效；
     // 编辑态给足最小编辑区（否则 absolute 编辑器撑不开节点，内容不可见）
     height: n.kind === 'container' ? r.h + 'px' : editing ? Math.max(r.h, 96) + 'px' : Math.max(r.h, 36) + 'px',
-    zIndex: editing ? 8 : n.kind === 'container' ? 1 : work.selOlnodeId === n.id ? 6 : 3,
+    zIndex: editing ? 8 : n.kind === 'container' ? (isFreeContainer(n) ? 0 : 1) : work.selOlnodeId === n.id ? 6 : 3,
     ...(n.kind === 'container' ? { '--bc': branchColor(n) } : {})
   }
 }
@@ -2009,6 +2567,10 @@ function shapePoly(n) {
 
 /* ---------- 新建与骨架模板 ---------- */
 function newNodeSize(node) {
+  if (node.kind === 'container' && node.containerLayout === 'free') {
+    const exp = freeExpandedSize(node)
+    return { w: exp.w, h: exp.h }
+  }
   const size = node.kind === 'container'
     ? { w: SCOPE_METRICS.cardW, h: SCOPE_METRICS.collapsedH }
     : effSize(node, cardDensity.value)
@@ -2023,7 +2585,13 @@ function createPlacedNode(node, rect) {
     window.$msg?.warning('关联的章节或卷已不存在，请重新选择')
     return
   }
-  const row = work.olnodeAdd(scopeId.value, { ...node, canvasX: rect.x, canvasY: rect.y })
+  const lane = node.kind !== 'container' ? findFreeContainerAt({ x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 }) : null
+  const row = work.olnodeAdd(lane ? lane.id : scopeId.value, { ...node, canvasX: rect.x, canvasY: rect.y })
+  if (row && row.kind === 'container' && row.containerLayout === 'free') {
+    setExpanded(row.id, true)
+  } else if (row && lane) {
+    ensureLaneFitsChild(lane.id, row.id)
+  }
   work.selOlnodeId = row.id
   if (row.kind === 'cite') chooseCitation(row)
 }
@@ -2049,13 +2617,13 @@ function onCanvasDoubleClick() {
 }
 function addNodeAt(kind, pt, fields = {}) {
   const s = newNodeSize({ kind })
-  const spot = freeSpotFor(
-    [...visNodes.value.map((n) => rectOf(n)).filter(Boolean), ...miniItems.value.map((i) => rectOf(i.node)).filter(Boolean)],
-    s,
-    pt.x - s.w / 2,
-    pt.y - s.h / 2
-  )
-  const row = work.olnodeAdd(scopeId.value, {
+  const lane = kind !== 'container' ? findFreeContainerAt(pt) : null
+  const occupied = [
+    ...renderNodes.value.filter((n) => kind === 'container' || !(isFreeContainer(n) && isExpanded(n.id))).map((n) => rectOf(n)).filter(Boolean),
+    ...miniItems.value.map((i) => rectOf(i.node)).filter(Boolean)
+  ]
+  const spot = freeSpotFor(occupied, s, pt.x - s.w / 2, pt.y - s.h / 2)
+  const row = work.olnodeAdd(lane ? lane.id : scopeId.value, {
     kind,
     title: kind === 'event' ? '新事件' : kind === 'container' ? '新容器' : '',
     canvasX: spot.x,
@@ -2097,6 +2665,89 @@ function applyTemplate(t) {
 
 /* ---------- 断线定位 / 闪烁 ---------- */
 const brokenCycle = ref(0)
+const exportMenuOptions = [
+  { label: '导出 PNG 图片（2×）', key: 'png' },
+  { label: '导出矢量 SVG', key: 'svg' },
+  { label: '导出 PDF 文档', key: 'pdf' }
+]
+function isDarkCanvasTheme() {
+  const color = canvasEl.value ? getComputedStyle(canvasEl.value).color : ''
+  const m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i)
+  if (m) {
+    const lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255
+    return lum > 0.5
+  }
+  return document.documentElement.dataset.theme === 'dark'
+}
+async function onExportSelect(format) {
+  if (!renderNodes.value.length && !miniItems.value.length) {
+    window.$msg?.warning('当前画布暂无可导出的内容')
+    return
+  }
+  try {
+    const mapExportNode = (n, rect, isMini = false) => ({
+      id: n.id,
+      kind: n.kind,
+      shape: n.shape || 'process',
+      title: n.kind === 'container' ? (n.title || '容器') : labelOf(n),
+      summary: n.kind === 'container'
+        ? containerSummary(n)
+        : (n.kind === 'volume' ? subOf(n) : plainText(n).trim() || subOf(n)),
+      chapter: n.chapter || '',
+      status: n.status || '',
+      mtype: n.mtype || '',
+      association: !isMini && n.kind === 'event' ? (eventLinksById.value.get(n.id)?.chapter || '') : '',
+      color: n.kind === 'container' ? branchColor(n) : '',
+      containerLayout: n.containerLayout || 'grid',
+      laneHeader: n.laneHeader || 'left',
+      expanded: n.kind === 'container' ? isExpanded(n.id) : false,
+      progress: n.kind === 'container' ? containerProgress(n) : null,
+      rect,
+      isMini
+    })
+    const exportNodes = [
+      ...renderNodes.value.map((n) => mapExportNode(n, rectOf(n), false)),
+      ...miniItems.value.map((item) => mapExportNode(item.node, rectOf(item.node) || item.rect, true))
+    ].filter((x) => x.rect)
+    const exportEdges = edges.value.map((e) => ({
+      d: e.d,
+      dTrim: e.dTrim,
+      color: e.color,
+      dashed: e.dashed,
+      width: relEdgeWidth(e.rel),
+      arrow: e.arrow,
+      a: e.a,
+      b: e.b,
+      pts: e.pts,
+      samples: e.samples,
+      c1: e.c1,
+      c2: e.c2,
+      mid: e.mid,
+      label: e.label,
+      labelBg: e.labelBg,
+      labelLight: e.labelLight,
+      status: e.status
+    }))
+    const workTitle = work.work?.title || '大纲'
+    const layerName = scopeId.value ? (nodeById(scopeId.value)?.title || '容器') : '全书大纲'
+    const res = await exportOutlineCanvas({
+      format,
+      fileName: `${workTitle}-${layerName}`,
+      title: `${workTitle} · ${layerName}`,
+      nodes: exportNodes,
+      edges: exportEdges,
+      decor: edgeDecor.value,
+      junctions: junctionItems.value,
+      theme: { dark: isDarkCanvasTheme() }
+    })
+    if (!res?.canceled) {
+      window.$msg?.success(`已导出 ${format.toUpperCase()} 文件`)
+    }
+  } catch (err) {
+    console.error('[outline-export]', err)
+    window.$msg?.error(`导出失败：${err?.message || err}`)
+  }
+}
 const arrowsGlyph = (a) => ({ '->': '→', '<->': '↔', '--': '—' }[a] || '→')
 const edgeStyleLabel = computed(() => (work.canvasPrefs.edgeStyle === 'ortho' ? '折线' : '曲线'))
 /* 自定义模块类型（8.8.2-G2）：mtype 循环赋值（无 → 类型1 → … → 无） */
@@ -2212,7 +2863,7 @@ onBeforeUnmount(() => {
     <div class="om-toolbar oc-toolbar">
       <div class="oc-module-tools">
         <template v-for="tool in ADD_TOOLS" :key="tool.kind">
-          <NDropdown :class="museumPopoverClass" :data-glaze-light="museumLight" v-if="tool.kind === 'anchor' || tool.kind === 'volume'" trigger="click" :options="tool.kind === 'anchor' ? anchorMenuOptions : volumeMenuOptions" @select="onModuleSelect(tool.kind, $event)">
+          <NDropdown :class="museumPopoverClass" :data-glaze-light="museumLight" v-if="tool.kind === 'anchor' || tool.kind === 'volume' || tool.kind === 'container'" trigger="click" :options="tool.kind === 'anchor' ? anchorMenuOptions : tool.kind === 'volume' ? volumeMenuOptions : containerMenuOptions" @select="onModuleSelect(tool.kind, $event)">
             <button type="button" :title="'添加'+tool.label" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }"><OIcon :name="tool.icon" :size="14" />{{ tool.label }}</button>
           </NDropdown>
           <button v-else type="button" :title="'添加'+tool.label" :aria-pressed="placementDraft?.kind === tool.kind" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }" @click="startPlacement(tool.kind)"><OIcon :name="tool.icon" :size="14" />{{ tool.label }}</button>
@@ -2221,6 +2872,9 @@ onBeforeUnmount(() => {
       <button class="oc-chip" type="button" :class="{on:viewMulti}" :aria-pressed="viewMulti" @click="toggleMulti">多选</button>
       <span class="oc-count">{{ visNodes.length }} 模块 · {{ edges.length }} 连线</span>
       <div class="oc-line-modes" aria-label="连线样式"><button type="button" :aria-pressed="work.canvasPrefs.edgeStyle !== 'ortho'" @click="setPref('edgeStyle','bezier')">流畅曲线</button><button type="button" :aria-pressed="work.canvasPrefs.edgeStyle === 'ortho'" @click="setPref('edgeStyle','ortho')">圆角折线</button></div>
+      <NDropdown v-if="visNodes.length || miniItems.length" :class="museumPopoverClass" :data-glaze-light="museumLight" trigger="click" :options="exportMenuOptions" placement="bottom-end" @select="onExportSelect">
+        <button class="oc-chip" type="button" title="导出画布为 PNG / SVG / PDF"><OIcon name="download" :size="12" /> 导出画布 ▾</button>
+      </NDropdown>
       <NPopover :class="museumPopoverClass" :data-glaze-light="museumLight" trigger="click" :show-arrow="false">
         <template #trigger>
           <span class="oc-chip" title="画布设置：连线粗细等"><OIcon name="gear" :size="12" /> 设置</span>
@@ -2244,8 +2898,8 @@ onBeforeUnmount(() => {
           <div class="oc-settings-tip">画布透明度只影响底色与点阵，模块和连线保持不透明；线型与箭头方向在连线编辑浮层中按条设置。</div>
         </div>
       </NPopover>
-      <button class="om-btn" title="撤销 (Ctrl+Z)" @click="work.olnodeUndo()">↶</button>
-      <button class="om-btn" title="重做 (Ctrl+Y)" @click="work.olnodeRedo()">↷</button>
+      <button type="button" class="om-btn text" title="撤销 (Ctrl+Z)" :disabled="work.aiApplying || !work.olUndo.length" @click="applyCanvasHistory('undo')">撤销</button>
+      <button type="button" class="om-btn text" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" :disabled="work.aiApplying || !work.olRedo.length" @click="applyCanvasHistory('redo')">重做</button>
       <div class="oc-zoom-controls"><button class="om-btn" title="缩小" @click="zoom = Math.max(0.3, zoom - 0.15)"><OIcon name="minus" :size="13" /></button>
       <button class="oc-zoom" title="恢复 100% 缩放" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
       <button class="om-btn" title="放大" @click="zoom = Math.min(2.2, zoom + 0.15)"><OIcon name="plus" :size="13" /></button>
@@ -2307,45 +2961,79 @@ onBeforeUnmount(() => {
             <circle v-for="end in ['source', 'target']" :key="end" class="oc-endpoint" :data-end="end" :cx="end === 'source' ? selectedEdge.a.x : selectedEdge.b.x" :cy="end === 'source' ? selectedEdge.a.y : selectedEdge.b.y" :r="5 / zoom" vector-effect="non-scaling-stroke" @mousedown.stop="startReconnect($event, selectedEdge, end)"><title>拖动以重连{{ end === 'source' ? '起点' : '终点' }}</title></circle>
             <circle v-for="h in routeHandles" :key="h.key" class="oc-route-handle" :class="{ horizontal: h.horizontal, curve: h.curve }" :cx="h.point.x" :cy="h.point.y" :r="4 / zoom" vector-effect="non-scaling-stroke" @mousedown.stop="startRouteAdjust($event, h)"><title>{{ h.curve ? '拖动调整曲线路径' : '沿垂直方向拖动线段' }}</title></circle>
           </g>
+          <line
+            v-for="(g, i) in laneSnapGuides"
+            :key="'sg-' + i"
+            class="oc-lane-snap-guide"
+            :x1="g.orientation === 'v' ? g.pos : g.from"
+            :y1="g.orientation === 'v' ? g.from : g.pos"
+            :x2="g.orientation === 'v' ? g.pos : g.to"
+            :y2="g.orientation === 'v' ? g.to : g.pos"
+            vector-effect="non-scaling-stroke"
+          />
         </svg>
 
-        <!-- 容器 / 节点层 -->
+        <!-- 容器 / 节点层（含自由泳道容器及其内部完整子节点） -->
         <div
-          v-for="n in visNodes"
+          v-for="n in renderNodes"
           :key="n.id"
           class="oc-node"
           :data-node-id="n.id"
-          :class="['oc-' + n.kind, 'sh-' + (n.shape || 'process'), { sel: work.selOlnodeId === n.id, flash: flashIds.has(n.id), pinned: n.pin, resizing: resizing === n.id, 'oc-small-card': n.kind !== 'container' && rectOf(n).h < 92, 'resize-smooth': resizeSmooth && resizing === n.id, editing: editText && editText.id === n.id, 'drop-target': miniDrag && miniDrag.moved && miniDrag.targetId === n.id }]"
+          :class="['oc-' + n.kind, 'sh-' + (n.shape || 'process'), { 'oc-lane-free': isFreeContainer(n), 'oc-lane-open': isFreeContainer(n) && isExpanded(n.id), 'oc-lane-collapsed': isFreeContainer(n) && !isExpanded(n.id), 'oc-lane-top': isFreeContainer(n) && freeContainerHeader(n) === 'top', 'oc-lane-left': isFreeContainer(n) && freeContainerHeader(n) !== 'top', 'oc-lane-drop-in': isFreeContainer(n) && (nodeDrag?.targetLaneId === n.id || (miniDrag && miniDrag.moved && miniDrag.targetId === n.id)), 'oc-lane-drop-out': isFreeContainer(n) && nodeDrag?.detachingLaneId === n.id, sel: work.selOlnodeId === n.id, flash: flashIds.has(n.id), pinned: n.pin, resizing: resizing === n.id, 'oc-small-card': n.kind !== 'container' && rectOf(n).h < 92, 'resize-smooth': resizeSmooth && resizing === n.id, editing: editText && editText.id === n.id, 'drop-target': (miniDrag && miniDrag.moved && miniDrag.targetId === n.id) || (nodeDrag && nodeDrag.targetLaneId === n.id && !isFreeContainer(n)) }]"
           :style="nodeStyle(n)"
           :data-outline-citation="n.kind === 'cite' && n.refId ? '' : null"
           :data-dl-target="n.kind === 'cite' && n.refId ? n.refId : null"
           :data-dl-title="n.kind === 'cite' ? labelOf(n) : null"
           @mousedown="onNodeDown($event, n)"
-          @dblclick.stop="onDblNode(n)"
+          @dblclick.stop="onDblNode(n, $event)"
           @click.stop="n.kind === 'cite' && !viewMulti && selectMini(n)"
           @contextmenu.prevent="onNodeCtx($event, n)"
         >
           <template v-if="n.kind === 'container'">
-            <button class="oc-inline-toggle" type="button" :aria-expanded="isExpanded(n.id)" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @click.stop="toggleInline(n.id)">{{ isExpanded(n.id) ? '折叠 −' : '展开 ＋' }}</button>
-            <div class="oc-cmeta"><span class="oc-container-kind">容器</span>
-              <span class="oc-cchapter">{{ n.chapter || '故事片段' }}</span>
-              <span v-if="containerProgress(n).blocks">{{ containerProgress(n).blocks }} 个子容器</span>
-            </div>
-            <div class="oc-chead">
-              <button class="oc-caret" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @click.stop="toggleInline(n.id)"><OIcon :name="isExpanded(n.id) ? 'caret-down' : 'caret-right'" :size="11" /></button>
-              <span class="oc-ctitle">{{ n.title || '容器' }}</span>
-            </div>
-            <p class="oc-csummary">{{ containerSummary(n) }}</p>
-            <div class="oc-cprogress">
-              <span class="oc-state-dot" :style="{ '--state-color': containerProgress(n).complete ? '#78977b' : containerProgress(n).done ? '#b29a65' : '#b8bfa9' }" />
-              <span>{{ containerProgress(n).complete ? '已完成' : containerProgress(n).done ? '进行中' : '待展开' }}</span>
-              <div class="bar"><i :style="{ width: containerProgress(n).pct + '%' }" /></div>
-              <span class="done">{{ containerProgress(n).total ? containerProgress(n).done + ' / ' + containerProgress(n).total : '待添加事件' }}</span>
-            </div>
-            <div class="oc-cfoot">
-              <button class="enter" type="button" @click.stop="focusScope(n.id)">进入容器 ↗</button>
-              <button class="inspect" type="button" @click.stop="drawerId = n.id">设置</button>
-            </div>
+            <template v-if="isFreeContainer(n) && isExpanded(n.id)">
+              <div class="oc-lane-head" @contextmenu.prevent.stop="onNodeCtx($event, n)">
+                <span class="oc-lane-accent" aria-hidden="true" />
+                <button type="button" class="oc-lane-fold" title="收起泳道" aria-label="收起泳道" @mousedown.stop @dblclick.stop @click.stop="toggleInline(n.id)"><OIcon name="caret-down" :size="11" /></button>
+                <span class="oc-lane-title" :title="n.title || '自由泳道'">{{ n.title || '自由泳道' }}</span>
+                <span v-if="n.chapter" class="oc-lane-chapter">{{ n.chapter }}</span>
+                <span class="oc-lane-count" :title="`包含 ${kidsOf(n).length} 个子模块`">{{ kidsOf(n).length }}</span>
+              </div>
+              <div class="oc-lane-body" @contextmenu.prevent.stop="onLaneBodyCtx($event, n)">
+                <div v-if="!kidsOf(n).length" class="oc-lane-empty" aria-hidden="true">双击新建事件 · 拖入卡片自动归道</div>
+              </div>
+            </template>
+            <template v-else-if="isFreeContainer(n)">
+              <div class="oc-lane-head oc-lane-collapsed-bar" @contextmenu.prevent.stop="onNodeCtx($event, n)">
+                <span class="oc-lane-accent" aria-hidden="true" />
+                <button type="button" class="oc-lane-fold" title="展开泳道" aria-label="展开泳道" @mousedown.stop @dblclick.stop @click.stop="toggleInline(n.id)"><OIcon name="caret-right" :size="11" /></button>
+                <span class="oc-lane-title" :title="n.title || '自由泳道'">{{ n.title || '自由泳道' }}</span>
+                <span v-if="n.chapter" class="oc-lane-chapter">{{ n.chapter }}</span>
+                <span class="oc-lane-count">{{ kidsOf(n).length }} 项</span>
+              </div>
+            </template>
+            <template v-else>
+              <button class="oc-inline-toggle" type="button" :aria-expanded="isExpanded(n.id)" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @click.stop="toggleInline(n.id)">{{ isExpanded(n.id) ? '折叠 −' : '展开 ＋' }}</button>
+              <div class="oc-cmeta"><span class="oc-container-kind">{{ isFreeContainer(n) ? '自由泳道' : '容器' }}</span>
+                <span class="oc-cchapter">{{ n.chapter || '故事片段' }}</span>
+                <span v-if="containerProgress(n).blocks">{{ containerProgress(n).blocks }} 个子容器</span>
+              </div>
+              <div class="oc-chead">
+                <button class="oc-caret" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @click.stop="toggleInline(n.id)"><OIcon :name="isExpanded(n.id) ? 'caret-down' : 'caret-right'" :size="11" /></button>
+                <span class="oc-ctitle">{{ n.title || '容器' }}</span>
+              </div>
+              <p class="oc-csummary">{{ containerSummary(n) }}</p>
+              <div class="oc-cprogress">
+                <span class="oc-state-dot" :style="{ '--state-color': containerProgress(n).complete ? '#78977b' : containerProgress(n).done ? '#b29a65' : '#b8bfa9' }" />
+                <span>{{ containerProgress(n).complete ? '已完成' : containerProgress(n).done ? '进行中' : '待展开' }}</span>
+                <div class="bar"><i :style="{ width: containerProgress(n).pct + '%' }" /></div>
+                <span class="done">{{ containerProgress(n).total ? containerProgress(n).done + ' / ' + containerProgress(n).total : '待添加事件' }}</span>
+              </div>
+              <div class="oc-cfoot">
+                <button class="enter" type="button" @click.stop="focusScope(n.id)">进入容器 ↗</button>
+                <button class="lane-switch" type="button" :title="isFreeContainer(n) ? '恢复网格容器' : '切换为自由泳道'" @click.stop="toggleContainerLayout(n.id)">{{ isFreeContainer(n) ? '网格' : '自由泳道' }}</button>
+                <button class="inspect" type="button" @click.stop="drawerId = n.id">设置</button>
+              </div>
+            </template>
           </template>
           <template v-else>
             <span v-if="paperFor(n)" class="oc-paper" :class="paperClass(n)" :style="paperFor(n)" aria-hidden="true" />
@@ -2404,7 +3092,9 @@ onBeforeUnmount(() => {
           </template>
           <button v-if="viewMulti && n.parentId === scopeId" class="oc-pick-toggle" :class="{ on: picked.has(n.id) }" type="button" title="选择此模块" @mousedown.stop @click.stop="togglePick(n.id)">{{ picked.has(n.id) ? '✓' : '+' }}</button>
 
-          <span v-for="sd in ['top', 'right', 'bottom', 'left']" :key="sd" class="oc-apt" :class="{ 'snap-target': connecting?.candidate?.nodeId === n.id && connecting?.candidate?.side === sd }" :style="n.shape === 'para' && (sd === 'left' || sd === 'right') ? { [sd]: 'calc(6.8% - 4.5px)' } : null" :data-side="sd" :title="'拖到目标模块或连接点建立连线'" @mousedown="startConnect($event, n)" />
+          <template v-if="!(isFreeContainer(n) && isExpanded(n.id))">
+            <span v-for="sd in ['top', 'right', 'bottom', 'left']" :key="sd" class="oc-apt" :class="{ 'snap-target': connecting?.candidate?.nodeId === n.id && connecting?.candidate?.side === sd }" :style="n.shape === 'para' && (sd === 'left' || sd === 'right') ? { [sd]: 'calc(6.8% - 4.5px)' } : null" :data-side="sd" :title="'拖到目标模块或连接点建立连线'" @mousedown="startConnect($event, n)" />
+          </template>
           <span class="oc-rs" data-dir="e" title="拖拽调整宽度" @mousedown="startResize($event, n, 'e')" />
           <span class="oc-rs" data-dir="w" title="拖拽调整宽度" @mousedown="startResize($event, n, 'w')" />
           <span class="oc-rs" data-dir="s" title="拖拽调整高度" @mousedown="startResize($event, n, 's')" />
@@ -2566,6 +3256,28 @@ onBeforeUnmount(() => {
           @dblclick.stop="onEdgeDbl(e)"
           @contextmenu.prevent.stop="openEdgeCtxFromEvent($event, e)"
         >{{ e.status === 'blocked' ? '路径受阻' : e.label }}</div>
+
+        <!-- 选中自由泳道浮出轻量工具条 -->
+        <Teleport to=".app-root" v-if="selectedFreeLane">
+          <div class="oc-lane-toolbar" :class="museumPopoverClass" :data-glaze-light="museumLight" :style="laneToolbarStyle" role="toolbar" aria-label="泳道操作栏" @mousedown.stop @contextmenu.prevent.stop>
+            <button type="button" :title="isExpanded(selectedFreeLane.id) ? '收起为紧凑条' : '展开泳道'" @click="toggleInline(selectedFreeLane.id)">{{ isExpanded(selectedFreeLane.id) ? '收起' : '展开' }}</button>
+            <button type="button" :title="freeContainerHeader(selectedFreeLane) === 'top' ? '在右侧紧贴新增同高分栏' : '在下方紧贴新增同宽泳道'" @click="addSiblingLane(selectedFreeLane.id)">＋ 相邻泳道</button>
+            <button type="button" :title="freeContainerHeader(selectedFreeLane) === 'top' ? '切换为横向泳道（左标题栏）' : '切换为纵向分栏（顶标题栏）'" @click="toggleLaneHeader(selectedFreeLane.id)">{{ freeContainerHeader(selectedFreeLane) === 'top' ? '横泳道' : '竖分栏' }}</button>
+            <button v-if="isExpanded(selectedFreeLane.id) && kidsOf(selectedFreeLane).length" type="button" title="按泳道方向整理内部卡片并贴合边框" @click="tidyLane(selectedFreeLane.id)">整理泳道</button>
+            <div class="oc-lane-color-wrap">
+              <button type="button" class="oc-lane-color-btn" title="切换泳道色带" :aria-expanded="laneColorOpen" @click="laneColorOpen = !laneColorOpen">
+                <i class="oc-lane-color-dot" :style="{ background: branchColor(selectedFreeLane) }" />
+              </button>
+              <div v-if="laneColorOpen" class="oc-lane-color-pop" @mousedown.stop>
+                <button v-for="c in PALETTE" :key="c" type="button" class="oc-lane-sw" :class="{ on: branchColor(selectedFreeLane) === c }" :style="{ background: c }" :title="c" @click="applyLaneColor(selectedFreeLane.id, c)" />
+              </div>
+            </div>
+            <i class="oc-lane-sep" aria-hidden="true" />
+            <button type="button" title="切回卡片网格容器（保留当前泳道尺寸记忆）" @click="toggleContainerLayout(selectedFreeLane.id)">切回网格</button>
+            <button type="button" title="进入泳道内部独立视图 ↗" @click="focusScope(selectedFreeLane.id)">进入</button>
+            <button type="button" title="更多泳道设置与操作" @click="onNodeCtx($event, selectedFreeLane)">⋯</button>
+          </div>
+        </Teleport>
 
         <Teleport to=".app-root" v-if="selectedEdge && !connecting && flowMode !== 'adjust' && !edgeEdit">
           <div class="oc-edge-tools" :style="edgeToolsStyle" @mousedown.stop>
@@ -2742,6 +3454,8 @@ onBeforeUnmount(() => {
         @color="onDrawerColor"
         @enter="onDrawerEnter"
         @toggle-inline="onDrawerToggle"
+        @toggle-layout="drawerNode && toggleContainerLayout(drawerNode.id)"
+        @toggle-lane-header="drawerNode && toggleLaneHeader(drawerNode.id)"
         @move-out="onDrawerMoveOut"
         @remove="onDrawerRemove"
         @reveal="revealNode"
@@ -2766,19 +3480,31 @@ onBeforeUnmount(() => {
         <button v-if="ctxNode && ctxNode.kind !== 'container'" class="oc-ctx-item" title="在画布内编辑文字" @click="ctxAct('edit')"><OIcon name="edit" :size="13" /> 画布内编辑</button>
         <button v-if="ctxNode && work.olTypes.length" class="oc-ctx-item" :title="'自定义类型：' + (ctxNode.mtype || '无') + '（点击切换）'" @click="ctxAct('mtype')"><OIcon name="tag" :size="13" /> {{ ctxNode.mtype || '自定义类型' }} ▸</button>
         <button v-if="ctxNode" class="oc-ctx-item" :title="ctxNode.pin ? '取消固定（「整理」时将参与重排）' : '固定位置（「整理」时不动）'" @click="ctxAct('pin')"><OIcon name="pin" :size="13" /> {{ ctxNode.pin ? '取消固定' : '固定位置' }}</button>
+        <button v-if="ctxNode?.kind === 'container'" class="oc-ctx-item" :title="isFreeContainer(ctxNode) ? '恢复迷你卡网格容器' : '切换为自由摆位泳道'" @click="ctxAct('layout')"><OIcon name="rows" :size="13" /> {{ isFreeContainer(ctxNode) ? '恢复网格容器' : '切换为自由泳道' }}</button>
+        <button v-if="ctxNode && isFreeContainer(ctxNode)" class="oc-ctx-item" title="切换泳道标题栏在左侧或顶部" @click="ctxAct('laneHeader')"><OIcon name="shape" :size="13" /> 标题栏：{{ freeContainerHeader(ctxNode) === 'top' ? '顶部' : '左侧' }} ▸</button>
         <button v-if="ctxNode?.kind === 'container' && ctxNode.parentId" class="oc-ctx-item" title="把容器移到上一层" @click="ctxAct('moveout')"><OIcon name="arrow-up" :size="13" /> 移出上一层</button>
         <button v-if="ctxNode?.kind === 'container'" class="oc-ctx-item" title="折叠/展开侧栏与文本视图中的子模块" @click="ctxAct('fold')"><OIcon name="caret-right" :size="13" /> {{ ctxNode.fold ? '展开侧栏子项' : '折叠侧栏子项' }}</button>
         <button v-if="ctxNode && ui.experimentalAiEnabled" class="oc-ctx-item" :disabled="!ai.ready" :title="ai.ready ? '附带此节点，在对话中描述需求后发送' : AI_UNSET_HINT" @click="ctxAct('ai')"><OIcon name="star" :size="13" /> 发送给恍然梦</button>
+        <button v-if="ctxNode?.kind === 'container'" class="oc-ctx-item" @click="dissolveContainer(ctxNode)">解散容器，保留内容</button>
         <button v-if="ctxNode" class="oc-ctx-item oc-ctx-danger" title="删除模块（容器会连同子模块）" @click="ctxAct('remove')"><OIcon name="close" :size="13" /> 删除</button>
       </div>
     </div>
 
     <!-- 画布空白右键：选建模块（连接点必须在连线上右键创建） -->
     <div v-if="blankCtx" class="oc-ctx oc-blankctx" :style="{ left: blankCtx.x + 'px', top: blankCtx.y + 'px' }" @mousedown.stop>
-      <div class="oc-ctx-title">在此处新建模块</div>
+      <div class="oc-ctx-title">{{ blankCtx.laneId ? '在泳道内新建模块' : '在此处新建模块' }}</div>
       <button v-for="(m, k) in CREATE_KINDS" :key="k" class="oc-ctx-item" @click="createAt(k)">
         <OIcon :name="m.icon" :size="13" /> {{ m.label }}
       </button>
+      <template v-if="!blankCtx.laneId">
+        <div class="oc-ctx-sep" />
+        <button class="oc-ctx-item" @click="createAt('container', { title: '新泳道', containerLayout: 'free', laneHeader: 'left', w: SCOPE_METRICS.freeDefaultW, h: SCOPE_METRICS.freeDefaultH, freeW: SCOPE_METRICS.freeDefaultW, freeH: SCOPE_METRICS.freeDefaultH, manualW: true, manualH: true })"><OIcon name="rows" :size="13" /> 横向泳道</button>
+        <button class="oc-ctx-item" @click="createAt('container', { title: '新分栏', containerLayout: 'free', laneHeader: 'top', w: SCOPE_METRICS.freeTopDefaultW, h: SCOPE_METRICS.freeTopDefaultH, freeW: SCOPE_METRICS.freeTopDefaultW, freeH: SCOPE_METRICS.freeTopDefaultH, manualW: true, manualH: true })"><OIcon name="container" :size="13" /> 纵向分栏</button>
+      </template>
+      <template v-if="blankCtx.laneId">
+        <div class="oc-ctx-sep" />
+        <button class="oc-ctx-item" @click="openLaneCtxFromBlank"><OIcon name="gear" :size="13" /> 泳道操作与设置</button>
+      </template>
     </div>
 
     <!-- 连接点右键：仅删除 -->

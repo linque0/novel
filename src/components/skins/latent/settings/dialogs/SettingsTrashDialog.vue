@@ -4,9 +4,10 @@
  * 列表读全库软删条目：右栏写的是「此设备上的内容 N 项」，弹窗里的「全部 N」必须是同一个数，
  * 否则作者会以为还有条目没显示。还原/彻底删除仍走 work store 的既有动作（不直连 IndexedDB）。
  * 彻底删除的二次确认由页面换成另一个弹窗（openDialog 的语义就是替换），这里只上报请求。 */
-import { computed, inject, onMounted, ref } from 'vue'
-import { useWorkStore } from '../../../../../stores/work'
-import { kindLabel, loadTrash, purgeTrashRow, restoreTrashRow, TRASH_KINDS, formatStamp } from '../settings-data-actions.js'
+import { computed, inject, onMounted, ref, watch } from 'vue'
+import { useTrashReview } from '../../../../../composables/useTrashReview.js'
+import TrashReview from '../../../../../components/TrashReview.vue'
+import { kindLabel, TRASH_KINDS, formatStamp } from '../settings-data-actions.js'
 import { SETTINGS_TOAST_KEY } from '../settings-toast.js'
 import SettingsDialog from '../SettingsDialog.vue'
 
@@ -15,13 +16,13 @@ const props = defineProps({
 })
 const emit = defineEmits(['close', 'changed', 'purge', 'update:filter'])
 
-const work = useWorkStore()
 const toast = inject(SETTINGS_TOAST_KEY, null)
 
 const visible = ref(false)
-const rows = ref([])
-const counts = ref({ all: 0 })
-const error = ref('')
+const { rows, counts, error, busy, review, reload, cancel, start, check, confirm } = useTrashReview(row => {
+  toast?.show('已恢复「' + row.name + '」。')
+  emit('changed')
+})
 
 const tabs = computed(() => {
   const list = [{ kind: 'all', label: '全部', count: counts.value.all || 0 }]
@@ -34,17 +35,14 @@ const tabs = computed(() => {
 const filtered = computed(() => (props.filter === 'all' ? rows.value : rows.value.filter((row) => row.kind === props.filter)))
 
 function close() {
+  if (busy.value) return
   visible.value = false
   setTimeout(() => emit('close'), 0)
 }
 
-async function reload() {
-  const data = await loadTrash()
-  rows.value = data.rows
-  counts.value = data.counts
-  /* 筛掉的这一类被清空后回到「全部」，否则会停在一张空页上 */
-  if (props.filter !== 'all' && !data.counts[props.filter]) emit('update:filter', 'all')
-}
+watch(counts, data => {
+  if (props.filter !== 'all' && !data[props.filter]) emit('update:filter', 'all')
+})
 
 function pick(kind) {
   emit('update:filter', kind)
@@ -53,18 +51,6 @@ function pick(kind) {
 function stamp(row) {
   const text = formatStamp(row.deletedAt)
   return text ? `${kindLabel(row.kind)} · ${text}` : kindLabel(row.kind)
-}
-
-async function restore(row) {
-  error.value = ''
-  try {
-    const name = await restoreTrashRow(work, row)
-    await reload()
-    toast?.show(`已恢复「${name}」。`)
-    emit('changed')
-  } catch (err) {
-    error.value = String(err?.message || err)
-  }
 }
 
 function requestPurge(row) {
@@ -79,8 +65,9 @@ onMounted(async () => {
 </script>
 
 <template>
-  <SettingsDialog :open="visible" title="回收站" wide @update:open="close">
-    <div class="trash-tabs" role="group" aria-label="按内容筛选回收站">
+  <SettingsDialog :open="visible" :closable="!busy" :title="review ? '恢复清单' : '回收站'" wide @update:open="close">
+    <TrashReview v-if="review" :entry="review.row" :plan="review.plan" :busy="busy" @check="check" />
+    <div v-if="!review" class="trash-tabs" role="group" aria-label="按内容筛选回收站">
       <button
         v-for="tab in tabs"
         :key="tab.kind"
@@ -94,14 +81,19 @@ onMounted(async () => {
       </button>
     </div>
 
-    <div>
-      <div v-for="row in filtered" :key="row.id" class="trash-row">
+    <div v-if="!review">
+      <div v-for="row in filtered" :key="row.table + ':' + row.id" class="trash-row">
         <div>
           <strong>{{ row.name }}</strong>
-          <small>{{ stamp(row) }}</small>
+          <small>{{ row.work }} · {{ row.path }} · {{ row.childCount }} 个子项</small>
+          <small>{{ stamp(row) }} · {{ row.trashBatchId ? '批次 ' + row.trashBatchId.slice(0, 8) : '旧记录' }}</small>
+          <small v-if="row.action === 'dissolve'">解散时移至「{{ row.target }}」</small>
+          <small v-if="row.legacy && row.table === 'volumes'">缺少原成员记录，只能恢复空卷。</small>
+          <small v-if="row.legacy && row.table === 'characters'">旧版已物理删除的关系和坐标无法自动重建。</small>
+          <small v-if="row.blocked">请先恢复所属作品。</small>
         </div>
-        <button type="button" class="btn small" data-act="trash-restore" :data-id="row.id" @click="restore(row)">恢复</button>
-        <button type="button" class="btn soft small" data-act="trash-purge" :data-id="row.id" @click="requestPurge(row)">彻底删除</button>
+        <button type="button" class="btn small" data-act="trash-restore" :data-id="row.id" :disabled="busy || row.blocked" @click="start(row)">恢复</button>
+        <button type="button" class="btn soft small" v-if="row.canPurge" data-act="trash-purge" :data-id="row.id" :disabled="busy || row.blocked" @click="requestPurge(row)">彻底删除</button>
       </div>
       <div v-if="!filtered.length" class="empty">
         <h2>回收站是空的</h2>
@@ -110,7 +102,11 @@ onMounted(async () => {
     </div>
 
     <template #footer>
-      <button type="button" class="btn" data-act="dialog-close" @click="close">完成</button>
+      <template v-if="review">
+        <button type="button" class="btn" :disabled="busy" @click="cancel">取消</button>
+        <button type="button" class="btn primary" :disabled="busy" data-act="trash-confirm-restore" @click="confirm">确认恢复</button>
+      </template>
+      <button v-else type="button" class="btn" data-act="dialog-close" :disabled="busy" @click="close">完成</button>
     </template>
     <template #error>{{ error }}</template>
   </SettingsDialog>

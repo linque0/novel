@@ -275,6 +275,7 @@ function waitPaintFrame(signal) {
 }
 
 export function createInkTransition(canvas, getScene) {
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')
   let renderer
   let disposed = false
   let disposeSurface
@@ -305,7 +306,7 @@ export function createInkTransition(canvas, getScene) {
     if (disposed) return
     const run = () => {
       warmupIdle = undefined
-      if (disposed || document.hidden || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+      if (disposed || document.hidden || reducedMotion?.matches) return
       loadSnapdom().catch(() => {})
       if (renderer) return
       try {
@@ -377,7 +378,7 @@ export function createInkTransition(canvas, getScene) {
   function scheduleIdlePrecapture(root) {
     cancelPrecapture()
     if (disposed || !root || document.hidden || disposeSurface) return
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    if (reducedMotion?.matches) return
     const run = () => {
       precaptureIdle = undefined
       if (disposed || document.hidden || disposeSurface || !root.isConnected) return
@@ -481,7 +482,7 @@ export function createInkTransition(canvas, getScene) {
     cancelPrecapture()
     const root = getScene()
     const backdrop = root && getTransitionBackdrop(root)
-    if (disposed || document.hidden || !backdrop?.transitionFrame()) return null
+    if (disposed || signal.aborted || document.hidden || reducedMotion?.matches || !backdrop?.transitionFrame()) return null
     const rect = root.getBoundingClientRect()
     if (rect.width < 1 || rect.height < 1) return null
     attachSceneObserver(root)
@@ -493,7 +494,7 @@ export function createInkTransition(canvas, getScene) {
       moduleCache.set(sceneCacheKey(root, rect), computeSceneFingerprint(root, rect), outgoing)
     }
     cachedScene = null
-    if (signal.aborted || disposed || !root.isConnected ||
+    if (signal.aborted || disposed || reducedMotion?.matches || !root.isConnected ||
       document.hidden || !sameSceneRect(rect, root.getBoundingClientRect())) return null
     const source = backdrop.transitionFrame()
     if (!source) return null
@@ -532,6 +533,7 @@ export function createInkTransition(canvas, getScene) {
       signal.removeEventListener('abort', cleanup)
       window.removeEventListener('resize', cleanup)
       document.removeEventListener('visibilitychange', cleanup)
+      reducedMotion?.removeEventListener?.('change', cleanup)
       canvas.hidden = true
       const doneTarget = transitionTarget
       const rTok = rootToken
@@ -612,6 +614,7 @@ export function createInkTransition(canvas, getScene) {
     signal.addEventListener('abort', cleanup, { once: true })
     window.addEventListener('resize', cleanup, { once: true })
     document.addEventListener('visibilitychange', cleanup, { once: true })
+    reducedMotion?.addEventListener?.('change', cleanup, { once: true })
 
     return {
       async play() {

@@ -6,8 +6,7 @@ const { museumPopoverClass, museumLight } = useGlazeMuseum()
  * 跨窗口安全：
  * - 改偏好 → ui.setPref 内广播 prefs-changed，其余窗口即时重载；
  * - 导入 / 回收站还原改动作品集合 → 关闭弹窗时广播 works-changed 刷新书架；
- * - 恢复备份 → 先广播 db-restore-begin（全部窗口 flushAll+discardPending，v1.0.22 防覆盖纪律），
- *   恢复完成后广播 db-restored 全员整体重载。
+ * - 备份恢复统一由恢复服务处理各窗口的确认和重载。
  */
 import { h, ref, onMounted, watch, computed } from 'vue'
 import { NButton, NSelect, NTag, NCheckbox, NSwitch } from 'naive-ui'
@@ -113,13 +112,8 @@ async function onBackup() {
 async function onRestore() {
   const files = await pickFiles(['json'])
   if (!files.length) return
-  /* 先让全部窗口（含自身）冲刷并丢弃在途脏数据，再执行恢复，防止旧状态写回恢复后的库 */
-  broadcastAppEvent('db-restore-begin')
-  await new Promise((r) => setTimeout(r, 200))
   try {
     await restoreBackup(files[0].data)
-    broadcastAppEvent('db-restored')
-    window.location.reload()
   } catch (e) {
     window.$msg?.error('恢复失败：' + e.message)
   }

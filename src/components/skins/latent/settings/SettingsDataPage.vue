@@ -20,8 +20,8 @@ import { libraryLocation } from '../../../../services/library.js'
 import { SETTINGS_CATALOG } from './settings-catalog.js'
 import { SETTINGS_TOAST_KEY } from './settings-toast.js'
 import {
-  applyBackupJson,
-  clearRestoreSnapshot,
+  previewUndo,
+  SNAPSHOT_TTL_MS,
   createBackup,
   formatBackupTime,
   formatCount,
@@ -72,9 +72,13 @@ const location = ref({
 const locationDir = ref('')
 const active = ref(null)
 const candidate = ref(null)
+const checkingBackup = ref(false)
+const undoAvailable = ref(false)
+let undoTimer
 const trashFilter = ref('all')
 const purgeRow = ref(null)
 const purgeOpen = ref(false)
+const purging = ref(false)
 const backingUp = ref(false)
 
 let alive = true
@@ -127,14 +131,18 @@ async function onBackup() {
 }
 
 /* 选文件 + 校验都在打开弹窗之前：读不出来或结构不符只提示，一个字节的数据都不动 */
-async function onRestore() {
+async function onRestore(undo = false) {
+  if (checkingBackup.value || active.value) return
+  checkingBackup.value = true
   try {
-    const parsed = await pickBackupCandidate()
-    if (!parsed) return
+    const parsed = await (undo ? previewUndo() : pickBackupCandidate())
+    if (!parsed || !alive || active.value) return
     candidate.value = parsed
     active.value = 'restore'
   } catch (err) {
     toast?.show(String(err?.message || err))
+  } finally {
+    checkingBackup.value = false
   }
 }
 
@@ -201,39 +209,40 @@ function closePurge(back = false) {
 
 async function confirmPurge() {
   const row = purgeRow.value
-  if (!row) return
+  if (!row || purging.value) return
+  purging.value = true
   try {
     await purgeTrashRow(work, row)
-    closePurge()
+    closePurge(true)
     toast?.show('条目已从回收站移除。')
     await refresh()
   } catch (err) {
     toast?.show(String(err?.message || err))
+  } finally {
+    purging.value = false
   }
 }
 
-/* 恢复备份会重载页面，所以「撤销」只能落在重载之后：读 sessionStorage 里的快照再恢复一次。
-   快照超过 10 分钟或写不进去就当没有，绝不弹一个点了没反应的取消。 */
+/* 撤销也是一次替换，重新预检、确认和保护当前库。取消或失败后保留原副本。 */
 function offerRestoreUndo() {
   const snapshot = readRestoreSnapshot()
   if (!snapshot) return
-  toast?.show('工作区已从备份恢复。', {
-    undo: async () => {
-      clearRestoreSnapshot()
-      try {
-        await applyBackupJson(snapshot.json)
-      } catch (err) {
-        toast?.show(String(err?.message || err))
-      }
-    }
-  })
+  undoAvailable.value = true
+  undoTimer = setTimeout(() => {
+    undoAvailable.value = false
+    readRestoreSnapshot()
+  }, Math.max(0, snapshot.at + SNAPSHOT_TTL_MS - Date.now() + 1))
+  toast?.show('已恢复备份。10 分钟内可在数据页撤销。', { undo: () => onRestore(true) })
 }
 
 onBeforeUnmount(() => {
+  window.removeEventListener('trash-changed', refresh)
+  clearTimeout(undoTimer)
   alive = false
 })
 
 onMounted(async () => {
+  window.addEventListener('trash-changed', refresh)
   await refresh()
   await loadLocation()
   offerRestoreUndo()
@@ -251,7 +260,7 @@ onMounted(async () => {
           <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v13m-5-5 5 5 5-5M3 17v4h18v-4" /></svg>
           <div>
             <strong>备份全部数据</strong>
-            <p>作品、章节、人物、设定与偏好的完整快照</p>
+            <p>包含章节历史、分卷恢复记录、草稿和附件，不含密钥</p>
           </div>
           <button type="button" class="btn" data-act="backup" aria-label="备份全部数据" @click="onBackup"><span>生成备份</span></button>
         </div>
@@ -261,8 +270,9 @@ onMounted(async () => {
             <strong>恢复备份</strong>
             <p>先检查备份内容，再替换当前工作区</p>
           </div>
-          <button type="button" class="btn" data-act="restore" aria-label="恢复备份" @click="onRestore"><span>选择备份</span></button>
+          <button type="button" class="btn" data-act="restore" aria-label="恢复备份" :disabled="checkingBackup" @click="onRestore()"><span>{{ checkingBackup ? '检查中…' : '选择备份' }}</span></button>
         </div>
+        <button v-if="undoAvailable" type="button" class="btn" :disabled="checkingBackup" @click="onRestore(true)">撤销上次恢复</button>
       </section>
 
       <section class="action-group">
@@ -327,7 +337,7 @@ onMounted(async () => {
           <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7" /></svg>
           <div>
             <strong>找回删除的内容</strong>
-            <p>恢复章节、人物、设定或灵感条目</p>
+            <p>恢复作品、分卷、章节、人物、设定或灵感</p>
           </div>
           <button type="button" class="btn" data-act="trash" aria-label="回收站" @click="onTrash"><span>查看</span></button>
         </div>
@@ -366,7 +376,7 @@ onMounted(async () => {
       @relocated="loadLocation"
     />
     <SettingsExportDialog v-if="active === 'export'" @close="active = null" @done="refresh" />
-    <SettingsRestoreDialog v-if="active === 'restore'" :candidate="candidate" @close="active = null" />
+    <SettingsRestoreDialog v-if="active === 'restore'" :candidate="candidate" @close="active = null; candidate = null" />
     <SettingsTrashDialog
       v-if="active === 'trash'"
       :filter="trashFilter"
@@ -376,12 +386,14 @@ onMounted(async () => {
       @purge="openPurge"
     />
 
-    <SettingsDialog v-if="purgeRow" :open="purgeOpen" title="彻底删除条目" @update:open="closePurge()">
-      <p>彻底删除「{{ purgeRow?.name }}」？</p>
+    <SettingsDialog v-if="purgeRow" :open="purgeOpen" :closable="!purging" title="彻底删除条目" @update:open="closePurge()">
+      <p>彻底删除《{{ purgeRow.work }}》中「{{ purgeRow.path }} / {{ purgeRow.name }}」？</p>
+      <p v-if="purgeRow.table === 'mubu'">将一并删除同批的 {{ purgeRow.childCount }} 个子项。</p>
+      <p v-if="purgeRow.table === 'characters'">该人物的关系和坐标也会被彻底删除。</p>
       <p class="dialog-note">此条目将从回收站移除，之后无法通过回收站找回。</p>
       <template #footer>
-        <button type="button" class="btn" data-act="trash-back" @click="closePurge(true)">保留条目</button>
-        <button type="button" class="btn danger" data-act="purge-confirm" @click="confirmPurge">彻底删除</button>
+        <button type="button" class="btn" :disabled="purging" data-act="trash-back" @click="closePurge(true)">保留条目</button>
+        <button type="button" class="btn danger" :disabled="purging" data-act="purge-confirm" @click="confirmPurge">彻底删除</button>
       </template>
     </SettingsDialog>
   </div>

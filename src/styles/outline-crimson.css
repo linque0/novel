@@ -163,3 +163,39 @@
 .app-root[data-skin='crimson'] [data-module='outline'] .om-wrap{--oc-canvas-color:#e9dfc5;--oc-canvas-dot:#b9a67d63}
 .app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-canvas{background:transparent;background-image:none;box-shadow:none}
 .app-root[data-skin='crimson'] [data-module='outline'] .ol-story-tree{max-height:none}
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bc, #8f4937) 5%, rgb(247 239 220 / .72));
+  border-color: color-mix(in srgb, var(--bc, #8f4937) 38%, #c9b58e);
+  box-shadow: 0 2px 10px #5b43260b;
+}
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.oc-lane-collapsed {
+  background: color-mix(in srgb, var(--bc, #8f4937) 8%, #f5ebd5);
+}
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.sel {
+  border-color: #b89858;
+  box-shadow: 0 0 0 2px #b8985838;
+}
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-head {
+  background: color-mix(in srgb, var(--bc, #8f4937) 10%, #f4e8ce);
+  border-color: #d0bd95;
+}
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.oc-lane-open.oc-lane-left .oc-lane-head { border-radius: 5px 0 0 5px; }
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.oc-lane-open.oc-lane-top .oc-lane-head { border-radius: 5px 5px 0 0; }
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-title { color: #51422b; }
+.app-root[data-skin='crimson'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free :is(.oc-lane-count, .oc-lane-empty, .oc-lane-fold) { color: #7f6b47; }
+.app-root[data-skin='crimson'] .oc-lane-toolbar {
+  background: #f6ecd6f2;
+  border-color: #c2aa79;
+  color: #5b472b;
+  box-shadow: 0 8px 22px #4c371d22;
+}
+.app-root[data-skin='crimson'] .oc-lane-toolbar > button:hover,
+.app-root[data-skin='crimson'] .oc-lane-toolbar .oc-lane-color-btn:hover {
+  background: #dfcca355;
+  color: #8f4937;
+}
+.app-root[data-skin='crimson'] .oc-lane-color-pop {
+  background: #f6ecd6;
+  border-color: #c2aa79;
+}

@@ -10,7 +10,8 @@ import {useWorkStore} from '../../../../stores/work'
 import {useUiStore} from '../../../../stores/ui'
 import {autosave} from '../../../../services/autosave'
 import {snippetCommandsFor} from '../../../../services/snippet-commands.js'
-import {matchesSnippetContent,snippetContentFingerprint} from '../../../../services/snippet-history.js'
+import {fingerprint,matchesSnippetDraft,snippetDraftBase} from '../../../../services/snippet-history.js'
+import {editorDrafts} from '../../../../services/editor-drafts.js'
 import {previewFor,targetById} from '../../../../services/doublelinks.js'
 import {openExternalUrl} from '../../../../services/external-url.js'
 import {pickFiles,arrayBufferToBlob,imageMime,IMAGE_EXTS} from '../../../../services/fileio'
@@ -24,13 +25,14 @@ import SnipImageLightbox from './SnipImageLightbox.vue'
 import SnipDialog from './SnipDialog.vue'
 import SnipModal from './SnipModal.vue'
 import {
- boardGroups,clampSnipSidebarWidth,joinContent,moveBefore,moveImageToCover,neighbourId,noteCounts,noteView,
- normalizeImages,normalizeLinks,normalizeTags,normalizeWebLinks,reconcileOrder,
+ boardGroups,clampSnipSidebarWidth,joinContent,moveBefore,neighbourId,noteCounts,noteView,
+ normalizeLinks,normalizeTags,reconcileOrder,snippetFields,reconcileSnippetDraft,
  snippetDropPlacement,snippetNavGroups,SNIP_CARD_COLORS,SNIP_SIDEBAR,stableTagOrder,splitNote,tagGroupId,UNTAGGED_GROUP,visibleNotes
 } from './snippet-model.js'
 import {createSnippetDragMotion} from './snippet-drag-motion.js'
 import '../../../../styles/skins/latent/snippets-fusion.css'
 const work=useWorkStore(),ui=useUiStore(),shell=ref(null),boardRef=ref(null),width=ref(innerWidth)
+const {attachments,preview}=editorDrafts(ui)
 const narrow=computed(()=>width.value<1200),drawer=computed(()=>width.value<950),phone=computed(()=>width.value<=680)
 const sidebarId = useId()
 const sidebarLabel = computed(() => ui.snipSidebarOpen ? '收起灵感侧栏' : '展开灵感侧栏')
@@ -69,10 +71,31 @@ const groups=computed(()=>{
 })
 const currentGroup=computed(()=>groups.value.some(g=>g.id===ui.snipGroup)?ui.snipGroup:groups.value[0]?.id||'')
 const selectedId=computed(()=>work.selSnippetId||''),selected=computed(()=>notes.value.find(n=>n.id===selectedId.value)||null),draft=computed(()=>ui.snipDrafts.edit[selectedId.value]||null),quick=computed(()=>ui.snipDrafts.quick||'')
-const editorActive=computed(()=>!!editorModal.value&&(editorModal.value.mode==='compose'||(!!selected.value&&selected.value.id===editorModal.value.id&&!selected.value.deletedAt)))
-const draftConflict=computed(()=>!!draft.value?.base&&!matchesSnippetContent(work.snippets.find(n=>n.id===selectedId.value),draft.value.base))
+const composeDraft=computed(()=>ui.snipDrafts.compose||null)
+const currentDraft=computed(()=>editorModal.value?.mode==='compose'?composeDraft.value:draft.value)
+const draftReady=computed(()=>ui.snipStateWorkId===work.work?.id&&!ui.snipPersistence.reading&&!ui.snipPersistence.readError)
+const editorActive=computed(()=>draftReady.value&&!!editorModal.value&&(editorModal.value.mode==='compose'||(!!selected.value&&selected.value.id===editorModal.value.id&&!selected.value.deletedAt)))
+const draftConflict=computed(()=>!!draft.value?.base&&!matchesSnippetDraft(work.snippets.find(n=>n.id===selectedId.value),draft.value.base))
 const showInspector=computed(()=>narrow.value?detailOpen.value:ui.snipInspector.board),knownTags=computed(()=>counts.value.tags.map(t=>t.tag))
-function assetUrlOf(assetId){void work.urlTick;return work.assetUrl(assetId)}
+const draftPreviews=ref({})
+function assetUrlOf(assetId){void work.urlTick;return work.assetUrl(assetId)||draftPreviews.value[assetId]||''}
+watch([()=>work.work?.id,()=>JSON.stringify((currentDraft.value?.images||[]).map(i=>i.assetId))],
+ async ([workId,encoded],[previousWork],onCleanup)=>{
+  let active=true
+  onCleanup(()=>{active=false})
+  const ids=JSON.parse(encoded)
+  const old=previousWork===workId?draftPreviews.value:{}
+  draftPreviews.value=Object.fromEntries(ids.filter(id=>old[id]).map(id=>[id,old[id]]))
+  for(const id of ids){
+   if(!active||work.assetUrl(id)||old[id])continue
+   try{
+    const url=await preview(workId,id)
+    if(!active)return
+    if(url)draftPreviews.value[id]=url
+    else await work.warmUrls([id])
+   }catch{if(active)notify('图片读取失败，请重试')}
+  }
+ },{immediate:true})
 function warmAssetIds(ids){
  const list=[...new Set((ids||[]).filter(Boolean))]
  if(list.length)void work.warmUrls(list)
@@ -109,8 +132,27 @@ function closeDetail(){
  if(narrow.value)detailOpen.value=false
  else setState({inspector:{...ui.snipInspector,board:false}})
 }
-function closeEditor(){editorModal.value=null}
+function unfinished(value){return !!(value?.tagText||value?.newUrl||value?.newUrlTitle||value?.editingLinkId||value?.recoveredUrl||value?.recoveredTitle)}
+async function closeEditor(){
+ const modal=editorModal.value
+ if(!modal)return true
+ if(actionBusy.value||commandState.value.pending)return false
+ try{
+  const value=currentDraft.value
+  if(modal.mode==='edit'&&value?.title.trim()&&!unfinished(value)&&!draftConflict.value){
+   if(!await saveEdit({...value,silent:true}))return false
+  }
+  await autosave.flushStrict()
+  if(editorModal.value!==modal)return false
+  editorModal.value=null
+  return true
+ }catch(error){
+  ui.autosave.notice=error.message
+  return false
+ }
+}
 function openCompose(explicitTag){
+ if(!draftReady.value)return
  dialog.value=null
  editorModal.value={mode:'compose',tag:explicitTag===undefined?(tag.value||''):String(explicitTag||'')}
 }
@@ -178,67 +220,35 @@ async function onCompose(text){
 }
 async function createFromEditor({title,body,tags,cardColor,images,webLinks}){
  const content=joinContent(title,body)
- const result=await action(()=>commands.capture(content,tags,quick.value,{cardColor,images,webLinks}),'已记录灵感')
+ const modal=editorModal.value,submitted=composeDraft.value
+ const result=await action(()=>commands.capture(content,tags,quick.value,{cardColor,images,webLinks,submitted}),'已记录灵感')
  if(!result)return
- editorModal.value=null
+ if(modal===editorModal.value&&!composeDraft.value)editorModal.value=null
  finishCapture(result.result.id)
 }
 function startEdit(id){
+ if(!draftReady.value)return
  const row=work.snippets.find(n=>n.id===id&&!n.deletedAt);if(!row)return
  pick(id)
  detailOpen.value=false
  editorModal.value={mode:'edit',id}
 }
 async function pickSnippetImages(){
+ const modal=editorModal.value,workId=work.work?.id
  const files=await pickFiles(IMAGE_EXTS)
- if(!files?.length)return []
- const added=[]
- for(const f of files){
-  const meta=await work.addAssetBlob(arrayBufferToBlob(f.data,imageMime(f.ext)),f.name||'参考图片')
-  added.push({assetId:meta.id,name:meta.name||f.name||'参考图片'})
- }
- if(added.length)await work.warmUrls(added.map(i=>i.assetId))
- return added
+ if(!files?.length||editorModal.value!==modal||work.work?.id!==workId||!editorActive.value)return []
+ return files.map(f=>attachments.stage(workId,arrayBufferToBlob(f.data,imageMime(f.ext)),f.name||'参考图片'))
 }
-async function uploadSnippetBlobs(files){
+function uploadSnippetBlobs(files){
+ if(!editorActive.value)return []
  const added=[]
  for(const f of files||[]){
   if(!f||!/^image\//i.test(f.type||''))continue
   const ext=(f.type||'image/png').split('/')[1]?.replace('jpeg','jpg')||'png'
   const name=f.name||`粘贴图片.${ext}`
-  const meta=await work.addAssetBlob(f,name)
-  added.push({assetId:meta.id,name:meta.name||name})
+  added.push(attachments.stage(work.work.id,f,name))
  }
- if(added.length)await work.warmUrls(added.map(i=>i.assetId))
  return added
-}
-function addNoteImages(added){
- if(!selectedId.value||!added?.length)return
- return action(()=>commands.patch(selectedId.value,row=>({images:normalizeImages([...(row.images||[]),...added])})),'已添加参考图片')
-}
-function removeNoteImage(assetId){
- if(!selectedId.value||!assetId)return
- return action(()=>commands.patch(selectedId.value,row=>({images:normalizeImages((row.images||[]).filter(i=>i.assetId!==assetId))})),'已移除图片')
-}
-function setCoverNoteImage(assetId){
- if(!selectedId.value||!assetId)return
- return action(()=>commands.patch(selectedId.value,row=>({images:moveImageToCover(row.images||[],assetId)})),'已设为卡片封面')
-}
-function addNoteWebLink(item){
- if(!selectedId.value||!item?.url)return
- return action(()=>commands.patch(selectedId.value,row=>({webLinks:normalizeWebLinks([...(row.webLinks||[]),item])})),'已添加网址链接')
-}
-function updateNoteWebLink(item){
- if(!selectedId.value||!item?.id)return
- return action(()=>commands.patch(selectedId.value,row=>({webLinks:normalizeWebLinks((row.webLinks||[]).map(l=>l.id===item.id?item:l))})),'已更新网址链接')
-}
-function removeNoteWebLink(id){
- if(!selectedId.value||!id)return
- return action(()=>commands.patch(selectedId.value,row=>({webLinks:normalizeWebLinks((row.webLinks||[]).filter(l=>l.id!==id))})),'已移除网址链接')
-}
-function setNoteColor(color){
- if(!selectedId.value||!Object.hasOwn(SNIP_CARD_COLORS,color))return
- return action(()=>commands.patch(selectedId.value,{cardColor:color}),'已更新卡片颜色')
 }
 async function handleOpenUrl(url){
  const res=await openExternalUrl(url)
@@ -249,20 +259,57 @@ function openLightbox({images,index}){
  lightbox.value={images,index:index||0}
 }
 function updateDraft(value){
+ if(!draftReady.value)return
+ if(editorModal.value?.mode==='compose'){
+  ui.saveSnipDrafts({compose:{...value,base:composeDraft.value?.base||snippetDraftBase({content:quick.value})}})
+  return
+ }
  const id=selectedId.value,row=work.snippets.find(n=>n.id===id&&!n.deletedAt)
  if(!row)return
- const previous=ui.snipDrafts.edit[id],saved=splitNote(row)
- if(value.title===saved.title&&value.body===saved.body){if(previous)ui.setSnipDraft(id,null);return}
- ui.setSnipDraft(id,{...value,base:previous?.base||snippetContentFingerprint(row),editing:true})
+ const previous=ui.snipDrafts.edit[id]
+ const base=previous?.base&&!matchesSnippetDraft(row,previous.base)?previous.base:snippetDraftBase(row)
+ ui.setSnipDraft(id,{...snippetFields(selected.value),...previous,...value,base})
 }
-function cancelEdit(){const id=selectedId.value;if(id)ui.setSnipDraft(id,null)}
-function resolveConflict(){const id=selectedId.value,row=work.snippets.find(n=>n.id===id);if(draft.value&&row){ui.setSnipDraft(id,{...draft.value,base:snippetContentFingerprint(row)});commands.history.get(work.work?.id||'').error=null;revision.value++}}
+async function cancelEdit(){
+ if(actionBusy.value||!draftReady.value)return
+ const modal=editorModal.value,workId=work.work.id,id=modal?.mode==='compose'?null:selectedId.value
+ actionBusy.value=true
+ try{
+  if(!await ui.discardSnipDraft(workId,id))return
+  const history=commands.history.get(workId),ctx=history.pending?.entry.context
+  if(id?ctx?.clearDraftId===id:ctx?.clearQuick)history.pending=null
+  if(!history.pending)history.error=null
+  revision.value++
+  if(editorModal.value===modal)editorModal.value=null
+ }catch(error){ui.autosave.notice=error.message}
+ finally{actionBusy.value=false}
+}
+function resolveConflict(){
+ const id=selectedId.value,row=work.snippets.find(n=>n.id===id)
+ if(!draft.value||!row||row.deletedAt)return
+ ui.setSnipDraft(id,{...reconcileSnippetDraft(draft.value,selected.value),base:snippetDraftBase(row)})
+ commands.history.get(work.work.id).error=null
+ revision.value++
+}
 async function saveEdit({title,body,silent=false}){
- if(!String(title).trim()){if(!silent)notify('请保留一个标题。');return}
- const id=selectedId.value,workId=work.work?.id,base=draft.value?.base||snippetContentFingerprint(work.snippets.find(n=>n.id===selectedId.value))
- if(draft.value&&!draft.value.base)ui.setSnipDraft(id,{...draft.value,base},workId)
- const result=await action(()=>commands.patch(id,{content:joinContent(title,body)},{expectedContent:base,clearDraft:true,submitted:{title,body}}),silent?'':'已保存修改')
- if(result?.empty)ui.setSnipDraft(id,null,workId)
+ if(!String(title).trim()||!draftReady.value||draftConflict.value)return false
+ if(unfinished(draft.value)){if(!silent)notify('请在宽幅编辑窗口完成网址或标签。');return false}
+ const id=selectedId.value,workId=work.work.id,row=work.snippets.find(n=>n.id===id&&!n.deletedAt)
+ if(!row)return false
+ if(!draft.value?.base||draft.value.title!==title||draft.value.body!==body)updateDraft({title,body})
+ const submitted=draft.value
+ if(!submitted)return false
+ const patch={content:joinContent(title,body)}
+ for(const key of ['tags','images','webLinks','cardColor']){
+  if(Object.hasOwn(submitted,key)&&fingerprint(submitted[key])!==fingerprint(selected.value[key]))patch[key]=submitted[key]
+ }
+ const result=await action(()=>commands.patch(id,patch,{expectedDraft:submitted.base,clearDraft:true,submitted}),silent?'':'已保存修改')
+ if(!result&&work.work?.id===workId&&selectedId.value===id&&draftConflict.value){
+  // 对方已完成时，本窗口之前读到的草稿可能也被一并清除，重新保护当前输入。
+  ui.setSnipDraft(id,draft.value,workId)
+ }
+ if(result?.empty&&fingerprint(ui.snipDrafts.edit[id])===fingerprint(submitted))return ui.discardSnipDraft(workId,id)
+ return !!result
 }
 async function addTag(value){const t=String(value||'').trim().replace(/^#+/,'');if(!t||t.length>30){notify('标签需要 1–30 个字。');return}await action(()=>commands.patch(selectedId.value,row=>({tags:normalizeTags([...(row.tags||[]),t])})),'已添加标签')}
 function removeTag(t){return action(()=>commands.patch(selectedId.value,row=>({tags:(row.tags||[]).filter(v=>v!==t)})),'已移除标签')}
@@ -377,10 +424,10 @@ function setFilter(value){resetScope({filter:value,tag:''})}
 function setTag(value){resetScope({tag:tag.value===value?'':value,filter:'all'})}
 function setSearch(value){cancelDrag();setState({query:value})}
 function selectGroup(group){cancelDrag();setState({group})}
-function onKeydown(e){
+async function onKeydown(e){
  if(e.isComposing||e.defaultPrevented||work.tab!=='snippets'||!shell.value?.getClientRects().length)return
  const typing=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName||'')||e.target?.isContentEditable
- if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();dialog.value=null;detailOpen.value=false;editorModal.value=null;lightbox.value=null;nextTick(()=>shell.value?.querySelector('.snip-search input')?.focus());return}
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(!await closeEditor())return;dialog.value=null;detailOpen.value=false;lightbox.value=null;nextTick(()=>shell.value?.querySelector('.snip-search input')?.focus());return}
  if(e.key==='Escape'&&dialog.value?.type==='menu'){e.preventDefault();closeCardMenu(true);return}
  if(e.key==='Escape'&&e.target?.closest('.snip-search')&&query.value){e.preventDefault();setSearch('');return}
  if(typing)return
@@ -408,6 +455,7 @@ watch(selectedId,id=>{
  if(!id||internalSelection)return;const n=notes.value.find(n=>n.id===id);if(n&&!visible.value.some(n=>n.id===id))resetScope({filter:n.deletedAt?'trash':'all',tag:'',query:''})
 })
 async function loadScope(id){
+ if(!id)return
  loadingScope=true;await ui.loadSnipState(id);await nextTick()
  if(work.work?.id!==id)return
  const saved=ui.snipSelectedId,valid=visible.value.some(n=>n.id===saved)
@@ -415,20 +463,23 @@ async function loadScope(id){
  setState({selected:selectedId.value||''});await nextTick();loadingScope=false;restoreScroll()
 }
 watch(()=>work.work?.id,id=>{cancelDrag();resetSidebarDrag();dialog.value=null;detailOpen.value=false;editorModal.value=null;lightbox.value=null;loadScope(id)},{flush:'sync'})
-onMounted(async()=>{await loadScope(work.work?.id);width.value=innerWidth;window.addEventListener('resize',onResize);window.addEventListener('keydown',onKeydown);shell.value?.addEventListener('scroll',onWorkspaceScroll,{capture:true,passive:true});shell.value?.classList.add('snip-arrive')})
-onBeforeUnmount(()=>{cancelDrag();saveScroll();void ui.flushSnipPersistence();shell.value?.removeEventListener('scroll',onWorkspaceScroll,{capture:true});window.removeEventListener('resize',onResize);window.removeEventListener('keydown',onKeydown);clearTimeout(toastTimer);stopCommands()})
+onMounted(async()=>{await loadScope(work.work?.id);width.value=innerWidth;window.addEventListener('resize',onResize);window.addEventListener('keydown',onKeydown);shell.value?.addEventListener('scroll',onWorkspaceScroll,{capture:true,passive:true})})
+onBeforeUnmount(()=>{editorModal.value=null;cancelDrag();saveScroll();void ui.flushSnipPersistence();shell.value?.removeEventListener('scroll',onWorkspaceScroll,{capture:true});window.removeEventListener('resize',onResize);window.removeEventListener('keydown',onKeydown);clearTimeout(toastTimer);stopCommands()})
 const linkOptions=computed(()=>{const has=new Set((selected.value?.links||[]).map(l=>l.kind+':'+l.id)),out=[];for(const [kind,items,group] of [['chapter',work.liveChapters,'正文'],['mubu',work.liveMubu(),'设定'],['character',work.liveCharacters,'人物']])for(const row of items){const value=kind+':'+row.id;if(!has.has(value))out.push({value,label:kind==='mubu'?work.mubuPath(row.id).map(n=>n.text||'未命名').join(' / '):row.title||row.name||'未命名',group})}return out})
 const autosaveError=computed(()=>ui.autosave.error||ui.snipPersistence.readError||ui.snipPersistence.writeError||commandState.value.error)
 async function retrySave(){
- await ui.retrySnipPersistence()
- await autosave.flushAll()
+ if(!await ui.retrySnipPersistence())return
+ try{await autosave.flushStrict()}catch(error){ui.autosave.notice=error.message;return}
  if(commandState.value.pending){
   const previousDialog=dialog.value
   const result=await action(()=>commands.retry(),'已完成保存')
   if(result?.result?.id){
    if(result.result.kind)previewLink(result.result)
    else{
-    if(result.phase==='execute'&&result.context?.clearQuick)finishCapture(result.result.id)
+    if(result.phase==='execute'&&result.context?.clearQuick){
+     if(editorModal.value?.mode==='compose'&&!composeDraft.value)editorModal.value=null
+     finishCapture(result.result.id)
+    }
     else if(visible.value.some(n=>n.id===result.result.id))pick(result.result.id)
     if(dialog.value===previousDialog)dialog.value=null
    }
@@ -467,7 +518,7 @@ async function retrySave(){
           <button v-if="query" type="button" class="snip-clear-search" aria-label="清除搜索" @click="resetScope({ query: '' })"><OIcon name="close" :size="15" /></button>
           <span v-else class="snip-key">Ctrl K</span>
         </label>
-        <button v-if="filter !== 'trash'" type="button" class="snip-primary" :disabled="actionBusy" @click="openCompose()">＋ 记一条</button>
+        <button v-if="filter !== 'trash'" type="button" class="snip-primary" :disabled="actionBusy || !draftReady" @click="openCompose()">{{ composeDraft || quick ? '继续草稿' : '＋ 记一条' }}</button>
       </div>
     </div>
 
@@ -503,13 +554,16 @@ async function retrySave(){
       ></div>
 
       <section class="snip-main">
-        <div v-if="autosaveError" class="snip-save-error" role="alert">
+        <div v-if="autosaveError && !editorActive" class="snip-save-error" role="alert">
           <span>保存未完成，内容仍保留在当前页面。</span>
           <button type="button" @click="retrySave">重试保存</button>
         </div>
-        <div class="snip-grid" :class="{ 'no-inspector': !showInspector || narrow }">
+        <div class="snip-grid" :class="{ 'no-inspector': !showInspector || narrow || !selected }">
           <SnipBoard
             ref="boardRef"
+            :work-id="work.work?.id"
+            :editing-id="editorActive && editorModal.mode === 'edit' ? editorModal.id : ''"
+            :drafts="ui.snipDrafts.edit"
             :groups="groups"
             :card-size="ui.snipCardSize"
             :trash="filter === 'trash'"
@@ -537,6 +591,7 @@ async function retrySave(){
 
           <SnipInspector
             v-if="!narrow"
+            :inert="!draftReady"
             :note="selected"
             :draft="draft"
             :conflict="draftConflict"
@@ -588,6 +643,7 @@ async function retrySave(){
     <SnipModal v-if="selected && narrow && showInspector && !editorActive" label="片段详情" @close="closeDetail">
       <div class="snip-dialog snip-detail-dialog" data-dialog="detail" :class="{ 'is-sheet': phone }" role="region" aria-label="片段详情">
         <SnipInspector
+          :inert="!draftReady"
           :note="selected"
           :draft="draft"
             :conflict="draftConflict"
@@ -622,11 +678,13 @@ async function retrySave(){
       v-if="editorActive"
       :mode="editorModal.mode"
       :note="editorModal.mode === 'edit' ? selected : null"
-      :draft="editorModal.mode === 'edit' ? draft : null"
+      :draft="currentDraft"
+      :pending="ui.snipPersistence.pending"
       :initial-tag="editorModal.mode === 'compose' ? editorModal.tag : ''"
       :initial-quick="editorModal.mode === 'compose' ? quick : ''"
       :busy="actionBusy"
       :save-error="!!autosaveError"
+      :save-message="autosaveError?.message || (typeof autosaveError === 'string' ? autosaveError : '')"
       :conflict="editorModal.mode === 'edit' ? draftConflict : false"
       :work-title="work.work?.title || ''"
       :known-tags="knownTags"
@@ -637,18 +695,9 @@ async function retrySave(){
       @create="createFromEditor"
       @save="saveEdit"
       @update-draft="updateDraft"
-      @update-quick="ui.saveSnipDrafts({ quick: $event })"
+      @discard="cancelEdit"
       @resolve-conflict="resolveConflict"
       @retry="retrySave"
-      @add-tag="addTag"
-      @untag="removeTag"
-      @set-color="setNoteColor"
-      @add-images="addNoteImages"
-      @remove-image="removeNoteImage"
-      @set-cover="setCoverNoteImage"
-      @add-web-link="addNoteWebLink"
-      @update-web-link="updateNoteWebLink"
-      @remove-web-link="removeNoteWebLink"
       @open-url="handleOpenUrl"
       @open-lightbox="openLightbox"
       @open-link="openLink"

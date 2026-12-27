@@ -122,24 +122,35 @@ export const useWritingStore=defineStore('writing',{
         s.phase=ok&&card?'choose':'partial';s.error=ok&&card?'':useAiStore().error?.message||'方向未完整生成，已保留完整卡片，可补充或选择现有方向'
       }catch(e){s.error=e.message;s.phase='ready'}finally{s.running=false;this.changed(s);await this.flush(s).catch(()=>{})}
     },
-    async startDraft({direct=false,parent=null}={}){
+    async startDraft({direct=false,parent=null,retry=null}={}){
       const s=this.active;if(!s||s.running)return;s.running=true
       try{
-        await this.prepare(s,{allowProtected:true})
-        if(parent&&(s.operation!=='chapter.continue'||parent.status==='applied'||!s.candidates.includes(parent)))throw new Error('只能接续本任务尚未采纳的续写候选')
+        if (retry && (!s.candidates.includes(retry) || !retry.shallowReview?.pendingStage)) throw new Error('请重新打开待审候选')
+        const anchor = retry?.source.taskRequest.writingAnchor || parent?.source.taskRequest.writingAnchor || s.anchor
+        await this.prepare({...s, anchor},{allowProtected:true})
+        if(parent&&(s.operation!=='chapter.continue'||!parent.complete||parent.status==='applied'||!s.candidates.includes(parent)))throw new Error('只能接续本任务已完成审修且尚未采纳的续写候选')
         const parentDraft=parent?{id:parent.id,text:parent.editText??parent.text}:null
-        const anchor=parent?.source.taskRequest.writingAnchor||s.anchor
-        validateWritingAnchor(window.__ns?.editor,anchor,{allowProtected:true})
-        const selected=parent?parent.source.taskRequest.selectedDirection:s.operation==='chapter.continue'&&!direct?selectedDirectionSnapshot(s):null
+        const selected=parent?parent.source.taskRequest.selectedDirection:s.operation==='chapter.continue'&&!direct&&!retry?selectedDirectionSnapshot(s):null
         s.running=true;s.phase='draft';s.error='';this.changed(s)
         const instruction=[s.requirement,selected&&'选定剧情方向：'+selected.draft.title+'\n'+selected.draft.development].filter(Boolean).join('\n')
-        const { card, material } = await generateShallowWriting(useWorkStore(),useAiStore(),anchor,{
-          instruction, parentText:parentDraft?.text, taskRequest:this.task(s,s.operation,{...(selected?{selectedDirection:selected}:{})}),
+        const publish = ({ card, material }) => {
+          const parentId = parentDraft?.id ?? retry?.parentCandidateId
+          if (parentId) card.parentCandidateId = parentId
+          const index = s.candidates.findIndex(item => item.id === card.id)
+          if (index < 0) s.candidates.push(card)
+          else s.candidates[index] = card
+          s.report={report:[`核心设定 ${material.core.length} 条，相关设定 ${material.related.length} 条，在场人物 ${material.active.length} 位`]}
+          this.changed(s)
+        }
+        const result = await generateShallowWriting(useWorkStore(),useAiStore(),anchor,{
+          instruction, resumeCard:retry, parentText:parentDraft?.text, taskRequest:this.task(s,s.operation,{...(selected?{selectedDirection:selected}:{})}),
+        }, async checkpoint => {
+          publish(checkpoint)
+          await this.flush(s)
         })
-        if(parentDraft){card.parentCandidateId=parentDraft.id;card.shallowReview.draft=parentDraft.text+card.shallowReview.draft}
-        s.candidates.push(card);s.report={report:[`核心设定 ${material.core.length} 条，相关设定 ${material.related.length} 条，在场人物 ${material.active.length} 位`]}
+        publish(result)
         s.phase='candidates'
-      }catch(e){s.error=e.message;s.phase='choose'}finally{s.running=false;this.changed(s);await this.flush(s).catch(()=>{})}
+      }catch(e){s.error=e.message;s.phase=s.candidates.length?'candidates':'choose'}finally{s.running=false;this.changed(s);await this.flush(s).catch(()=>{})}
     },
     stop(){useAiStore().cancel()},
   },

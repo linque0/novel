@@ -4,11 +4,19 @@
 <script setup>
 import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 const { museumPopoverClass, museumLight } = useGlazeMuseum()
-import { reactive, ref, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { computed, reactive, ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { useUiStore } from '../stores/ui'
+import { consumePreviewEscape } from '../services/writing-preview.js'
+import WritingPreview from './WritingPreview.vue'
+import GlobalSearch from './GlobalSearch.vue'
 import { parseTarget, targetById, findByTitle, previewFor, jumpTo, jumpToOutlineCitation, KIND_LABEL, tokenAtPoint } from '../services/doublelinks'
 import { useWorkStore } from '../stores/work'
 
 const pop = ref(null)
+const ui = useUiStore()
+const panel = new URLSearchParams(location.search).get('panel')?.split(':')[0]
+const contentPanel = ['chapter', 'characters', 'lore', 'outline', 'snippets'].includes(panel)
+const writing = computed(() => work.tab === 'chapters' && work.activeChapter && !ui.readMode)
 const work = useWorkStore()
 const st = reactive({ show: false, x: 0, y: 0, view: null, target: null, pinned: false, dragging: false })
 let curEl = null // 当前悬停的 .dl-link 元素
@@ -34,7 +42,7 @@ function place() {
 
 function showFor(view, target, x, y) {
   st.view = view
-  st.target = target
+  st.target = target ? { ...target, workId: work.work?.id } : null
   cursor = { x, y }
   if (st.pinned) {
     st.show = true // 钉住态：原位换内容，不再跟随鼠标
@@ -55,7 +63,7 @@ function resolveByEl(el) {
   const resolved = parsed ? targetById(parsed.kind, parsed.id) : null
   const title = el.getAttribute('data-dl-title') || resolved?.title || ''
   if (resolved) return { view: previewFor(resolved) || missingView(title, parsed.kind), target: resolved }
-  if (el.hasAttribute('data-outline-citation')) return { view: missingView(title, parsed?.kind), target: null }
+  if (parsed || el.hasAttribute('data-outline-citation')) return { view: missingView(title, parsed?.kind), target: null }
   const byTitle = findByTitle(title)
   return byTitle ? { view: previewFor(byTitle), target: byTitle } : { view: missingView(title, parsed?.kind), target: null }
 }
@@ -147,6 +155,7 @@ function onLeave(el, done) {
 }
 
 function onMouseMove(e) {
+  if (ui.searchOpen) return
   if (dragCtx) return // 拖动中不判定悬停（防误隐藏 / 误换内容）
   if (e.target?.closest?.('.dl-pop')) {
     cancelHide() // 鼠标移入浮窗：保持显示
@@ -192,20 +201,25 @@ function onMouseMove(e) {
 }
 
 async function onJump() {
-  if (curEl?.hasAttribute('data-outline-citation')) {
+  if (st.target?.workId !== work.work?.id) return hide()
+  if (!writing.value && curEl?.hasAttribute('data-outline-citation')) {
     const { view, target } = resolveByEl(curEl)
     if (!target) {
       st.view = view
       st.target = null
       return
     }
-    const panel = new URLSearchParams(location.search).get('panel')
-    if (panel?.startsWith('outline:') && !['olnode', 'outline'].includes(target.kind) && window.native?.appBroadcast) {
-      const result = await window.native.appBroadcast({
-        kind: 'outline-citation-jump',
-        data: { workId: work.work?.id, kind: target.kind, id: target.id }
-      })
-      if (!result?.ok) return
+    if (panel === 'outline' && !['olnode', 'outline'].includes(target.kind)) {
+      if (!window.native?.appBroadcast) return window.$msg?.warning('当前窗口无法跳转，请在主窗口查看。')
+      try {
+        const result = await window.native.appBroadcast({
+          kind: 'outline-citation-jump',
+          data: { workId: work.work?.id, kind: target.kind, id: target.id }
+        })
+        if (!result?.ok) return window.$msg?.warning('未能打开目标，请在主窗口查看。')
+      } catch {
+        return window.$msg?.warning('无法连接主窗口，请稍后再试。')
+      }
     } else {
       jumpToOutlineCitation(target)
     }
@@ -220,14 +234,26 @@ function onWinScroll(e) {
   if (st.show && !st.pinned && !dragCtx && !e.target?.closest?.('.dl-pop')) hide()
 }
 function onWinKey(e) {
-  if (e.key === 'Escape' && st.show) hide()
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || ui.searchOpen) return
+  if (contentPanel && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+    e.preventDefault()
+    ui.searchOpen = true
+    return
+  }
+  if (st.show && consumePreviewEscape(e, document)) hide()
 }
+
+watch([() => work.work?.id, () => ui.searchOpen], () => {
+  onDragEnd()
+  hide()
+  st.target = null
+}, { flush: 'sync' })
 
 onMounted(() => {
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mousedown', onWinMouseDown, true)
   window.addEventListener('scroll', onWinScroll, true)
-  window.addEventListener('keydown', onWinKey)
+  window.addEventListener('keydown', onWinKey, true)
   window.addEventListener('resize', hide)
 })
 onBeforeUnmount(() => {
@@ -235,7 +261,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('mousemove', onMouseMove)
   window.removeEventListener('mousedown', onWinMouseDown, true)
   window.removeEventListener('scroll', onWinScroll, true)
-  window.removeEventListener('keydown', onWinKey)
+  window.removeEventListener('keydown', onWinKey, true)
   window.removeEventListener('resize', hide)
   window.removeEventListener('pointermove', onDragMove)
   window.removeEventListener('pointerup', onDragEnd)
@@ -244,12 +270,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <WritingPreview v-if="!panel || contentPanel" :panel="panel" :hovering="st.show" />
+  <GlobalSearch v-if="contentPanel" />
   <Transition name="dl-pop" :css="false" @enter="onEnter" @leave="onLeave">
     <div v-if="st.show" ref="pop" class="dl-pop" :class="[museumPopoverClass, { pinned: st.pinned, dragging: st.dragging }]" :data-glaze-light="museumLight" :style="{ left: st.x + 'px', top: st.y + 'px' }" @contextmenu.prevent>
       <div class="dl-pop-head" title="按住拖动 · 双击恢复跟随鼠标" @pointerdown="onDragStart" @dblclick="resetFollow">
         <span class="dl-kind">{{ st.view.kindLabel || '关系链接' }}</span>
         <span class="dl-pop-title">{{ st.view.title }}</span>
-        <button v-if="st.target" class="dl-pop-jump" type="button" @click="onJump">跳转 ↗</button>
+        <button v-if="st.target" class="dl-pop-jump" type="button" @mousedown.prevent @click="onJump">{{ writing ? '旁查' : '跳转 ↗' }}</button>
         <button v-if="st.pinned" class="dl-pop-close" type="button" title="关闭浮窗" @click="hide">×</button>
       </div>
       <div v-if="st.view.meta" class="dl-pop-meta">{{ st.view.meta }}</div>

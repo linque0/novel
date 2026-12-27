@@ -488,3 +488,39 @@ body[data-skin='glaze'] .n-popover .oc-settings .oc-chip.on {
     border-radius: 12px;
   }
 }
+
+/* 琉璃皮肤：自由泳道与浮出胶囊条 */
+body[data-skin='glaze'] .app-root[data-skin='glaze'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free {
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bc, #146878) 5%, rgb(251 253 253 / .76));
+  border-color: color-mix(in srgb, var(--bc, #146878) 34%, #b6cdd1);
+  box-shadow: 0 6px 20px #4a788412;
+}
+body[data-skin='glaze'] .app-root[data-skin='glaze'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.oc-lane-collapsed {
+  background: color-mix(in srgb, var(--bc, #146878) 8%, #f7fbfc);
+}
+body[data-skin='glaze'] .app-root[data-skin='glaze'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free.sel {
+  border-color: #146878;
+  box-shadow: 0 0 0 2px #1468782b;
+}
+body[data-skin='glaze'] .app-root[data-skin='glaze'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-head {
+  background: color-mix(in srgb, var(--bc, #146878) 10%, #f3f9fa);
+  border-color: #c2d7da;
+}
+body[data-skin='glaze'] .app-root[data-skin='glaze'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free .oc-lane-title { color: #234752; }
+body[data-skin='glaze'] .app-root[data-skin='glaze'] [data-module='outline'] .om-wrap .oc-node.oc-container.oc-lane-free :is(.oc-lane-count, .oc-lane-fold, .oc-lane-empty) { color: #486e78; }
+body[data-skin='glaze'] .oc-lane-toolbar {
+  background: rgb(251 253 253 / .94);
+  border-color: #bfd3d6;
+  color: #234752;
+  box-shadow: 0 10px 26px #4a788424;
+}
+body[data-skin='glaze'] .oc-lane-toolbar > button:hover,
+body[data-skin='glaze'] .oc-lane-toolbar .oc-lane-color-btn:hover {
+  background: #e4f2f3;
+  color: #146878;
+}
+body[data-skin='glaze'] .oc-lane-color-pop {
+  background: #fbfefe;
+  border-color: #bfd3d6;
+}

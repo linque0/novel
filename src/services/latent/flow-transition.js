@@ -33,11 +33,12 @@ export function createFlowTransitionController({
     const reduced = options.reducedMotion ?? isReducedMotion()
     const animate = enabled && prepare && isLatentSkin(options.skin) && !reduced && hasDocument() ? prepare : null
     let navigation = active
-    if (animate && navigation?.animate === animate && !navigation.committed) {
+    const scene = options.scene === 'module' ? 'module' : 'book'
+    if (animate && navigation?.animate === animate && navigation.scene === scene && !navigation.committed) {
       navigation.intent = intent
     } else {
       if (!navigation?.committing) reset()
-      navigation = { request: new AbortController(), animate, intent, committing: false, committed: false }
+      navigation = { request: new AbortController(), animate, scene, intent, committing: false, committed: false }
       active = navigation
       navigation.finished = execute(navigation)
     }
@@ -60,7 +61,7 @@ export function createFlowTransitionController({
       if (signal.aborted) return
       if (animate) {
         try {
-          surface = await animate({ signal })
+          surface = await animate({ signal, scene: navigation.scene })
           if (!signal.aborted) await surface?.play()
         } catch {
           surface?.dispose()
@@ -86,7 +87,7 @@ export function createFlowTransitionController({
         if (pendingCommit === applying) pendingCommit = null
         navigation.committing = false
       }
-      if (!signal.aborted) {
+      if (!signal.aborted && active === navigation) {
         try { await surface?.reveal?.() } catch { /* The live page is already ready. */ }
       }
       return result

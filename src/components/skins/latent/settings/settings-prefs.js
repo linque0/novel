@@ -17,11 +17,34 @@ export const CJK_FONTS = {
 }
 export const LATIN_FONTS = {
   none: { label: '跟随中文', stack: '' },
-  playfair: { label: 'Playfair Display', stack: '"Playfair Display"' },
-  gothic: { label: 'Montenegrin Gothic One', stack: '"Montenegrin Gothic One"' }
+  playfair: { label: 'Playfair Display', stack: '"Playfair Display Latin"' },
+  gothic: { label: 'Montenegrin Gothic One', stack: '"Montenegrin Gothic One Latin"' }
 }
 export const FONT_MAP = CJK_FONTS
 export const LATIN_MAP = LATIN_FONTS
+
+// 预览、主窗与独立窗都从相同的偏好生成正文样式。缺字或加载失败由 CSS 逐字回退。
+export function editorTypography(prefs) {
+  const { editorFont, editorLatin, fontSize } = normalizeEditorPrefs(prefs)
+  const cjk = CJK_FONTS[editorFont]
+  const latin = LATIN_FONTS[editorLatin]
+  return {
+    cjk, latin, fontSize,
+    style: {
+      '--editor-font': [latin.stack, cjk.stack].filter(Boolean).join(', '),
+      '--editor-fs': fontSize + 'px'
+    }
+  }
+}
+
+// 系统字体没有对应的 @font-face，load 返回空数组也属正常。
+export async function checkEditorFonts({ cjk, latin, fontSize }, load) {
+  const samples = []
+  if (cjk !== CJK_FONTS.hei) samples.push([cjk.stack.split(',')[0], '灯塔，“雾港”……'])
+  if (latin.stack) samples.push([latin.stack, 'The light returns at 3.'])
+  const faces = await Promise.all(samples.map(([family, sample]) => load(fontSize + 'px ' + family, sample)))
+  return faces.every(group => group.length > 0)
+}
 
 export const PAGE_TRANSITION_MODES = {
   mist: { label: '雾幕', desc: '' },
@@ -62,15 +85,20 @@ export const SETTINGS_HISTORY_LIMIT = 12
 
 export const SETTINGS_SAVE_ERROR = '改动尚未保存，当前选择仍保留。请释放存储空间后重试。'
 
-/* 归一即真源：任何来源（appconfig、备份、跨窗口广播）的偏好都先过这里，
-   字体 key 只认表里有的，字号取整后夹在 13–24，全局字体倍率夹在 85–140（步进 5），topbarAutoHide 只认 === true。 */
+// 仅追踪影响正文的三个字段，切换其他偏好时无需重复探测字体。
+function normalizeEditorPrefs(src) {
+  const size = src?.fontSize == null ? NaN : Number(src.fontSize)
+  return {
+    editorFont: Object.hasOwn(CJK_FONTS, src?.editorFont) ? src.editorFont : SETTINGS_DEFAULTS.editorFont,
+    editorLatin: Object.hasOwn(LATIN_FONTS, src?.editorLatin) ? src.editorLatin : SETTINGS_DEFAULTS.editorLatin,
+    fontSize: Number.isFinite(size) ? Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Math.round(size))) : SETTINGS_DEFAULTS.fontSize
+  }
+}
+
 export function normalizeSettingsPrefs(p = {}) {
   const src = p && typeof p === 'object' ? p : {}
-  const size = src.fontSize == null ? NaN : Number(src.fontSize)
   return {
-    editorFont: Object.hasOwn(CJK_FONTS, src.editorFont) ? src.editorFont : SETTINGS_DEFAULTS.editorFont,
-    editorLatin: Object.hasOwn(LATIN_FONTS, src.editorLatin) ? src.editorLatin : SETTINGS_DEFAULTS.editorLatin,
-    fontSize: Number.isFinite(size) ? Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Math.round(size))) : SETTINGS_DEFAULTS.fontSize,
+    ...normalizeEditorPrefs(src),
     uiFontScale: normalizeUiFontScale(src.uiFontScale),
     topbarAutoHide: src.topbarAutoHide === true,
     pageTransitions: normalizePageTransition(src.pageTransitions)

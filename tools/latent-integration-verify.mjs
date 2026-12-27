@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import { resolveLoreGalaxy } from '../src/services/lore-core.js'
+import { entryWeightMeta, ENTRY_WEIGHT_ORDER } from '../src/services/lore-weights.js'
 import { characterBiographies, characterBiographyText, createCharacterDraft, characterDraftPatch } from '../src/services/character-biographies.js'
 import { fingerprint, matchesSnippetContent, snippetContentFingerprint } from '../src/services/snippet-history.js'
 import { moveBefore, normalizeSnipState, noteView, pickSnipCardColor, snippetDropPlacement, snippetNavGroups, tagsAfterGroupMove } from '../src/components/skins/latent/snippets/snippet-model.js'
@@ -461,8 +462,11 @@ check('关系星图：高度场随世界几何变化，镜头改变只投影', (
     assert.equal(terrain.galaxyTerrain(scope, 5.2, wells, 0), field)
     const camera = makeCamera(1440, 800, 1.1, 5.2, { panX: 15 }, overviewView())
     camera.projectWorldBuffer(field.vertices, field.screen)
-    assert.equal(terrain.terrainDepth(field, 3, 0), oldHeight)
     assert.equal(exponentialCalls, 0)
+    // terrainDepth 独立采样中心和每个引力井的解析深度，不能把采样开销归给相机或缓存。
+    assert.equal(terrain.terrainDepth(field, 3, 0), oldHeight)
+    assert.equal(exponentialCalls, wells.length + 1)
+    exponentialCalls = 0
     wells[0].u += .2
     terrain.galaxyTerrain(scope, 5.2, wells, 0)
     assert.ok(exponentialCalls > 0)
@@ -495,19 +499,23 @@ check('关系星图：宽屏取景、八条目与四条目疏密、文字缓存'
   const count = measurements
   render()
   assert.equal(measurements, count)
-  assert.equal(planets.every(planet => planet.orbitAspect === 1.26), true)
-  assert.equal(planetRadius(0), .36)
+  assert.ok(planets.every(planet => planet.orbitAspect === 1.06 && planet.orbitAspectZ === .96))
+  assert.equal(planetRadius(0), .27)
   assert.ok(planetRadius(8) > planetRadius(4) * 1.3)
-  const core = [initial.work, ...initial.hits.filter(hit => hit.rimRadius && Number(hit.id.slice(3)) < 6)]
+  // 取景包含外圈的空星域。横向或纵向任一轴先触及留白上限即可，不能强行拉伸。
+  const core = [initial.work, ...initial.hits.filter(hit => hit.rimRadius)]
+  assert.equal(core.length, sets.length + 1)
+  assert.ok(core.every(p => p.x >= p.radius && p.y >= p.radius &&
+    p.x + p.radius <= size.width && p.y + p.radius <= size.height))
   const share = (key, span) => (Math.max(...core.map(point => point[key] + point.radius))
     - Math.min(...core.map(point => point[key] - point.radius))) / span
-  assert.ok(share('x', size.width) >= .72 && share('x', size.width) <= .82)
-  assert.ok(share('y', size.height) >= .68 && share('y', size.height) <= .76)
+  const coverage = Math.max(share('x', size.width) / .85, share('y', size.height) / .80)
+  assert.ok(coverage >= .90 && coverage <= 1)
   for (const id of ['set0', 'set1']) {
     const domain = initial.hits.find(hit => hit.id === id && hit.rimRadius)
     const crystals = [...initial.projected.values()].filter(point => point.planetId === id)
     for (const [i, a] of crystals.entries()) {
-      assert.ok(a.glyphRadius <= domain.radius * (a.node.tier === 1 ? .16 : .115))
+      assert.ok(a.glyphRadius <= domain.radius * ({ core: .24, key: .20 }[a.node.weight] || .17))
       for (const b of crystals.slice(i + 1)) assert.ok(Math.hypot(a.x - b.x, a.y - b.y) > a.glyphRadius + b.glyphRadius)
     }
     const names = texts.filter(text => text.value.startsWith('晶体条目' + id.at(-1)))
@@ -570,7 +578,7 @@ check('关系星图：方案 B 等比透视与高密度默认布局', () => {
   const layout = spacePlanets(networkModel(sets, nodes, []).system('').planets, {})
   const [filled, empty] = [layout.slice(0, 6), layout.slice(6)]
   assert.ok(empty.every(body => body.orbitRadius > Math.max(...filled.map(item => item.orbitRadius))))
-  assert.ok(layout.every(body => body.orbitRadius - body.shellRadius >= 2.25 - 1e-9))
+  assert.ok(layout.every(body => body.orbitRadius - body.shellRadius >= TUNING.workRadius + TUNING.workClearance + TUNING.orbitGap))
   assert.ok(filled.every(body => body.color !== '#CD7028' && body.entries.filter(node => node.tier === 1).length <= 2))
   for (const [i, a] of layout.entries()) {
     for (const b of layout.slice(i + 1)) {
@@ -603,8 +611,11 @@ check('关系星图：方案 B 等比透视与高密度默认布局', () => {
     }
   }
   for (const point of initial.projected.values()) {
-    const base = [0, 8.2, 5.6, 3.8][point.node.tier]
-    assert.ok(point.radius >= base * .78 && point.radius <= base * 1.2)
+    const weight = entryWeightMeta(point.node.weight)
+    assert.equal(point.node.tier, weight.tier)
+    const domain = domains.find(d => d.id === point.planetId)
+    const expected = Math.min(domain.radius * .17, 6 * weight.scale * (.78 + .42 * point.depthNorm))
+    assert.ok(Math.abs(point.radius - expected) < 1e-8)
     assert.ok(point.local.length() <= TUNING.detailRadius * .85 + 1e-9)
   }
   const saved = spacePlanets(data.planets, {}, 100, {
@@ -612,7 +623,10 @@ check('关系星图：方案 B 等比透视与高密度默认布局', () => {
   })
   assert.equal(saved[0].orbitRadius, 8)
   assert.equal(saved[0].orbitPhase, 1.5)
-  assert.equal(saved[1].orbitRadius, layout[1].orbitRadius)
+  // 自动并轨的同组星域跟随主轨，独立的其他轨道保持原位。
+  for (const [i, body] of saved.entries()) {
+    assert.equal(body.orbitRadius, body.orbitId === 'set0' ? 8 : layout[i].orbitRadius)
+  }
 })
 
 check('关系星图：轨道间距直接调整自动轨道留白，保留手动半径和并轨', () => {
@@ -623,7 +637,8 @@ check('关系星图：轨道间距直接调整自动轨道留白，保留手动�
   for (const spacing of [0, 100, 250]) {
     const layout = spacePlanets(planets, {}, spacing)
     const populated = layout.find(body => body.total)
-    assert.ok(layout.every(body => body.orbitRadius - body.shellRadius >= 2.25 - 1e-9))
+    assert.ok(layout.every(body => body.orbitRadius - body.shellRadius >= TUNING.workRadius))
+    assert.ok(layout.every(body => Math.abs(body.orbitRadius - body.defaultOrbitRadius) < 1e-9))
     spans.push(Math.max(...layout.map(body => body.orbitRadius)) - populated.orbitRadius)
     const edited = spacePlanets(planets, {}, spacing, { independent: true, radii: { b: 7 }, joins: { c: 'b' } })
     assert.deepEqual(edited.slice(1, 3).map(body => [body.orbitId, body.orbitRadius]), [['b', 7], ['b', 7]])
@@ -851,16 +866,50 @@ check('关系星图：自动圆和手动圆随倍率缩小，小圆收起文字'
       const sequence = zooms.map(zoom => render('星图观测记录'.repeat(10), detail, zoom, entryRadii))
       assert.ok(sequence.slice(1, 5).every((point, index) => point.radius < sequence[index].radius))
       assert.equal(sequence[5].radius, sequence[2].radius)
-      assert.ok(sequence.every((point, index) => Math.abs(point.radius / sequence[2].radius - entryCircleScale(zooms[index])) < 1e-8))
+      if (entryRadii) {
+        assert.ok(sequence.every((point, index) => Math.abs(point.radius / sequence[2].radius - entryCircleScale(zooms[index])) < 1e-8))
+      } else {
+        // 自动圆使用低倍率压缩曲线，在总览中还受所在星体的屏幕尺寸限制。
+        for (const [i, point] of sequence.entries()) {
+          const scaled = sequence[2].radius * Math.max(.82, Math.min(1.35, zooms[i] ** .28))
+          if (detail || zooms[i] >= 1) assert.ok(Math.abs(point.radius - scaled) < 1e-8)
+          else assert.ok(point.radius <= scaled + 1e-8 && point.radius >= sequence[2].radius * zooms[i])
+        }
+      }
       assert.ok(sequence[4].lines.length <= 1)
       assert.equal(render('星', detail, .65, entryRadii).radius, sequence[4].radius)
-      if (!detail && !entryRadii) assert.ok(sequence[2].radius >= 8.2 * .78 && sequence[2].radius <= 8.2 * 1.2)
+      if (!detail && !entryRadii) assert.ok(sequence[2].radius >= 6 * .78 && sequence[2].radius <= 6 * 1.2)
     }
   }
   assert.deepEqual(render('星', false, .65).lines, [])
   for (const detail of [false, true]) {
     assert.equal(render('星', detail, 1, { node: 480 }).radius, 480)
     assert.equal(render('星', detail, 1, { node: 1 }).radius, 1)
+  }
+})
+
+check('关系星图：五级权重影响自动尺寸，检查视觉上限与手动半径独立', () => {
+  const canvas = new Proxy({
+    measureText: text => ({ width: Array.from(text).length * 7 }),
+    createRadialGradient: () => ({ addColorStop() {} })
+  }, { get: (target, key) => target[key] ?? (() => {}) })
+  const nodes = ENTRY_WEIGHT_ORDER.map(weight => ({ id: weight, weight, setId: 'set', title: weight }))
+  const graph = networkModel([{ id: 'set' }], nodes, []).system('')
+  const data = { ...graph, planets: spacePlanets(graph.planets, {}) }
+  const paint = entryRadii => paintNetwork(canvas, { width: 1440, height: 900 }, data,
+    { view: overviewView(), zoom: 1, time: 0 }, { reduced: true, positions: {}, entryRadii, names: new Map() })
+  const initial = paint(), manual = paint(Object.fromEntries(nodes.map(row => [row.id, 24])))
+  const domain = initial.hits.find(hit => hit.id === 'set' && hit.rimRadius)
+  assert.equal(initial.projected.size, 5)
+  for (const { id } of nodes) {
+    const point = initial.projected.get(id)
+    const weight = entryWeightMeta(id)
+    assert.equal(point.node.tier, weight.tier)
+    const limit = domain.radius * ({ core: .24, key: .20 }[id] || .17)
+    const auto = Math.min(limit, 6 * weight.scale * (.78 + .42 * point.depthNorm))
+    assert.ok(Math.abs(point.radius - (id === 'trivial' ? Math.max(4, auto) : auto)) < 1e-8)
+    assert.equal(manual.projected.get(id).radius, 24)
+    assert.ok(manual.projected.get(id).glyphRadius <= limit)
   }
 })
 

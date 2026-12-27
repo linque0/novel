@@ -1,0 +1,135 @@
+/* 模式入口随编辑器走，独立窗口无需工作台顶栏。 */
+.editor-wrap .ed-mode-controls,
+.editor-wrap .ed-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font: 12px/1.4 system-ui, sans-serif;
+  color: var(--ls-ink, var(--text));
+  white-space: nowrap;
+}
+.editor-wrap .ed-mode-controls {
+  flex: none;
+  padding-right: 6px;
+  border-right: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+.editor-wrap .ed-mode-bar {
+  box-sizing: border-box;
+  flex: none;
+  min-height: 36px;
+  padding: 4px 10px;
+  gap: 10px;
+}
+.editor-wrap.read-mode .ed-mode-bar { padding-left: 36px; }
+.latent-studio .editor-wrap .ed-mode-bar {
+  width: min(var(--ls-col-wide), calc(100% - 64px));
+  margin: 0 auto;
+  padding-inline: 0;
+}
+.ed-mode-bar button {
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 6px;
+  padding: 4px 9px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+.ed-mode-bar button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.editor-wrap :is(.ed-mode-controls, .ed-mode-bar) button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+.ed-mode-bar kbd { font: inherit; opacity: .72; margin-left: 6px; }
+.ed-mode-bar .ed-compact-title { flex: 1; }
+.ed-mode-controls .ed-compact-title { max-width: clamp(4em, 16vw, 20em); }
+.ed-compact-title, .ed-mode-save { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ed-mode-save { max-width: 11em; opacity: .85; }
+.ed-mode-save[data-save-state='error'] { color: var(--danger, #d55e50); opacity: 1; }
+
+/* 编辑列已避开浮栏。保持操作顺序，短章名与工具同行，长标题按可用宽度折行。 */
+html body[data-skin='dsh'] .latent-studio .editor-wrap .editor-toolbar {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+html body[data-skin='dsh'] .latent-studio .editor-wrap.is-compact-heading .editor-toolbar {
+  margin: 0 auto 4px;
+}
+html body[data-skin='dsh'] .latent-studio .editor-wrap.is-compact-heading .editor-toolbar,
+html body[data-skin='dsh'] .latent-studio .editor-wrap .editor-toolbar.is-narrow {
+  height: auto;
+  min-height: 34px;
+  max-height: none;
+  overflow-x: auto;
+}
+.latent-studio .editor-wrap .ed-compact-title {
+  max-height: min(25vh, 8.4em);
+  overflow: auto;
+  text-overflow: clip;
+}
+.latent-studio .editor-wrap .ed-mode-controls .ed-compact-title {
+  max-width: clamp(7em, 18vw, 20em);
+}
+html body[data-skin='dsh'] .latent-studio .editor-wrap .editor-toolbar.is-narrow {
+  flex-wrap: wrap;
+  padding-block: 2px;
+}
+html body[data-skin='dsh'] .latent-studio .editor-toolbar.is-narrow > .tb-sep { display: none; }
+html body[data-skin='dsh'] .latent-studio .is-compact-heading .is-narrow > .ed-mode-controls {
+  flex: 1 0 100%;
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
+}
+.latent-studio .editor-wrap .is-narrow .ed-mode-controls .ed-compact-title { flex: 1; min-width: 2em; max-width: none; }
+.tb-more .tb-writing-formats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  padding-bottom: 4px;
+}
+html body[data-skin='dsh'] .tb-more .tb-writing-formats .tb {
+  padding: 0 4px;
+  min-width: 0;
+  justify-content: center;
+}
+@media (max-width: 899px) {
+  .latent-studio .editor-wrap .ed-mode-controls { gap: 3px; }
+  .latent-studio .ed-mode-controls .ed-mode-save { max-width: 5em; }
+  html body[data-skin='dsh'] .latent-studio .editor-toolbar .ed-mode-controls .tb { padding-inline: 4px; }
+}
+@media (min-width: 760px) and (max-width: 879px) and (max-height: 640px) {
+  html body[data-skin='dsh'] .workbench-shell.latent-studio:has(.editor-wrap.is-compact-heading) {
+    & .editor-wrap.is-compact-heading .editor-toolbar { margin-bottom: 0; }
+  }
+}
+@media (max-width: 560px) {
+  .editor-wrap .ed-mode-controls, .editor-wrap .ed-mode-bar { gap: 4px; }
+  .ed-mode-controls .ed-compact-title { max-width: 5em; }
+  .ed-mode-save { max-width: 5em; }
+  .ed-mode-bar kbd { display: none; }
+}
+
+/* 阅读目录通过抽屉传送到工作台外，也可使用原有的正文检索。 */
+.ed-read-directory .ct-search { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; }
+.ed-read-directory .ct-search input { flex: 1; min-width: 0; border: 0; background: transparent; color: inherit; }
+.ed-read-directory button { border: 0; background: transparent; color: inherit; cursor: pointer; }
+.ed-read-directory .ct-search-item { cursor: pointer; padding: 8px; overflow-wrap: anywhere; }
+.ed-read-directory .ct-search-item:is(:hover, .kb-active, .current) { background: color-mix(in srgb, currentColor 8%, transparent); }
+.ed-read-directory :is(.ct-search-head, .ct-search-item-head) { display: flex; justify-content: space-between; gap: 6px; }
+.ed-read-directory .ct-hit-badge { flex: none; }
+.ed-read-directory .ct-search-excerpt { display: block; width: 100%; padding: 3px 0; text-align: left; }
+
+/* 赤月戏的左右栏在稿本内部，主窗与独立窗都要释放原先预留的列。 */
+body[data-skin='crimson'] .editor-wrap[data-editor-mode='focus'] .crimson-editor-stage .crimson-book {
+  left: 5%;
+  right: 5%;
+  grid-template-columns: minmax(0, 1fr);
+}
+body[data-skin='crimson'] .editor-wrap .crimson-type-tools .editor-toolbar {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+body[data-skin='crimson'] .crimson-type-tools .ed-mode-controls { color: #53452e; }

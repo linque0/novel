@@ -6,7 +6,7 @@
  */
 import { Mark } from '@tiptap/core'
 import { useWorkStore } from '../stores/work'
-import { useUiStore } from '../stores/ui'
+import { requestWritingPreview } from './writing-preview.js'
 import { stripTags } from './wordcount'
 import { primaryRole } from './character-tags'
 import { characterBiographies, characterBiographyText } from './character-biographies.js'
@@ -245,56 +245,14 @@ export function previewFor(target) {
 export function jumpToOutlineCitation(target) {
   if (!target) return false
   if (target.kind === 'character') return useWorkStore().jumpToCharGraph(target.id)
-  if (target.kind === 'olnode') useWorkStore().outlineView = 'canvas'
-  return jumpTo(target)
+  return useWorkStore().navTo(target)
 }
 
-export function jumpTo(target) {
+export function jumpTo(target, options) {
   if (!target) return false
   const work = useWorkStore()
-  const ui = useUiStore()
-  if (target.kind === 'chapter') {
-    work.tab = 'chapters'
-    work.selChapterId = target.id
-    const c = work.chapters.find((x) => x.id === target.id)
-    if (c) work.selVolumeId = c.volumeId
-  } else if (target.kind === 'mubu') {
-    work.tab = 'lore'
-    if (ui.skin === 'dsh') {
-      const inScope = ui.loreRootId && work.mubuPath(target.id).some(node => node.id === ui.loreRootId)
-      ui.navigateLore({
-        view: 'write', activeId: target.id, selectedId: target.id, query: '',
-        ...(!inScope ? { rootId: null, rootPath: [], scope: 'all' } : {})
-      })
-    }
-    // 目标可能位于另一个设定集：先切换当前集，再由 MubuView 展开定位
-    const root = work.mubuRootOf(target.id)
-    if (root) work.setMubuSet(root.id)
-    ui.loreFocusId = target.id
-  } else if (target.kind === 'character') {
-    work.tab = 'characters'
-    work.selCharacterId = target.id
-    // 8.8.3：关系图视图打开时，关系链接跳转人物附带画布定位
-    if (work.charView === 'graph') {
-      work.charFocusId = target.id
-      work.charFocusTick++
-    }
-  } else if (target.kind === 'outline') {
-    work.tab = 'outline'
-    work.selOutlineId = target.id
-  } else if (target.kind === 'snippet') {
-    work.tab = 'snippets'
-    work.selSnippetId = target.id
-  } else if (target.kind === 'olnode') {
-    /* 大纲画布节点：切到大纲页并让画布定位到该节点（隐现皮肤使用） */
-    work.tab = 'outline'
-    work.selOlnodeId = target.id
-    setTimeout(() => work.canvasFocusTick++, 0)
-  } else {
-    return false
-  }
-  ui.searchOpen = false
-  return true
+  if (requestWritingPreview(work, target)) return true
+  return work.navTo(target, options)
 }
 
 /* ---------- 反向链接：扫描全库引用了指定标题的内容 ---------- */

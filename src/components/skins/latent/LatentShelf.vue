@@ -1,14 +1,18 @@
+<script>
+// 位图与封面配色都只依赖作品 ID，跨书架挂载复用，WebGL 上下文随组件释放。
+const coverCache = new Map()
+</script>
+
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { liveQuery } from 'dexie'
 import { NDropdown } from 'naive-ui'
 import AppTopbar from '../../AppTopbar.vue'
-import { db } from '../../../db/database'
-import { resumeChapterOf } from '../../../db/repo'
+import { shelfShortcut, shelfWritingAction } from '../../../services/shelf-writing.js'
 import { formatShelfOpenTime } from '../../../services/shelf-sort'
 import { createCoverPainter, latentContexts } from '../../../services/latent/latent-gl.js'
 import { accentOf, cssGradientOf, hashString, paletteOf } from '../../../services/latent/palette.js'
 import { mountFlowBackdrop } from '../../../services/latent/flow.js'
+import { coverTitleLayout, shelfCoverLayout, shelfSlots } from '../../../services/latent/shelf-layout.js'
 import { flowPaletteKey, resolveFlowPalette } from '../../../services/latent/flow-palette.js'
 import { useUiStore } from '../../../stores/ui'
 
@@ -21,10 +25,14 @@ const props = defineProps({
   busy: Boolean,
   query: { type: String, default: '' },
   openStats: { type: Object, default: () => ({}) },
+  workId: { type: String, default: null },
   firstChapter: { type: Object, default: null },
+  chapterCount: { type: Number, default: null },
+  chapterRank: { type: Number, default: 0 },
+  progressFailed: Boolean,
   menuOptions: { type: Function, default: () => [] }
 })
-const emit = defineEmits(['update:query', 'select-work', 'open', 'menu', 'create', 'settings', 'navigate'])
+const emit = defineEmits(['update:query', 'select-work', 'retry-progress', 'open', 'menu', 'create', 'settings', 'navigate'])
 
 /* 创作状态筛选只收窄本地列表：props.works 的顺序归父组件所有；配色只跟 work.id 走，
    所以同一本书过滤前后拿到同一个色板，聚焦键也不会因为列表换序而飘。 */
@@ -49,36 +57,20 @@ watch(() => list.value.map((w) => w.id), (ids, prev) => {
   focusId.value = ids[Math.min(Math.max(at, 0), ids.length - 1)] || ids[0]
 }, { immediate: true })
 
-/* 三档步进与 CSS 的 --ls-card-w 同源：卡上只写 --x，位移量由这里给。 */
-const viewWidth = ref(typeof window === 'undefined' ? 1280 : window.innerWidth)
-const step = computed(() => (viewWidth.value < 560 ? 150 : viewWidth.value < 900 ? 196 : 248))
-
-function wrapDistance(index, focus, total) {
-  const raw = index - focus
-  if (total <= 1) return raw
-  const half = total / 2
-  return (((raw + half) % total) + total) % total - half
+const rowEl = ref(null)
+const layout = ref(shelfCoverLayout(0, 0))
+const trackPosition = ref(0)
+const trackCards = computed(() => shelfSlots(list.value, focusIndex.value, layout.value.radius, trackPosition.value))
+let rowObserver
+function sizeCovers() {
+  const row = rowEl.value
+  if (row) layout.value = shelfCoverLayout(row.clientWidth, row.clientHeight)
 }
-function distanceOf(index) { return wrapDistance(index, focusIndex.value, list.value.length) }
-function stateOf(index) {
-  const abs = Math.abs(distanceOf(index))
-  return abs === 0 ? 'is-focus' : abs === 1 ? 'is-near' : abs === 2 ? 'is-far' : 'is-out'
+function cardStyle(work, offset) {
+  return { '--x': offset * layout.value.step + 'px', '--accent': accentOf(work), '--flat': cssGradientOf(work) }
 }
-function stateName(index) { return stateOf(index).slice(3) }
-function cardStyle(work, index) {
-  return { '--x': distanceOf(index) * step.value + 'px', '--accent': accentOf(work), '--flat': cssGradientOf(work) }
-}
-
-function isVerticalTitle(title) {
-  const text = String(title || '').trim()
-  return text.length > 0 && text.length <= 6 && !/[A-Za-z0-9]/.test(text)
-}
-/* 书名的排版分支只在这里定：竖排 / 竖排六字小档 / 横排 / 横排长书名小档。
-   横排书名每行只排 4~5 字，超过 8 字不降字号就会顶穿 .is-wide 的底部边界（几何见 latent-shelf.css 同名注释）。 */
-function titleLayout(title) {
-  const text = String(title || '').trim()
-  if (isVerticalTitle(text)) return text.length >= 6 ? 'is-tall' : ''
-  return text.length > 8 ? 'is-wide is-long' : 'is-wide'
+function authorOf(work) {
+  return String(work.author || '').trim() || '未署名'
 }
 function latinOf(work) {
   return String(work.id || '').replace(/-/g, '').slice(-6).toUpperCase() + ' · ' + captionCount(work) + ' CH'
@@ -88,61 +80,23 @@ function fmtWords(value) {
   return n >= 10000 ? (n / 10000).toFixed(1) + ' 万字' : n + ' 字'
 }
 function captionCount(work) {
-  if (focused.value?.id === work.id && chapterInfo.value.count) return chapterInfo.value.count
+  if (props.workId === work.id && props.chapterCount != null) return props.chapterCount
   return Number(work.chapterCount) || 0
 }
 function cardLabel(work) {
-  return '《' + work.title + '》，' + (work.author || '未署名') + '，' + (work.status || '未分类') + '，' + captionCount(work) + ' 章'
+  return '《' + work.title + '》，' + authorOf(work) + '，' + (work.status || '未分类') + '，' + captionCount(work) + ' 章'
 }
 
-/* ---------- 接续章：名次只能从该作品的章节序列里数，标题优先用父组件的订阅 ---------- */
-const chapterRows = ref([])
-const resumeChapter = ref(null)
-const rankFailed = ref(false)
-let chapterSub = null
-function stopChapters() {
-  try { chapterSub?.unsubscribe?.() } catch { /* 订阅已随组件销毁 */ }
-  chapterSub = null
-}
-function watchChapters(id) {
-  stopChapters()
-  chapterRows.value = []
-  resumeChapter.value = null
-  rankFailed.value = false
-  if (!id) return
-  try {
-    chapterSub = liveQuery(async () => {
-      const rows = await db.chapters.where('workId').equals(id).toArray()
-      return { rows, resume: await resumeChapterOf(id) }
-    }).subscribe({
-      next(value) {
-        chapterRows.value = (value?.rows || [])
-          .filter((c) => !c.deletedAt)
-          .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
-        resumeChapter.value = value?.resume || null
-      },
-      error() { chapterRows.value = []; resumeChapter.value = null; rankFailed.value = true }
-    })
-  } catch { rankFailed.value = true }
-}
-const chapterInfo = computed(() => {
-  const rows = chapterRows.value
-  const count = Number(focused.value?.chapterCount) || rows.length
-  const at = resumeChapter.value ? rows.findIndex((c) => c.id === resumeChapter.value.id) : -1
-  return { count, rank: rankFailed.value || at < 0 ? 0 : at + 1 }
-})
-const dockTitle = computed(() => {
-  const fromParent = props.firstChapter && props.firstChapter.workId === focused.value?.id ? props.firstChapter : null
-  return fromParent?.title || resumeChapter.value?.title || '尚未开始第一章'
-})
+/* 切书时不沿用上一本的章名或空书状态。读取失败只能重试，不能当作零章。 */
+const primary = computed(() => shelfWritingAction(focused.value?.id, props))
+const ready = computed(() => primary.value.intent === 'start' || primary.value.intent === 'resume')
+const actionDisabled = computed(() => props.busy || props.loading || !primary.value.intent)
 const dockCountText = computed(() => {
-  const info = chapterInfo.value
-  return info.rank ? '第 ' + info.rank + ' 章 / 共 ' + info.count + ' 章' : '共 ' + info.count + ' 章'
+  if (!ready.value) return ''
+  return props.chapterRank ? '第 ' + props.chapterRank + ' 章 / 共 ' + props.chapterCount + ' 章' : '共 0 章'
 })
-const trackWidth = computed(() => {
-  const info = chapterInfo.value
-  return info.count && info.rank ? Math.round((info.rank / info.count) * 100) + '%' : '0%'
-})
+const trackWidth = computed(() => ready.value && props.chapterCount
+  ? Math.round(props.chapterRank / props.chapterCount * 100) + '%' : '0%')
 const openedText = computed(() => {
   const at = props.openStats?.[focused.value?.id]?.lastOpenedAt
   return at ? '上次打开 ' + formatShelfOpenTime(at) : '尚未打开'
@@ -153,12 +107,12 @@ const motionQuery = typeof window !== 'undefined' && typeof window.matchMedia ==
   ? window.matchMedia('(prefers-reduced-motion: reduce)')
   : null
 const canvasEl = ref(null)
-const flatCovers = ref(false)
 let backdrop = null
 let painter = null
 
 function simWidth() {
-  return viewWidth.value < 560 ? 320 : viewWidth.value < 900 ? 480 : 640
+  const width = rowEl.value?.clientWidth || window.innerWidth
+  return width < 560 ? 320 : width < 900 ? 480 : 640
 }
 function onMotionChange(event) {
   backdrop?.setReducedMotion?.(event.matches)
@@ -176,60 +130,34 @@ function buildBackdrop() {
   })
 }
 
-/* ---------- 封面：单例 painter，只画可见的 5 张，结果按 work.id 跨挂载复用 ---------- */
-const sharedCoverCache = new Map()
-let sharedPainter = null
-function ensureCoverPainter() {
-  if (!sharedPainter) sharedPainter = createCoverPainter()
-  return sharedPainter
-}
-const coverEls = new Map()
-const coverCache = sharedCoverCache
-function bindCover(id, el) {
-  if (!el) { coverEls.delete(id); return }
-  coverEls.set(id, el)
-  /* Vue 重建卡片（含从正文切回书架）时 ref 回调先于 onMounted 的首次绘制，
-     不在绑定时补画，画布会一直空到下一次换书。 */
-  paintCover(id, el)
-}
-function paintCover(id, canvas) {
-  if (!canvas) return
-  const work = list.value.find((w) => w.id === id)
-  if (!work) return
+/* 只为进入可见范围的新画布上色。画笔不可用或单次绘制失败时露出同色板的渐变。 */
+const painted = new WeakSet()
+function bindCover(work, canvas, state) {
+  // 离场时保留原画面直到渐隐结束，尚未进场的透明卡无需绘制。
+  if (!canvas || state === 'out' || painted.has(canvas)) return
+  const { id } = work
   let image = coverCache.get(id)
   if (!image) {
-    painter ||= ensureCoverPainter()
-    flatCovers.value = !painter?.supported
-    if (!painter?.supported) return
-    image = painter.paint(paletteOf(work), (hashString(work.id) % 997) / 997, 112, 168)
+    painter ||= createCoverPainter()
+    if (!painter.supported) return
+    image = painter.paint(paletteOf(work), (hashString(id) % 997) / 997, 112, 168)
     if (!image) return
     if (coverCache.size >= 32) coverCache.delete(coverCache.keys().next().value)
     coverCache.set(id, image)
   }
   const ctx = canvas.getContext('2d')
-  if (ctx) ctx.putImageData(image, 0, 0)
-}
-function paintVisibleCovers() {
-  const total = list.value.length
-  const focus = focusIndex.value
-  for (const [index, work] of list.value.entries()) {
-    if (Math.abs(wrapDistance(index, focus, total)) > 2) continue
-    paintCover(work.id, coverEls.get(work.id))
-  }
-}
-async function paintCovers() {
-  await nextTick()
-  paintVisibleCovers()
+  if (!ctx) return
+  ctx.putImageData(image, 0, 0)
+  painted.add(canvas)
 }
 
 /* ---------- 交互 ---------- */
-/* 环形取模：卡片位本来就是环状排布的，焦点却夹在两端，走到末本再往后就"死"住。 */
-function focusTo(index) {
+function moveFocus(delta) {
   const total = list.value.length
-  if (!total) return
-  const next = ((Math.round(index) % total) + total) % total
-  const work = list.value[next]
-  if (work) focusId.value = work.id
+  if (!delta || total < 2 || props.busy || props.loading) return
+  const next = (focusIndex.value + delta + total) % total
+  trackPosition.value += delta
+  focusId.value = list.value[next].id
 }
 function focusWork(workId) {
   const work = props.works.find((item) => item.id === workId)
@@ -239,18 +167,31 @@ function focusWork(workId) {
 }
 defineExpose({ focusWork })
 
-function moveFocus(delta) { focusTo(focusIndex.value + delta) }
-function openFocused() {
+function pickCover(offset) {
   if (props.busy || props.loading) return
-  if (focused.value) emit('open', focused.value)
+  moveFocus(offset)
+  stageEl.value?.focus({ preventScroll: true })
 }
-function openWorkbench() {
-  if (focused.value) emit('navigate', 'chapters', focused.value)
+function openFocused() {
+  if (!focused.value || actionDisabled.value) return
+  if (primary.value.intent === 'retry') { emit('retry-progress'); return }
+  emit('open', focused.value, primary.value.intent)
 }
-function pickStatus(key) { status.value = key }
-function resetSearch() { emit('update:query', '') }
+function browseCover(work) {
+  if (!props.busy && !props.loading && work.id === focused.value?.id) emit('open', work)
+}
+function pickStatus(key) {
+  if (!props.busy && !props.loading) status.value = key
+}
+function resetSearch() {
+  status.value = '全部'
+  emit('update:query', '')
+  stageEl.value?.focus({ preventScroll: true })
+}
 function menuFor(work) { return typeof props.menuOptions === 'function' ? props.menuOptions(work) : [] }
-function onMenu(key) { if (focused.value) emit('menu', key, focused.value) }
+function onMenu(key) {
+  if (!props.busy && !props.loading && focused.value) emit('menu', key, focused.value)
+}
 function onTopbarNavigate(key) {
   if (key === 'shelf') return
   if (key === 'settings') { emit('settings'); return }
@@ -259,6 +200,9 @@ function onTopbarNavigate(key) {
 
 let wheelLock = 0
 function onWheel(event) {
+  if (props.busy || props.loading || list.value.length < 2 || event.ctrlKey || event.defaultPrevented || overlayOpen()) return
+  const stage = event.currentTarget
+  if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && stage.scrollHeight > stage.clientHeight) return
   const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY
   if (Math.abs(delta) < 6) return
   event.preventDefault()
@@ -268,20 +212,39 @@ function onWheel(event) {
   moveFocus(delta > 0 ? 1 : -1)
 }
 
+const stageEl = ref(null)
 const searchEl = ref(null)
-function onKeydown(event) {
-  const tag = String(event.target?.tagName || '').toLowerCase()
-  if (tag === 'input' || tag === 'textarea' || event.target?.isContentEditable) {
-    if (event.key === 'Escape') event.target.blur()
-    return
+function overlayOpen() {
+  const layers = document.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"], .n-modal, .n-dialog, .n-dropdown-menu, .n-base-select-menu, [role="menu"], [role="listbox"]')
+  return [...layers].some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
+}
+function restoreShelfFocus() {
+  if (!overlayOpen()) stageEl.value?.focus({ preventScroll: true })
+}
+let lastArrowAt = -Infinity
+async function onKeydown(event) {
+  const key = shelfShortcut(event, props.busy || props.loading)
+  if (!key || overlayOpen()) return
+  if (key === '/') {
+    event.preventDefault()
+    if (searchEl.value?.closest('[inert]')) {
+      searchEl.value.closest('.wb-topbar-host')?.querySelector('.wb-topbar-edge')?.focus()
+      await nextTick()
+    }
+    searchEl.value?.focus()
+  } else if (focused.value) {
+    event.preventDefault()
+    if (key === 'Enter') openFocused()
+    else {
+      // 长按可连续翻书，限制系统高速连发，避免跳过两端的过渡位。
+      if (event.repeat && event.timeStamp - lastArrowAt < 160) return
+      lastArrowAt = event.timeStamp
+      moveFocus(key === 'ArrowRight' ? 1 : -1)
+    }
   }
-  if (event.key === '/') { event.preventDefault(); searchEl.value?.focus(); return }
-  if (event.key === 'ArrowRight') { event.preventDefault(); moveFocus(1); return }
-  if (event.key === 'ArrowLeft') { event.preventDefault(); moveFocus(-1); return }
-  if (event.key === 'Enter' && focused.value) { event.preventDefault(); openFocused() }
 }
 function onResize() {
-  viewWidth.value = window.innerWidth
+  sizeCovers()
   backdrop?.resize?.()
 }
 
@@ -294,47 +257,37 @@ function latentStats() {
 
 watch(() => focused.value?.id, (id) => {
   emit('select-work', id ?? null)
-  watchChapters(id)
-  paintCovers()
 }, { immediate: true })
 
 watch(() => flowPaletteKey(ui.flowBackground, focused.value), () => {
   backdrop?.setPalette?.(resolveFlowPalette(ui.flowBackground, focused.value), { duration: 300 })
 })
 
-watch(() => list.value.map((w) => w.id).join('|'), () => {
-  /* 离场作品的封面位图没有复用机会，跟着列表一起清掉。 */
-  const live = new Set(props.works.map((w) => w.id))
-  for (const id of [...coverCache.keys()]) if (!live.has(id)) coverCache.delete(id)
-  paintCovers()
-}, { flush: 'post' })
-
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown)
+  sizeCovers()
+  if (typeof ResizeObserver === 'function') {
+    rowObserver = new ResizeObserver(sizeCovers)
+    rowObserver.observe(rowEl.value)
+  }
+  if (document.activeElement === document.body && !overlayOpen()) stageEl.value?.focus({ preventScroll: true })
   window.addEventListener('resize', onResize)
   motionQuery?.addEventListener?.('change', onMotionChange)
   buildBackdrop()
-  painter = ensureCoverPainter()
-  flatCovers.value = !painter?.supported
-  paintVisibleCovers()
-  /* 首帧里玻璃牌/卡片可能还没量到最终宽度，下一帧再补一遍（命中缓存，几乎无成本）。 */
-  requestAnimationFrame(() => paintVisibleCovers())
   window.__nsFlowBackdrop = latentStats
   window.__nsLatentStats = latentStats
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onResize)
   motionQuery?.removeEventListener?.('change', onMotionChange)
   /* 只撤自己那面旗：切到主窗口时钩子已被 Workbench 接管 */
   if (window.__nsFlowBackdrop === latentStats) delete window.__nsFlowBackdrop
   if (window.__nsLatentStats === latentStats) delete window.__nsLatentStats
-  stopChapters()
   try { backdrop?.dispose?.() } catch { /* 已销毁 */ }
   backdrop = null
+  rowObserver?.disconnect()
+  painter?.dispose()
   painter = null
-  coverEls.clear()
 })
 </script>
 
@@ -345,82 +298,92 @@ onBeforeUnmount(() => {
       <div class="ls-layer vignette"></div>
     </div>
 
-    <AppTopbar active="shelf" :busy="busy || loading" :has-work="!!focused" :target-title="focused?.title" :target-work-id="focused?.id" @navigate="onTopbarNavigate" @create="emit('create')">
+    <AppTopbar active="shelf" :busy="busy || loading" :has-work="!!focused" :target-title="focused?.title" :target-work-id="focused?.id" @search-close="restoreShelfFocus" @navigate="onTopbarNavigate" @create="emit('create')">
       <template #search>
         <input ref="searchEl" class="ls-search" type="search" :value="query" placeholder="搜索书名 / 作者" aria-label="搜索作品" @input="emit('update:query', $event.target.value)" />
       </template>
     </AppTopbar>
 
-    <div class="ls-stage" @wheel="onWheel">
+    <div ref="stageEl" class="ls-stage" role="region" tabindex="0" aria-label="作品轮播" :aria-busy="busy || loading"
+      aria-keyshortcuts="ArrowLeft ArrowRight Enter /" @keydown.self="onKeydown" @wheel="onWheel">
       <div class="ls-filter-wrap">
-        <NDropdown trigger="click" :options="filterOptions" @select="pickStatus">
-          <button class="ls-count" type="button" aria-label="按创作状态筛选">{{ status }} · {{ list.length }} / {{ total }}</button>
+        <NDropdown trigger="click" :disabled="busy || loading" :options="filterOptions" :value="status" @select="pickStatus">
+          <button class="ls-count" type="button" :disabled="busy || loading" :aria-label="'按创作状态筛选，当前' + status + '，共 ' + list.length + ' 本'">{{ status }} · {{ list.length }} / {{ total }}</button>
         </NDropdown>
       </div>
 
-      <div v-if="loading" class="ls-row" aria-busy="true">
-        <div class="ls-skeletons"><span v-for="n in 5" :key="n" class="ls-skeleton"></span></div>
-      </div>
-      <div v-else-if="list.length" class="ls-row">
-        <button
-          v-for="(work, index) in list"
-          :key="work.id"
-          class="ls-card"
-          :class="[stateOf(index), { 'is-flat': flatCovers }]"
-          type="button"
-          :data-work-id="work.id"
-          :data-state="stateName(index)"
-          :style="cardStyle(work, index)"
-          :aria-label="cardLabel(work)"
-          @click="focusTo(index)"
-          @dblclick="openFocused"
-        >
-          <span class="ls-plate">
-            <span class="ls-glass">
-              <canvas :ref="(el) => bindCover(work.id, el)" class="ls-cover-art" width="112" height="168"></canvas>
-              <span class="ls-glyph-top"><span>{{ work.genre || '其他' }}</span><span>{{ work.status || '构思' }}</span></span>
-              <span class="ls-glyph-rule"></span>
-              <span class="ls-glyph-latin">{{ latinOf(work) }}</span>
-              <span class="ls-glyph-title" :class="titleLayout(work.title)">{{ work.title }}</span>
-              <span class="ls-glyph-foot"><span class="ls-colophon"></span><span class="ls-colophon-char">记</span><span class="ls-rule"></span><span class="ls-glyph-author">{{ work.author || '未署名' }}</span></span>
+      <div ref="rowEl" class="ls-row" :style="{ '--ls-card-w': layout.card + 'px' }">
+        <div v-if="loading" class="ls-skeletons" aria-busy="true"><span v-for="n in 5" :key="n" class="ls-skeleton"></span></div>
+        <template v-else-if="list.length">
+          <button
+            v-for="{ work, offset, state, slotKey } in trackCards"
+            :key="slotKey"
+            class="ls-card"
+            :class="'is-' + state"
+            type="button"
+            :data-work-id="state === 'out' ? undefined : work.id"
+            :inert="state === 'out'"
+            :data-state="state"
+            :style="cardStyle(work, offset)"
+            :aria-label="cardLabel(work)"
+            :aria-pressed="state === 'focus'"
+            tabindex="-1"
+            :disabled="busy"
+            @mousedown.prevent
+            @click="pickCover(offset)"
+            @dblclick="browseCover(work)"
+          >
+            <span class="ls-plate">
+              <span class="ls-glass">
+                <canvas :ref="(el) => bindCover(work, el, state)" class="ls-cover-art" width="112" height="168"></canvas>
+                <span class="ls-glyph-top"><span>{{ work.genre || '其他' }}</span><span>{{ work.status || '构思' }}</span></span>
+                <span class="ls-glyph-rule"></span>
+                <span class="ls-glyph-latin">{{ latinOf(work) }}</span>
+                <span class="ls-glyph-title" :class="coverTitleLayout(work.title)">{{ work.title }}</span>
+                <span class="ls-glyph-foot"><span class="ls-colophon"></span><span class="ls-colophon-char">记</span><span class="ls-rule"></span><span class="ls-glyph-author">{{ authorOf(work) }}</span></span>
+              </span>
             </span>
-          </span>
-        </button>
-      </div>
-      <div v-else class="ls-empty">
-        <span class="ls-empty-mark" aria-hidden="true">册</span>
-        <h2>{{ total ? '没有找到作品' : '第一本书，从这里开始。' }}</h2>
-        <p>{{ total ? '换个关键词或创作状态，看看别的故事。' : '写下第一行，让故事在这里慢慢成书。' }}</p>
-        <button class="ls-empty-action" type="button" @click="total ? resetSearch() : emit('create')">{{ total ? '清除搜索' : '新书上架' }}</button>
+          </button>
+        </template>
+        <div v-else class="ls-empty">
+          <span class="ls-empty-mark" aria-hidden="true">册</span>
+          <h2>{{ total ? '没有找到作品' : '第一本书，从这里开始。' }}</h2>
+          <p>{{ total ? '换个关键词或创作状态，看看别的故事。' : '写下第一行，让故事在这里慢慢成书。' }}</p>
+          <button class="ls-empty-action" type="button" :disabled="busy" @click="total ? resetSearch() : emit('create')">{{ total ? '清除全部筛选' : '新书上架' }}</button>
+        </div>
       </div>
 
       <div v-if="focused && !loading" class="ls-focus">
-        <h1 class="ls-title">{{ focused.title }}</h1>
+        <h1 class="ls-title" :title="focused.title" aria-live="polite">{{ focused.title }}</h1>
         <div class="ls-meta">
-          <b>{{ focused.author || '未署名' }}</b><i>·</i>
-          <span>{{ focused.genre || '其他' }} · {{ focused.status || '构思' }}</span><i>·</i>
-          <span>{{ captionCount(focused) }} 章</span><i>·</i>
+          <b :title="authorOf(focused)">{{ authorOf(focused) }}</b><i>·</i>
+          <span class="ls-genre" :title="focused.genre">{{ focused.genre || '其他' }}</span><i>·</i>
+          <span>{{ focused.status || '构思' }}</span><i>·</i>
+          <template v-if="ready"><span>{{ chapterCount }} 章</span><i>·</i></template>
           <span>{{ fmtWords(focused.totalWords) }}</span>
         </div>
         <div class="ls-actions">
-          <button class="ls-primary" type="button" :aria-disabled="busy || loading ? 'true' : 'false'" @click="openFocused">继续写作</button>
-          <button class="ls-ghost" type="button" @click="openWorkbench">打开工作台</button>
+          <button class="ls-primary" type="button" :disabled="actionDisabled" aria-describedby="ls-resume" @click="openFocused">{{ primary.label }}</button>
         </div>
       </div>
-    </div>
 
-    <div v-if="focused && !loading" class="ls-dock">
-      <div class="ls-dock-line"><span>{{ dockTitle }}</span><span>{{ dockCountText }}</span></div>
-      <div class="ls-track"><i :style="{ width: trackWidth }"></i></div>
-      <div class="ls-dock-line"><span>{{ openedText }}</span><span>{{ focused.genre || '其他' }}</span></div>
-    </div>
-
-    <div class="ls-dock-right">
-      <button class="ls-round" type="button" aria-label="新建作品" @click="emit('create')">＋</button>
-      <NDropdown v-if="focused" trigger="click" :options="menuFor(focused)" @select="onMenu">
-        <button class="ls-round" type="button" aria-label="更多操作">⋯</button>
-      </NDropdown>
-      <button v-else class="ls-round" type="button" aria-label="更多操作" aria-disabled="true">⋯</button>
+      <div class="ls-footer">
+        <div v-if="focused && !loading" class="ls-dock" :class="{ 'is-error': primary.intent === 'retry' }">
+          <div id="ls-resume" class="ls-dock-line" aria-live="polite">
+            <span :title="primary.title">{{ primary.title }}</span>
+            <span v-if="ready">{{ dockCountText }}</span>
+          </div>
+          <div class="ls-track" aria-hidden="true"><i :style="{ width: trackWidth }"></i></div>
+          <div class="ls-dock-line"><span>{{ openedText }}</span><span>{{ focused.genre || '其他' }}</span></div>
+        </div>
+        <div class="ls-dock-right">
+          <button class="ls-round" type="button" :disabled="busy || loading" aria-label="新建作品" @click="emit('create')">＋</button>
+          <NDropdown v-if="focused" trigger="click" :disabled="busy || loading" :options="menuFor(focused)" @select="onMenu">
+            <button class="ls-round" type="button" :disabled="busy || loading" aria-label="更多操作">⋯</button>
+          </NDropdown>
+          <button v-else class="ls-round" type="button" aria-label="更多操作" disabled>⋯</button>
+        </div>
+      </div>
     </div>
   </section>
 </template>

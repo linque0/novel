@@ -1,6 +1,6 @@
 .writing-float-layer {
   position: absolute;
-  inset: 4px 12px 8px;
+  inset: 4px var(--writing-inset) 8px;
   z-index: 32;
   pointer-events: none;
 }
@@ -101,8 +101,27 @@ html body[data-skin='dsh'] .latent-studio .writing-float-panel > :is(.side-panel
 .writing-layout-handle.is-adjusting[data-axis='move'] { cursor: grabbing; }
 .writing-layout-handle:focus-visible { outline: 1px solid currentColor; outline-offset: -2px; }
 
-.latent-studio :is(.wb-body, .panel-body).writing-layout-host { position: relative; }
-.writing-layout-host > .center-pane { min-width: 0; }
+/* 浮层与正文列共用一个坐标系。预留区包含拖动把手，不靠遮盖或裁切正文避让。 */
+html body[data-skin='dsh'] .latent-studio .writing-layout-host:has(> .writing-float-layer) {
+  --writing-inset: clamp(4px, 1.5vw, 12px);
+  position: relative;
+  padding-inline: var(--writing-inset);
+}
+.latent-studio .writing-layout-host > .center-pane {
+  min-width: 0;
+  margin: var(--writing-top, 0px) var(--writing-right, 0px) 0 var(--writing-left, 0px);
+}
+
+/* 旁查由 WritingPreview 传送到 body。宽屏为常驻资料列留位，窄屏仍用原来的模态抽屉。 */
+body[data-skin='dsh']:has(> .reference-layer:not(.drawer)) {
+  --writing-reference-width: clamp(336px, 30vw, 460px);
+}
+body[data-skin='dsh'] > .reference-layer:not(.drawer) > .reference-sheet[data-editor-preview] {
+  width: var(--writing-reference-width);
+}
+body[data-skin='dsh']:has(> .reference-layer:not(.drawer)) .latent-studio .writing-layout-host {
+  margin-inline-end: calc(var(--writing-reference-width) + 20px);
+}
 .writing-paper-frame { display: contents; }
 .latent-studio .writing-paper-frame {
   position: relative;
@@ -114,7 +133,7 @@ html body[data-skin='dsh'] .latent-studio .writing-float-panel > :is(.side-panel
   margin: 0 auto 12px;
 }
 .latent-studio .writing-paper-frame[data-custom-height] { flex: 0 1 var(--writing-paper-height); }
-html body[data-skin='dsh'] .latent-studio .writing-paper-frame > .rich-host,
+html body[data-skin='dsh'] .latent-studio .editor-wrap .writing-paper-frame > .rich-host.writing-paper-surface,
 .latent-studio .writing-paper-frame > .rich-host {
   width: 100%;
   height: 100%;

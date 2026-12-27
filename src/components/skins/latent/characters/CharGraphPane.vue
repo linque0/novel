@@ -9,6 +9,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, 
 import OIcon from '../../../OIcon.vue'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
+import { canDeleteGraphCharacter } from '../../../../services/trash-guards.js'
 import { characterGeometry, projectCharacterPoint } from '../../../../skins/graph-presentation'
 import { usePanZoom, anchorsOf } from '../../../../services/graphview'
 import { freeSpotFor, dashOf, EDGE_STYLES, sideBetween, routeEdge } from '../outline/canvas-model'
@@ -51,7 +52,7 @@ const scoped = computed(() => {
   const c = active.value
   if (scope.value === 'all' || !c) return all
   const keep = new Set([c.id])
-  for (const r of work.relations) {
+  for (const r of work.liveRelations) {
     if (r.fromId === c.id) keep.add(r.toId)
     if (r.toId === c.id) keep.add(r.fromId)
   }
@@ -131,7 +132,7 @@ const toneOf = (c) => ROLE_COLOR[primaryRole(c)] || '#9fb8a8'
 function circleAll() {
   const list = chars.value
   const R = Math.max(170, list.length * 32)
-  const next = {}
+  const next = { ...layout.value }
   list.forEach((c, i) => {
     const a = (i / list.length) * Math.PI * 2 - Math.PI / 2
     next[c.id] = { x: Math.round(460 + R * Math.cos(a) - geometry.value.width / 2), y: Math.round(340 + R * Math.sin(a) - geometry.value.height / 2) }
@@ -144,7 +145,7 @@ function gridAll() {
   const cols = Math.max(2, Math.ceil(Math.sqrt(list.length)))
   const stepX = geometry.value.selectedWidth + 60
   const stepY = geometry.value.selectedHeight + 60
-  const next = {}
+  const next = { ...layout.value }
   list.forEach((c, i) => {
     next[c.id] = { x: 80 + (i % cols) * stepX, y: 80 + Math.floor(i / cols) * stepY }
   })
@@ -228,7 +229,7 @@ const edges = computed(() => {
   const out = []
   const rects = rectsOf()
   const obstacles = [...rects.values()]
-  for (const r of work.relations) {
+  for (const r of work.liveRelations) {
     const A = rects.get(r.fromId)
     const B = rects.get(r.toId)
     if (!A || !B) continue
@@ -254,7 +255,7 @@ const focusId = computed(() => hoverId.value || work.selCharacterId || null)
 const dimIds = computed(() => {
   if (!hoverId.value) return new Set()
   const keep = new Set([hoverId.value])
-  for (const r of work.relations) {
+  for (const r of work.liveRelations) {
     if (r.fromId === hoverId.value) keep.add(r.toId)
     if (r.toId === hoverId.value) keep.add(r.fromId)
   }
@@ -262,11 +263,11 @@ const dimIds = computed(() => {
 })
 const dimEdgeIds = computed(() => {
   if (!hoverId.value) return new Set()
-  return new Set(work.relations.filter((r) => r.fromId !== hoverId.value && r.toId !== hoverId.value).map((r) => r.id))
+  return new Set(work.liveRelations.filter((r) => r.fromId !== hoverId.value && r.toId !== hoverId.value).map((r) => r.id))
 })
 const isolated = computed(() => {
   const linked = new Set()
-  for (const r of work.relations) {
+  for (const r of work.liveRelations) {
     linked.add(r.fromId)
     linked.add(r.toId)
   }
@@ -387,7 +388,7 @@ function startConnect(e, c) {
     const target = hitCharAt(canvasPt(ev), c.id)
     if (!target) return
     /* 已有这层关系（含反向）→ 打开编辑浮层直接改；无 → 弹输入新建 */
-    const dup = work.relations.find((r) => (r.fromId === c.id && r.toId === target.id) || (r.fromId === target.id && r.toId === c.id))
+    const dup = work.liveRelations.find((r) => (r.fromId === c.id && r.toId === target.id) || (r.fromId === target.id && r.toId === c.id))
     if (dup) {
       const g = relGeom(dup)
       if (g) openRelEdit(dup, g.mid)
@@ -460,7 +461,7 @@ function patchRelLabel(e) {
   if (relEdit.value) work.updateRelation(relEdit.value.relId, { label: e.target.value })
 }
 function curRel() {
-  return relEdit.value ? work.relations.find((r) => r.id === relEdit.value.relId) || null : null
+  return relEdit.value ? work.liveRelations.find((r) => r.id === relEdit.value.relId) || null : null
 }
 function patchRel(patch) {
   if (relEdit.value) work.updateRelation(relEdit.value.relId, patch)
@@ -489,7 +490,7 @@ function onBlankCtx(e) {
   const t = document.elementFromPoint(e.clientX, e.clientY)
   const hitEl = t && (t.classList?.contains('graph-edge-hit') ? t : t.closest?.('.graph-edge-hit'))
   if (hitEl && hitEl.dataset.rel) {
-    const rel = work.relations.find((r) => r.id === hitEl.dataset.rel)
+    const rel = work.liveRelations.find((r) => r.id === hitEl.dataset.rel)
     if (rel) {
       const g = relGeom(rel)
       if (g) openRelEdit(rel, g.mid)
@@ -511,13 +512,10 @@ function createCharAt() {
 }
 /* Delete / Backspace 删除选中人物（软删，可在回收站恢复；输入态不劫持） */
 function onKeyC(e) {
-  const t = e.target
-  if (t && (t.matches?.('input, textarea, select, [contenteditable="true"]') || t.isContentEditable)) return
-  if ((e.key === 'Delete' || e.key === 'Backspace') && work.selCharacterId && !relInput.value && !relEdit.value) {
-    e.preventDefault()
-    work.deleteCharacter(work.selCharacterId)
-    work.selCharacterId = null
-  }
+  if (relInput.value || relEdit.value || !canDeleteGraphCharacter(e, work, ui, canvasEl.value)) return
+  if (!chars.value.some(c => c.id === work.selCharacterId)) return
+  e.preventDefault()
+  void work.deleteCharacter(work.selCharacterId)
 }
 const ctxChar = computed(() => work.liveCharacters.find((c) => c.id === ctxMenu.value?.charId) || null)
 function ctxSendOutline() {
@@ -566,7 +564,7 @@ function focusCharById(id) {
   roleFilter.value = '全部'
   tagFilter.value = []
   if (scope.value === 'local' && active.value && id !== active.value.id) {
-    const near = work.relations.some((r) => (r.fromId === active.value.id && r.toId === id) || (r.toId === active.value.id && r.fromId === id))
+    const near = work.liveRelations.some((r) => (r.fromId === active.value.id && r.toId === id) || (r.toId === active.value.id && r.fromId === id))
     if (!near) setScope('all')
   }
   nextTick(() => {

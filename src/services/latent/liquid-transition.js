@@ -88,6 +88,7 @@ export function clearForegroundBlur(tracker) {
  * 创建绑定到覆盖层画布的原生合成层液态转场实例，对外提供 prepare(signal) 与 dispose()。
  */
 export function createLiquidTransition(canvas, getScene) {
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')
   let renderer
   let disposed = false
   let disposeSurface
@@ -110,7 +111,7 @@ export function createLiquidTransition(canvas, getScene) {
     if (disposed) return
     const run = () => {
       warmupIdle = undefined
-      if (disposed || document.hidden || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+      if (disposed || document.hidden || reducedMotion?.matches) return
       if (renderer) return
       try {
         renderer = createLiquidRenderer(canvas)
@@ -136,7 +137,7 @@ export function createLiquidTransition(canvas, getScene) {
     cancelWarmup()
     const root = getScene()
     const backdrop = root && getTransitionBackdrop(root)
-    if (disposed || signal.aborted || document.hidden || !backdrop?.transitionFrame()) return null
+    if (disposed || signal.aborted || document.hidden || reducedMotion?.matches || !backdrop?.transitionFrame()) return null
     const rect = root.getBoundingClientRect()
     if (rect.width < 1 || rect.height < 1) return null
     const source = backdrop.transitionFrame()
@@ -179,6 +180,7 @@ export function createLiquidTransition(canvas, getScene) {
       signal.removeEventListener('abort', cleanup)
       window.removeEventListener('resize', cleanup)
       document.removeEventListener('visibilitychange', cleanup)
+      reducedMotion?.removeEventListener?.('change', cleanup)
       canvas.hidden = true
       clearForegroundBlur(blurredTracker)
       const doneTarget = transitionTarget
@@ -298,6 +300,7 @@ export function createLiquidTransition(canvas, getScene) {
     signal.addEventListener('abort', cleanup, { once: true })
     window.addEventListener('resize', cleanup, { once: true })
     document.addEventListener('visibilitychange', cleanup, { once: true })
+    reducedMotion?.addEventListener?.('change', cleanup, { once: true })
 
     return {
       play() {

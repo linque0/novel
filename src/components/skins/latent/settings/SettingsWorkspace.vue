@@ -9,12 +9,14 @@
  *
  * 外观改动一律走 ui.applyPref：先写内存、失败留 pending/dirty，可重试。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { NButton, NModal } from 'naive-ui'
 import { useUiStore } from '../../../../stores/ui'
 import { leaveSettings } from '../../../../services/settings-entry.js'
 import { mountFlowBackdrop } from '../../../../services/latent/flow.js'
 import { flowPaletteKey, resolveFlowPalette } from '../../../../services/latent/flow-palette.js'
 import { EXPERIMENTAL_PAGE_KEYS, SETTINGS_PAGES, SETTINGS_PAGE_KEYS, searchSettings, visibleSettingsPages } from './settings-catalog.js'
 import { SETTINGS_SAVE_ERROR, createSettingsHistory, resetAppearancePrefs } from './settings-prefs.js'
+import { effectiveSettingControl, keepPendingPreferences } from './settings-target.js'
 import { SETTINGS_TOAST_KEY, useSettingsToast } from './settings-toast.js'
 import SettingsSidebar from './SettingsSidebar.vue'
 import SettingsSearchResults from './SettingsSearchResults.vue'
@@ -28,10 +30,13 @@ import SettingsDialog from './SettingsDialog.vue'
 
 const APPEARANCE_KEYS = Object.keys(resetAppearancePrefs())
 const NARROW_MAX = 1100
-const TARGET_MS = 1200
+const TARGET_MS = 2200
 const SCROLL_SAVE_MS = 250
 
+const props = defineProps({ dreamMode: String })
+const emit = defineEmits(['close'])
 const ui = useUiStore()
+const dreamOpen = ref(!!props.dreamMode)
 
 const { message, undoVisible, show: showToast, runUndo } = useSettingsToast()
 provide(SETTINGS_TOAST_KEY, { show: showToast, message, undoVisible, runUndo })
@@ -42,7 +47,7 @@ const visiblePageKeys = computed(() => visiblePages.value.map((item) => item.key
 const initialPage = SETTINGS_PAGE_KEYS.includes(ui.settingsPage) && (ui.experimentalAiEnabled || !EXPERIMENTAL_PAGE_KEYS.includes(ui.settingsPage))
   ? ui.settingsPage
   : 'appearance'
-const page = ref(initialPage)
+const page = ref(props.dreamMode && ui.experimentalAiEnabled ? 'ai' : initialPage)
 const query = ref('')
 const drawer = ref(false)
 const previewOpen = ref(ui.settingsPreviewOpen === true)
@@ -94,6 +99,7 @@ function onScroll(event) {
 
 /* ---------- 分类 / 检索 ---------- */
 function applyPage(key) {
+  clearTarget()
   page.value = key
   ui.settingsPage = key
   previewOpen.value = false
@@ -108,9 +114,14 @@ function setPage(key) {
   nextTick(restoreScroll)
 }
 watch(() => ui.experimentalAiEnabled, (enabled) => {
+  if (props.dreamMode) {
+    if (!enabled) emit('close')
+    return
+  }
   if (!enabled && EXPERIMENTAL_PAGE_KEYS.includes(page.value)) applyPage('experimental')
 })
 function setQuery(value) {
+  clearTarget()
   query.value = String(value ?? '')
   previewOpen.value = false
   ui.settingsPreviewOpen = false
@@ -118,33 +129,48 @@ function setQuery(value) {
 }
 function clearQuery() {
   setQuery('')
-  nextTick(() => document.getElementById('settings-query')?.focus())
+  nextTick(focusSearch)
+}
+function focusSearch() {
+  const selector = narrow.value && !drawer.value ? '[data-act="search"]' : '#settings-query'
+  shell.value?.querySelector(selector)?.focus({ preventScroll: true })
 }
 function showResults() {
   drawer.value = false
-  nextTick(() => shell.value?.querySelector('.search-result')?.focus())
+  nextTick(() => scrollEl.value?.querySelector('.search-result, [data-act="clear-search"]')?.focus())
 }
 
-/* 定位：清空查询 → 切到条目所属分类 → 下一帧给该行打 .target 并聚焦行内控件 */
+/* 限定在当前分类的可见设置行，避免把焦点放到预览副本、未选的主题或步进减号上。 */
+let targetRow = null
+let targetTimer
+function clearTarget() {
+  clearTimeout(targetTimer)
+  targetRow?.classList.remove('target')
+  targetRow = null
+}
+function focusSetting(id) {
+  const key = id === 'storageLocation' ? 'changeLocation' : id
+  const row = scrollEl.value?.querySelector(`[data-setting="${key}"]`)
+  if (!row?.getClientRects().length) return focusSearch()
+  const controls = [...row.querySelectorAll('input,select,button,textarea,a[href]')]
+    .filter(el => el.getClientRects().length && !el.closest('[inert]'))
+  const control = effectiveSettingControl(controls, key)
+  clearTarget()
+  targetRow = row
+  row.classList.add('target')
+  if (!control) row.tabIndex = -1
+  const destination = control || row
+  destination.scrollIntoView({ block: 'center', inline: 'nearest' })
+  destination.focus({ preventScroll: true })
+  targetTimer = setTimeout(clearTarget, TARGET_MS)
+}
 function locate(row) {
-  if (!row?.id) return
+  if (!row?.id || !visiblePageKeys.value.includes(row.page)) return
   query.value = ''
   drawer.value = false
-  if (visiblePageKeys.value.includes(row.page)) applyPage(row.page)
+  applyPage(row.page)
   nextTick(() => {
-    requestAnimationFrame(() => {
-      const target = scrollEl.value?.querySelector(`[data-setting="${row.id}"]`)
-      if (!target) return
-      target.classList.add('target')
-      target.scrollIntoView({ block: 'center' })
-      setTimeout(() => target.classList.remove('target'), TARGET_MS)
-      const focusable = target.querySelector('input,select,button')
-      if (focusable) focusable.focus({ preventScroll: true })
-      else {
-        target.tabIndex = -1
-        target.focus({ preventScroll: true })
-      }
-    })
+    if (!query.value && page.value === row.page && !drawer.value) focusSetting(row.id)
   })
 }
 
@@ -153,7 +179,7 @@ let drawerTrigger = null
 function openDrawer(event) {
   drawerTrigger = event?.currentTarget || null
   drawer.value = true
-  nextTick(() => document.getElementById('settings-query')?.focus())
+  nextTick(focusSearch)
 }
 function closeDrawer() {
   const wasOpen = drawer.value
@@ -205,20 +231,32 @@ function resetAppearance() {
 }
 
 /* ---------- 保存态 ---------- */
+const retrying = ref(false)
+const saveError = computed(() => ui.prefsSave.error || (ui.prefsSave.pending ? SETTINGS_SAVE_ERROR : ''))
 async function retrySave() {
-  const ok = await ui.retryPrefs()
-  if (!ok) showToast(ui.prefsSave.error || SETTINGS_SAVE_ERROR)
-  return ok
-}
-/* Ctrl/⌘+S：有待写键就先重试写库；没有待写就刷一次界面状态，两种情况都给一条结论 */
-async function saveNow() {
-  if (Object.keys(ui.prefsDirty || {}).length) {
-    const ok = await ui.retryPrefs()
-    showToast(ok ? '偏好已保存' : ui.prefsSave.error || SETTINGS_SAVE_ERROR)
-    return
+  if (retrying.value) return
+  const key = Object.keys(ui.prefsDirty)[0]
+  const button = shell.value?.querySelector('[data-act="retry"]')
+  const returnFocus = button === document.activeElement
+  retrying.value = true
+  try {
+    if (!await ui.retryPrefs()) return
+    showToast('偏好已保存')
+    await nextTick()
+    if (returnFocus && (document.activeElement === button || document.activeElement === document.body)) {
+      if (key && !query.value && page.value === 'appearance' && !preview.value) {
+        focusSetting(key === 'theme' ? 'darkMode' : key)
+      } else focusSearch()
+    }
+  } finally {
+    retrying.value = false
   }
+}
+/* 按键与横幅使用同一重试入口；失败时保留横幅，避免重复弹提示。 */
+async function saveNow() {
+  if (saveError.value || Object.keys(ui.prefsDirty).length) return retrySave()
   await ui.saveSettingsUi()
-  showToast(ui.prefsSave.error || '偏好已保存')
+  if (!saveError.value) showToast('偏好已保存')
 }
 
 /* ---------- 退出 ---------- */
@@ -249,16 +287,26 @@ function trapTab(event) {
 function onKeydown(event) {
   if (event.isComposing || ui.statsAnalysisOpen || ui.helpOpen || event.target?.closest?.('.writing-stats-fusion')) return
   const modal = dialogOpen()
+  if (!modal && event.key.startsWith('Arrow') && event.target?.matches?.('.theme-segmented-opt')) {
+    const group = event.target.closest('[role="radiogroup"]')
+    nextTick(() => group?.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true }))
+    return
+  }
   if (event.key === 'Escape' && !modal) {
     if (drawer.value) {
       event.preventDefault()
       closeDrawer()
       return
     }
+    if (query.value) {
+      event.preventDefault()
+      clearQuery()
+      return
+    }
     if (preview.value) {
       event.preventDefault()
-      previewOpen.value = false
-      ui.settingsPreviewOpen = false
+      togglePreview()
+      nextTick(() => shell.value?.querySelector('[data-act="toggle-preview"]')?.focus())
       return
     }
     event.preventDefault()
@@ -335,37 +383,27 @@ function unmountFlow() {
   if (window.__nsSettingsBackdrop === flowStats) delete window.__nsSettingsBackdrop
 }
 
-/* ---------- 跨窗口偏好同步 ----------
- * installAppBus 已按 prefs-changed 重载全部偏好（含 settings:* 界面键），这里只补两件事：
- * 本窗口有未保存改动时把脏值写回去（否则另一个窗口的旧值会盖掉用户刚选的字号），
- * 并把界面键交给本组件的 ref——页面/滚动/预览/抽屉不跟着别的窗口跳。 */
-const busSubs = new Set()
-let busBound = false
-function adoptExternalPrefs() {
-  if (!ui.prefsSave.pending) return
-  for (const [key, value] of Object.entries(ui.prefsDirty || {})) ui[key] = value
-}
-function bindAppBus() {
-  if (busBound || !window.native?.appOnEvent) return
-  busBound = true
-  window.native.appOnEvent((event) => {
-    if (event?.kind === 'prefs-changed') busSubs.forEach((fn) => fn())
-  })
-}
+// installAppBus 收到事件时 loadPrefs 还未完成，过早回填会被异步读出的旧值覆盖。
+let stopPrefSync
 
 onMounted(async () => {
+  if (props.dreamMode) return
   document.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onResize)
-  busSubs.add(adoptExternalPrefs)
-  bindAppBus()
+  keepPendingPreferences(ui)
+  stopPrefSync = ui.$onAction(({ name, after }) => {
+    if (name === 'loadPrefs') after(() => keepPendingPreferences(ui))
+  })
   mountFlow()
   await nextTick()
   restoreScroll()
 })
 onBeforeUnmount(() => {
+  if (props.dreamMode) return
   document.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onResize)
-  busSubs.delete(adoptExternalPrefs)
+  stopPrefSync?.()
+  clearTarget()
   clearTimeout(uiSaveTimer)
   clearTimeout(scrollTimer)
   unmountFlow()
@@ -375,7 +413,24 @@ watch(query, () => scheduleSaveUi())
 </script>
 
 <template>
-  <section class="settings-workspace" aria-label="设置">
+  <!-- 从创作现场只打开模型分类，不切走宿主、不改普通设置页的分类记忆。 -->
+  <template v-if="dreamMode">
+    <NModal v-if="ui.experimentalAiEnabled && page === 'ai'" v-model:show="dreamOpen" preset="card"
+      :title="dreamMode + ' · ' + headTitle" style="width:min(980px,94vw);max-height:90vh;overflow:auto"
+      @after-leave="emit('close')">
+      <div class="settings-shell" style="display:block;margin:0" :data-page="page">
+        <SettingsAiPage />
+      </div>
+      <template #footer>
+        <div style="display:flex;align-items:center;justify-content:flex-end;gap:12px;flex-wrap:wrap">
+          <small>模型设置即时保存，返回后可继续编辑。</small>
+          <NButton @click="dreamOpen = false">取消</NButton>
+          <NButton type="primary" @click="dreamOpen = false">完成并返回{{ dreamMode }}</NButton>
+        </div>
+      </template>
+    </NModal>
+  </template>
+  <section v-else class="settings-workspace" aria-label="设置">
   <!-- 设置页也坐在共享的流动底上：DOM 与 Workbench 的背板逐字同构，盒子尺寸走内联见脚本注释 -->
   <div class="st-backdrop-wrap" style="position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden">
     <canvas ref="flowCanvas" class="st-backdrop" style="position:absolute;inset:0;display:block;width:100%;height:100%"></canvas>
@@ -431,9 +486,11 @@ watch(query, () => scheduleSaveUi())
         </div>
       </header>
 
-      <div :hidden="!ui.prefsSave.error" id="save-error" class="save-error-banner">
-        <span>{{ ui.prefsSave.error }}</span>
-        <button type="button" class="btn small" data-act="retry" @click="retrySave">重试保存</button>
+      <div :hidden="!saveError" id="save-error" class="save-error-banner" role="alert">
+        <span>{{ saveError }}</span>
+        <button type="button" class="btn small" data-act="retry" :aria-disabled="retrying" @click="retrySave">
+          {{ retrying ? '正在重试…' : '重试保存' }}
+        </button>
       </div>
 
       <div ref="scrollEl" class="content-scroll" @scroll="onScroll">
@@ -446,8 +503,8 @@ watch(query, () => scheduleSaveUi())
         <SettingsAboutPage v-else />
       </div>
 
-      <footer id="page-foot" class="page-foot" :class="{ error: !!ui.prefsSave.error }">
-        <span id="foot-status">{{ ui.prefsSave.error ? '当前改动尚未保存' : '偏好保存在当前设备' }}</span>
+      <footer id="page-foot" class="page-foot" :class="{ error: !!saveError }">
+        <span id="foot-status">{{ saveError ? '尚未保存' : '偏好保存在当前设备' }}</span>
         <span>{{ footRight }}</span>
       </footer>
 

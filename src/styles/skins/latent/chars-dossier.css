@@ -49,12 +49,12 @@
 .char-content-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
 
 /* ---------- 阅读态（studio.css .dossier） ---------- */
-.char-dossier { width: 100%; max-width: 860px; margin: 0 auto; padding: 35px 36px 38px; }
+.char-dossier { width: 100%; max-width: 860px; margin: 0 auto; padding: 35px 36px 38px; counter-reset: dossier-section; }
 
 /* 身份区（studio.css .identity） */
 .char-identity { display: flex; align-items: center; gap: 23px; padding-bottom: 29px; }
 .char-dossier .char-portrait { width: 82px; height: 105px; border-radius: 12px; font-size: 43px; }
-.char-identity-copy { flex: 1; min-width: 0; }
+.char-identity-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .char-identity-meta { display: flex; align-items: center; gap: 7px; margin-bottom: 7px; font-size: 11px; color: var(--char-dim); }
 .char-role-mark { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--char-accent); }
 .char-role-mark::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
@@ -71,6 +71,13 @@
 .char-section-head h3 { flex: 1; min-width: 0; margin: 0; color: var(--char-ink); font-size: 13px; font-weight: 500; }
 .char-section-head small { color: var(--char-dim); font-size: 11px; }
 .char-section-index { flex: none; color: var(--char-dim); font-family: var(--char-serif); font-size: 11px; }
+.char-section-index::before { counter-increment: dossier-section; content: counter(dossier-section, decimal-leading-zero); }
+.char-appearance-head { flex-wrap: wrap; }
+.char-appearance-head h3 { min-width: 4em; }
+.char-appearances { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.char-appearances li { max-width: 100%; }
+.char-appearances .char-btn { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.char-tiny-empty { margin: 0; padding: 6px 0 12px; color: var(--char-dim); font-size: 12px; }
 
 /* 小传（studio.css .prose） */
 .char-prose {
@@ -79,20 +86,26 @@
 }
 .char-prose p { margin: 0; }
 .char-prose p + p { margin-top: 16px; }
-.char-biography-list { display: grid; gap: 20px; min-width: 0; }
+.char-biography-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; min-width: 0; }
 .char-biography-heading { margin: 0 0 7px; color: var(--char-ink); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
-.char-tiny-empty { margin: 0; padding: 6px 0 12px; color: var(--char-dim); font-size: 12px; }
 
 /* 自定义字段（studio.css .field-grid / .field-item） */
 .char-field-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 28px; row-gap: 21px; margin: 0; }
 .char-field-item { min-width: 0; }
-.char-field-item dt { margin-bottom: 6px; color: var(--char-dim); font-size: 11px; }
+.char-field-item dt { margin-bottom: 6px; color: var(--char-dim); font-size: 11px; overflow-wrap: anywhere; }
 .char-field-item dd { margin: 0; color: var(--char-ink); font-size: 13px; line-height: 1.85; overflow-wrap: anywhere; }
 
 /* ---------- 编辑态（studio.css .edit-form 及其子块） ---------- */
 .char-edit { width: 100%; max-width: 820px; margin: 0 auto; padding: 27px 32px 38px; }
 .char-editing-label { display: flex; align-items: center; gap: 8px; margin-bottom: 22px; color: var(--char-accent); font-size: 12px; }
-.char-editing-label > span { flex: 1; min-width: 0; }
+.char-editing-label > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.char-edit-error {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none;
+  max-height: 25dvh; overflow: auto; padding: 8px 16px;
+  color: var(--panel-danger, var(--char-ink)); font-size: 12px; overflow-wrap: anywhere;
+}
+.char-edit-error span { flex: 1 1 16em; min-width: 0; }
+.char-custom-field input[aria-invalid=true] { border-color: var(--panel-danger, var(--char-accent)); }
 
 .char-avatar-edit { display: flex; align-items: center; gap: 16px; margin-bottom: 25px; }
 .char-avatar-edit .char-portrait { width: 55px; height: 70px; font-size: 31px; }

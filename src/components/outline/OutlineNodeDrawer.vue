@@ -14,7 +14,7 @@ const props = defineProps({
 })
 const emit = defineEmits([
   'close', 'title', 'body', 'chapter', 'shape', 'status', 'color',
-  'enter', 'toggle-inline', 'move-out', 'remove', 'reveal', 'inline-edit'
+  'enter', 'toggle-inline', 'toggle-layout', 'toggle-lane-header', 'move-out', 'remove', 'reveal', 'inline-edit'
 ])
 
 const armed = ref(false)
@@ -92,6 +92,8 @@ function armDelete() {
       <div class="oc-drawer-actions">
         <button type="button" class="oc-quiet primary" @click="emit('enter')"><OIcon name="arrow-right" :size="13" /> 进入容器</button>
         <button type="button" class="oc-quiet" @click="emit('toggle-inline')">{{ props.isMini ? '收起内容' : '就地展开' }}</button>
+        <button type="button" class="oc-quiet" @click="emit('toggle-layout')">{{ node.containerLayout === 'compact' ? '切换为自由画框' : '切换为紧凑预览' }}</button>
+        <button v-if="node.containerLayout !== 'compact'" type="button" class="oc-quiet" @click="emit('toggle-lane-header')">外观：{{ node.containerPreset === 'lane-v' || (!node.containerPreset && node.containerLayout === 'free' && node.laneHeader === 'top') ? '纵向分栏' : node.containerPreset === 'lane-h' || (!node.containerPreset && node.containerLayout === 'free') ? '横向泳道' : '标准容器' }} ▸</button>
         <button v-if="parent" type="button" class="oc-quiet" @click="emit('move-out')">移出上一层</button>
       </div>
       <div class="oc-stats">
