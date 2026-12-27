@@ -1,0 +1,121 @@
+/* 视口铺在节点内，卡片位于连线上方。空白让鼠标穿过卡片层命中连线或平移面。 */
+.or-world-labels { display: contents; }
+.or-mini-labels {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  z-index: 3;
+}
+.or-mini-traces {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .oc-reading .or-mini-appearing { animation: or-mini-line-in 210ms ease both; }
+  @keyframes or-mini-line-in { from { opacity: 0; } }
+}
+#app .oc-reading .or-mini-view {
+  pointer-events: none;
+  overflow: clip;
+}
+#app .oc-reading .or-mini-view .oc-mini {
+  transform-origin: 0 0;
+  box-sizing: border-box;
+  container-type: size;
+}
+#app .oc-reading .or-mini-view:not(.oc-mini-leaving) .oc-mini {
+  pointer-events: auto;
+}
+#app .oc-reading .oc-node[data-mini-box] {
+  container: outline-frame / size;
+  min-width: 0;
+  min-height: 0;
+  overflow: visible;
+  padding: 0;
+}
+#app .oc-reading .or-mini-surface {
+  position: absolute;
+  inset: auto 3px 3px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #170f1e47;
+  border-radius: 8px;
+  color: #d8cdd9;
+  font: 11px/1.5 'Microsoft YaHei UI', sans-serif;
+  cursor: grab;
+}
+#app .oc-reading .or-mini-surface.active {
+  box-shadow: inset 0 0 0 1px #a3d8cdab;
+  background: #16101ebb;
+}
+#app .oc-reading .or-mini-surface:active { cursor: grabbing; }
+#app .oc-reading .or-mini-controls {
+  position: absolute;
+  top: 9px;
+  right: 70px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+#app .oc-reading .or-mini-controls button {
+  padding: 3px 5px;
+  color: #bce4d8;
+  font: 12px/18px 'Microsoft YaHei UI', sans-serif;
+  cursor: pointer;
+  border-radius: 6px;
+}
+#app .oc-reading .or-mini-controls button:hover { background: #fffaee1c; }
+#app .oc-reading [data-mini-box=open] :is(.oc-cmeta,.oc-csummary) { display: none; }
+#app .oc-reading [data-mini-box=open] .oc-inline-toggle { top: 10px; }
+#app .oc-reading [data-mini-box=open] .oc-chead {
+  height: 42px;
+  padding: 0 150px 0 12px;
+}
+@container outline-frame (width < 330px) {
+  #app .oc-reading [data-mini-box=open] .or-count { display: none; }
+  #app .oc-reading [data-mini-box=open] .oc-chead { padding: 0 104px 0 9px; }
+  #app .oc-reading [data-mini-box=open] .oc-ctitle { font-size: 14px; }
+  #app .oc-reading .or-mini-controls { right: 32px; }
+}
+@container outline-frame (width < 330px) or (height < 90px) {
+  #app .oc-reading [data-mini-box=open] .oc-inline-toggle {
+    font-size: 0;
+    padding: 0;
+    right: 6px;
+    width: 20px;
+    height: 20px;
+    justify-content: center;
+  }
+  #app .oc-reading [data-mini-box=open] .oc-inline-toggle::after { content: '−'; font-size: 14px; }
+}
+@container outline-frame (width < 178px) or (height < 90px) {
+  #app .oc-reading [data-mini-box=open] .oc-chead { height: 24px; min-height: 0; padding: 0 90px 0 5px; }
+  #app .oc-reading [data-mini-box=open] .or-count { display: none; }
+  #app .oc-reading [data-mini-box=open] .oc-inline-toggle { top: 2px; right: 3px; }
+  #app .oc-reading .or-mini-controls { top: 1px; right: 24px; }
+  #app .oc-reading .or-mini-controls button { font-size: 10px; padding: 2px 3px; }
+}
+@container outline-frame (width < 212px) or (height < 126px) {
+  #app .oc-reading [data-mini-box=closed] :is(.oc-cmeta,.or-count,.inspect) { display: none; }
+  #app .oc-reading [data-mini-box=closed] .oc-chead { padding: 0 68px 0 8px; }
+  #app .oc-reading [data-mini-box=closed] .oc-ctitle { font-size: 14px; }
+  #app .oc-reading [data-mini-box=closed] .oc-csummary { padding: 0 8px; }
+  #app .oc-reading [data-mini-box=closed] .oc-cfoot { height: 24px; padding: 0 3px; }
+}
+@container outline-frame (height < 92px) {
+  #app .oc-reading [data-mini-box=closed] .oc-csummary { display: none; }
+}
+@container outline-frame (width < 153px) {
+  #app .oc-reading [data-mini-box=closed] .oc-chead { padding-right: 29px; }
+  #app .oc-reading [data-mini-box=closed] .oc-inline-toggle { font-size: 0; right: 4px; padding: 0 3px; }
+  #app .oc-reading [data-mini-box=closed] .oc-inline-toggle::after { content: '+'; font-size: 14px; }
+}
+@container (height < 100px) {
+  #app .oc-reading .or-mini-view .oc-mini-container :is(.oc-mini-body,.oc-mini-top) { display: none; }
+}

@@ -2,6 +2,8 @@
  * 零 Vue / 零 DOM，供 OutlineCanvas.vue 与 node 自测共用。 */
 
 import { displayOffsets } from './outline-display.js'
+import { shapePorts, sideBetween } from './canvas-model.js'
+import { isMiniBox, miniBoxSize, miniView, miniContains } from './outline-mini-view.js'
 
 export const SCOPE_METRICS = {
   cardW: 460,
@@ -258,6 +260,7 @@ export function shouldShowContainerContent(nodes, node, width, height, expanded 
 export function containerCardSize(nodes, node, expanded, width, reading = false) {
   const M = scopeMetrics(reading)
   const open = isContainer(node) && expanded.has(node.id)
+  if (reading && isMiniBox(node)) return miniBoxSize(node, open)
   const w = width ?? (reading && !open
     ? Math.max(M.cardMinW, Number(node.collapsedW || node.w) || M.cardW)
     : adaptiveContainerWidth(nodes, node, expanded))
@@ -290,6 +293,7 @@ function layerWidths(nodes, layer, expanded, reading) {
   const containers = layer.filter(isContainer).sort((a, b) => (Number(a.canvasX) || 0) - (Number(b.canvasX) || 0))
   for (let i = 0; i < containers.length; i++) {
     const n = containers[i]
+    if (reading && isMiniBox(n)) continue
     if (expanded.has(n.id) && !n.manualW) {
       out.set(n.id, adaptiveContainerWidth(nodes, n, expanded))
       continue
@@ -307,19 +311,36 @@ function layerWidths(nodes, layer, expanded, reading) {
   return out
 }
 
-/**
- * 当前层完整布局：直接子节点、所有就地展开的容器卡尺寸与迷你卡矩形。
- */
+// 自由框只投影直属子项。复用进入此层时的坐标（包括旧稿临时位置）和收起尺寸。
+export function miniChildren(nodes, parent, opts = {}) {
+  const layer = layerNodes(nodes, parent.id)
+  const closed = new Set()
+  const widths = layerWidths(nodes, layer, closed, true)
+  return layer.map((node, index) => {
+    const size = isContainer(node)
+      ? containerCardSize(nodes, node, closed, widths.get(node.id), true)
+      : opts.leafSize?.(node) || {w: node.w || 188, h: node.h || 116}
+    const pos = opts.posOf?.(node) || {
+      x: node.canvasX ?? (index % 2) * 270,
+      y: node.canvasY ?? Math.floor(index / 2) * 156
+    }
+    return {node, local: {...pos, ...size}}
+  })
+}
+
+/** 当前层完整布局：直接子节点、所有就地展开的容器卡尺寸与迷你卡矩形。 */
 export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
   const layer = layerNodes(nodes, scopeId)
   const sizes = new Map()
   const M = scopeMetrics(opts.reading)
   const widths = layerWidths(nodes, layer, expanded, opts.reading)
-  const mini = { items: [], byId: new Map() }
+  const mini = { items: [], byId: new Map(), views: new Map() }
   for (const n of layer) {
     const drag = opts.sizeOf?.(n)
     if (isContainer(n)) {
-      if (drag) {
+      if (opts.reading && isMiniBox(n)) {
+        sizes.set(n.id, miniBoxSize(n, expanded.has(n.id), drag))
+      } else if (drag) {
         sizes.set(n.id, {
           w: Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(drag.w) || M.cardW)),
           h: Math.max(M.collapsedH, Number(drag.h) || M.collapsedH)
@@ -343,6 +364,14 @@ export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
     /* 拖动中的临时坐标优先：容器本体与内部迷你卡必须使用同一实时位置。 */
     const raw = origin(n), d = offsets.get(n.id)
     const pos = d ? {x:raw.x+d.dx, y:raw.y+d.dy} : raw
+    if (opts.reading && isMiniBox(n)) {
+      const view = miniView(n.id, {...pos, ...card}, miniChildren(nodes, n, opts),
+        opts.sizeOf?.(n) ? null : opts.miniViews?.[n.id])
+      mini.views.set(n.id, view)
+      mini.items.push(...view.items)
+      for (const item of view.items) mini.byId.set(item.node.id, item)
+      continue
+    }
     const grid = layoutMiniChildren(nodes, n, { ...pos, ...card }, expanded, {
       reading: opts.reading,
       topOffset: M.headH + M.progressH + M.padY,
@@ -368,12 +397,26 @@ function rangeArrow(a) {
  * entries: flattenRelations 的输出 [{ owner, rel }]。
  * 返回 groups（同一 from/to/kind 合并）、external（当前层之外的端点）、visibleIds。
  */
-export function projectRelations(entries, nodes, scopeId, layerLayout) {
+export function projectRelations(entries, nodes, scopeId, layerLayout, rectOf) {
   const byId = new Map(nodes.map((n) => [n.id, n]))
   const inside = subtreeIds(nodes, scopeId)
   const visible = layerLayout.visibleIds
   const groups = new Map()
   const external = { in: new Set(), out: new Set() }
+  const miniItem = id => layerLayout.mini?.byId.get(id)
+  const miniId = id => miniItem(id)?.local ? miniItem(id).clipId : null
+  // 内部线保留两端并整体裁剪；跨框线在真实端口移出视口时退到容器。
+  function outerEndpoint(end, side, other) {
+    const id = miniId(end.id)
+    if (!id) return end
+    const item = miniItem(end.id)
+    const target = byId.get(other.id)
+    const otherRect = rectOf?.(target) || miniItem(other.id)?.rect || target.renderRect ||
+      {x:target.canvasX || 0, y:target.canvasY || 0, w:target.w || 188, h:target.h || 116}
+    const ports = shapePorts(item.rect, item.node.shape)
+    const port = ports[side] || ports[sideBetween(item.rect, otherRect).from]
+    return miniContains(layerLayout.mini.views.get(id).rect, port) ? end : {id, projected:true}
+  }
 
   const project = (id, end) => {
     if (!id || !byId.has(id)) return null
@@ -417,22 +460,32 @@ export function projectRelations(entries, nodes, scopeId, layerLayout) {
   }
 
   for (const { owner, rel } of entries) {
-    const fromDirectJunc = Boolean(rel.fromJunction && hostDirect(rel.fromJunction.relId))
-    const toDirectJunc = Boolean(rel.toJunction && hostDirect(rel.toJunction.relId))
+    let fromDirectJunc = Boolean(rel.fromJunction && hostDirect(rel.fromJunction.relId))
+    let toDirectJunc = Boolean(rel.toJunction && hostDirect(rel.toJunction.relId))
     const fromRaw = rel.fromJunction?.ownerId || owner?.id
     const toRaw = rel.toJunction?.ownerId || rel.toId
     if (!fromRaw || !toRaw) continue
     if (!fromDirectJunc && !toDirectJunc && !inside.has(fromRaw) && !inside.has(toRaw)) continue
-    const from = fromDirectJunc ? { id: fromRaw, projected: false } : project(fromRaw, 'in')
-    const to = toDirectJunc ? { id: toRaw, projected: false } : project(toRaw, 'out')
+    let from = fromDirectJunc ? { id: fromRaw, projected: false } : project(fromRaw, 'in')
+    let to = toDirectJunc ? { id: toRaw, projected: false } : project(toRaw, 'out')
     if (!from || !to) continue
+    const clipId = miniId(from.id) === miniId(to.id) ? miniId(from.id) : null
+    if (!clipId) {
+      const start = outerEndpoint(from, rel.fromSide, to)
+      to = outerEndpoint(to, rel.toSide, from)
+      from = start
+      if (from.projected) fromDirectJunc = false
+      if (to.projected) toDirectJunc = false
+    }
     if (!fromDirectJunc && !toDirectJunc && from.id === to.id) continue
     const kind = rel.kind || '关联'
     const hasDirectJunction = fromDirectJunc || toDirectJunc || (Boolean(rel.junctions?.length) && !from.projected && !to.projected)
-    const key = hasDirectJunction ? `rel:${rel.id}` : `${from.id}|${to.id}|${kind}`
+    const projection = `${from.projected ? 'from' : ''}${to.projected ? 'to' : ''}`
+    const key = hasDirectJunction ? `rel:${rel.id}` : `${from.id}|${to.id}|${kind}${projection ? '|' + projection : ''}`
     if (!groups.has(key)) {
       groups.set(key, {
         key,
+        clipId,
         from: from.id,
         to: to.id,
         kind,

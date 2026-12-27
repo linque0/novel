@@ -19,11 +19,18 @@ import {
   sideBetween, routeEdge, pointAtT, trimEdgeD, projectOnRoute, shapePorts, labelPoint
 } from './canvas-model'
 import { CanvasRouteCache } from './canvas-route-cache.js'
+import { useId } from 'vue'
+import {
+  fitMiniCamera, isMiniBox, miniBounds, miniContains, miniGates, miniOpen,
+  miniMovePosition, miniToWorld, panMini, worldToMini, zoomMini
+} from './outline-mini-view.js'
+import './outline-mini-view.css'
 import { flattenRelations } from './canvas-relations.js'
 import {
   scopeMetrics,
   containerDigests,
   buildLayerLayout,
+  miniChildren,
   containerCardSize,
   descendantsOf,
   nodeStats,
@@ -297,6 +304,14 @@ const scopeId = computed(() => {
   return live.value.some((n) => n.id === id && n.kind === 'container') ? id : null
 })
 const resizePreviewExpanded = reactive(new Map())
+const activeMiniId = ref(null)
+const miniDraft = ref(null)
+const miniClipPrefix = 'mini-' + useId() + '-'
+const miniCameras = computed(() => {
+  const saved = work.canvasPrefs.miniViews || {}
+  const draft = miniDraft.value
+  return draft ? {...saved, [draft.id]: draft.camera} : saved
+})
 const expandedSet = computed(() => new Set((work.canvasPrefs.expanded || []).filter((id) => live.value.some((n) => n.id === id && n.kind === 'container'))))
 const effectiveExpandedSet = computed(() => {
   if (!resizePreviewExpanded.size) return expandedSet.value
@@ -309,6 +324,7 @@ const effectiveExpandedSet = computed(() => {
 })
 const layerLayout = computed(() => buildLayerLayout(live.value, scopeId.value, effectiveExpandedSet.value, {
   reading:reading.value,
+  miniViews: reading.value ? miniCameras.value : null,
   sizeOf: (n) => dragSize.get(n.id),
   frozenOffsets: frozenOffsets.value,
   leafSize: sizeOf,
@@ -318,6 +334,49 @@ const visNodes = computed(() => layerLayout.value.layer)
 const miniItems = computed(() => layerLayout.value.mini.items)
 const scopeEmpty = computed(() => !visNodes.value.length && !miniItems.value.length)
 const miniById = computed(() => layerLayout.value.mini.byId)
+const miniViews = computed(() => {
+  const views = layerLayout.value.mini.views
+  if (!views.size) return views
+  // 折叠分栏或区域已替换外框时，不得残留可点击的小画布。
+  const hosts = new Set(visNodes.value.map(n => n.id))
+  return new Map([...views].filter(([id]) => hosts.has(id)))
+})
+const miniViewport = id => miniViews.value.get(id)?.rect || null
+function miniLocalPoint(id, point) {
+  const view = miniViews.value.get(id)
+  return view ? worldToMini(point, view.rect, view.camera) : null
+}
+function saveMini(id, camera) {
+  if (!work.work || !miniViewport(id)) return
+  work.canvasPrefs.miniViews = {...work.canvasPrefs.miniViews, [id]: {...camera}}
+  work.saveCanvasPrefs()
+}
+function fitMini(id) {
+  const view = miniViews.value.get(id)
+  if (view) saveMini(id, fitMiniCamera(view.rect, view.bounds))
+}
+function miniClip(id) {
+  return id ? 'url(#' + miniClipPrefix + id + ')' : undefined
+}
+function miniOverlay(id) {
+  const r = miniViewport(id)
+  if (!r) return null
+  // 浮签仍使用世界坐标。裁剪父级而非变换中的标签，防止悬停放大时越界。
+  return {clipPath: `inset(${r.y}px ${-r.x-r.w}px ${-r.y-r.h}px ${r.x}px)`}
+}
+function miniHit(id, point) {
+  const item = miniById.value.get(id)
+  return !item?.local || miniContains(miniViewport(item.clipId), point)
+}
+watch([scopeId, reading, () => work.work?.id], () => {
+  activeMiniId.value = null
+  miniDraft.value = null
+  cancelGesture?.()
+  clearMiniTransitions()
+}, {flush:'sync'})
+watch(miniViews, views => {
+  if (!views.has(activeMiniId.value)) activeMiniId.value = null
+})
 const visibleIdSet = computed(() => layerLayout.value.visibleIds)
 const containerSizes = computed(() => layerLayout.value.sizes)
 /* 容器内容区滚动：只影响迷你卡的显示/连线几何，不改真实坐标。 */
@@ -330,6 +389,7 @@ function rectOf(n) {
   if (!n) return null
   const mini = miniById.value.get(n.id)
   if (mini) {
+    if (mini.local) return mini.rect
     const off = mini.clipId ? (scrollOffsets.get(mini.clipId) || 0) : 0
     return { ...mini.rect, y: mini.rect.y - off }
   }
@@ -386,6 +446,7 @@ function edgeLabelStyle(e) {
 }
 const flowMode = ref('idle') // idle / selected / create / adjust / reconnect
 const routeDraft = ref(null)
+const juncSlideDraft = ref(null) // { ownerId, relId, junctionId, t }
 const relationEntries = computed(() => flattenRelations(live.value))
 const obstacleRects = computed(() => {
   const out = []
@@ -394,6 +455,7 @@ const obstacleRects = computed(() => {
     if (r) out.push({ ...r, id: n.id, shape: n.kind === 'event' ? n.shape : null })
   }
   for (const item of miniItems.value) {
+    if (item.local && !item.visible) continue
     out.push({ ...(rectOf(item.node) || item.rect), id: item.node.id, shape: item.node.kind === 'event' ? item.node.shape : null, mini: true })
   }
   return out
@@ -412,9 +474,12 @@ function insideContainer(nodeId, cid) {
   }
   return false
 }
-function edgeObstacles(fromId, toId) {
+function edgeObstacles(fromId, toId, clipId) {
   if(!containerIds.value.size) return obstacleRects.value
   return obstacleRects.value.filter(r => {
+    const item = miniById.value.get(r.id)
+    if (clipId) return item?.clipId === clipId
+    if (item?.local && !insideContainer(fromId,item.clipId) && !insideContainer(toId,item.clipId)) return false
     return !containerIds.value.has(r.id) || !(insideContainer(fromId,r.id)||insideContainer(toId,r.id)) || r.id === fromId || r.id === toId
   })
 }
@@ -458,7 +523,7 @@ function hostJunctionGeom(ref, other = null, visiting = new Set(), renderedMap =
 function endpointGeom(endpoint, other, visiting = new Set(), renderedMap = null) {
   if (endpoint.nodeId) {
     const n=nodeById(endpoint.nodeId)
-    if (!n || !posOf(n) || !visibleIdSet.value.has(n.id)) return null
+    if (!n || !rectOf(n) || !visibleIdSet.value.has(n.id)) return null
     const r=rectOf(n),side=endpoint.side || sideBetween(r,{x:other?.x||0,y:other?.y||0,w:0,h:0}).from
     return {point:portsOf(n)[side],side,nodeId:n.id}
   }
@@ -499,12 +564,16 @@ function geometryBetween(source,target,rel={},key='',visiting=new Set(),preview=
     src = { ...src, point: shiftPort(src.point, src.side, rel._parallel) }
     dst = { ...dst, point: shiftPort(dst.point, dst.side, rel._parallel) }
   }
-  const obs=edgeObstacles(src.nodeId,dst.nodeId)
+  const clipId = rel._clipId
+  const view = miniViews.value.get(clipId)
+  const scale = view?.camera.z || 1
+  const obs=edgeObstacles(src.nodeId || source.ownerId,dst.nodeId || target.ownerId,clipId)
   const routing=routeDraft.value?.key===key?routeDraft.value.routing:rel.routing
-  const context={waypoints:routing?.waypoints,custom:routing?null:rel.custom}
-  const signature=JSON.stringify([src.point,src.side,dst.point,dst.side,work.canvasPrefs.edgeStyle,context,source.nodeId,target.nodeId,rel.label,rel._parallel||0])
+  const world = p => view && p ? miniToWorld(p, view.rect, view.camera) : p
+  const context={waypoints:routing?.waypoints?.map(world),custom:routing?null:world(rel.custom)}
+  const signature=JSON.stringify([src.point,src.side,dst.point,dst.side,work.canvasPrefs.edgeStyle,context,source.nodeId,target.nodeId,rel.label,rel._parallel||0,clipId,view?.rect,view?.camera])
   const build=previous=>{
-    const g=routeEdge(src.point,src.side,dst.point,dst.side,obs,work.canvasPrefs.edgeStyle,18,16,{...context,previous,occupiedSegments:occupiedChannels(key,src.point,dst.point)})
+    const g=routeEdge(src.point,src.side,dst.point,dst.side,obs,work.canvasPrefs.edgeStyle,18*scale,16*scale,{...context,previous,occupiedSegments:occupiedChannels(key,src.point,dst.point)})
     // Legacy module -> junction paths stored t in the reverse direction.
     g.parameterReversed=!!rel.toJunction&&!rel.fromJunction
     g.source=source;g.target=target
@@ -518,7 +587,7 @@ function edgeGeomFor(n,r,visiting=new Set(),renderedMap=null) {
   const next=new Set(visiting);next.add(r.id)
   return geometryBetween(r.fromJunction||{nodeId:n.id,side:r.fromSide},r.toJunction||{nodeId:r.toId,side:r.toSide},r,r.id,next,false,renderedMap)
 }
-const scopedRelations = computed(() => projectRelations(relationEntries.value, live.value, scopeId.value, layerLayout.value))
+const scopedRelations = computed(() => projectRelations(relationEntries.value, live.value, scopeId.value, layerLayout.value, rectOf))
 const edges = computed(() => {
   const out=[],keys=new Set(),labels=[],renderedByRelId=new Map()
   const groups = scopedRelations.value.groups
@@ -549,7 +618,8 @@ const edges = computed(() => {
     const toSide = only && !group.projectedTo && only.rel.toSide ? only.rel.toSide : (group.fromJunction ? undefined : sides.to)
     const source = group.fromJunction ? { ...group.fromJunction } : { nodeId: group.from, side: fromSide }
     const target = group.toJunction ? { ...group.toJunction } : { nodeId: group.to, side: toSide }
-    const g = geometryBetween(source, target, { ...rel, _parallel: parallel }, group.key, new Set(), false, renderedByRelId)
+    const scale = miniViews.value.get(group.clipId)?.camera.z || 1
+    const g = geometryBetween(source, target, { ...rel, _parallel: parallel * scale, _clipId:group.clipId }, group.key, new Set(), false, renderedByRelId)
     if (!g) continue
     keys.add(group.key)
     if (only && !group.projected) renderedByRelId.set(only.rel.id, g)
@@ -562,6 +632,7 @@ const edges = computed(() => {
     const dashed = only ? dashOf(only.rel.style, only.rel.kind) : (relDashed(group.kind) ? '5 4' : null)
     out.push({
       key: group.key,
+      clipId: group.clipId,
       ownerId: only ? only.owner.id : null,
       rel,
       group: !only,
@@ -598,19 +669,22 @@ const relArrowScale = (rel) => rel?.arrowScale || work.canvasPrefs.arrowSize || 
 const edgeDecor = computed(() => {
   const heads = []
   const fills = []
+  const clips = []
   for (const e of edges.value) {
     const a = e.arrow || '->'
     const tip=e.b,dir=e.endDir,tail=e.a,tdir={x:-e.startDir.x,y:-e.startDir.y}
     if (a === '->' || a === '<->') {
       heads.push(arrowHeadDir(tip.x, tip.y, dir, 7 * relArrowScale(e.rel)))
       fills.push(e.color)
+      clips.push(e.clipId)
     }
     if (a === '<->') {
       heads.push(arrowHeadDir(tail.x, tail.y, tdir, 7 * relArrowScale(e.rel)))
       fills.push(e.color)
+      clips.push(e.clipId)
     }
   }
-  return { heads, fills }
+  return { heads, fills, clips }
 })
 
 /* ---------- 层级条 / 抽屉 / 搜索 / 多选 / 关系组 ---------- */
@@ -798,8 +872,9 @@ function containerProgress(n) {
 }
 /* 顶层展开容器的内容区：迷你卡在这里滚动，连线几何随 scrollOffsets 一起位移。 */
 const miniGroups = computed(() => {
-  const groups = new Map()
+  const groups = new Map(miniViews.value)
   for (const item of miniItems.value) {
+    if (item.local) continue
     const clipId = item.clipId
     if (!clipId) continue
     if (!groups.has(clipId)) {
@@ -823,6 +898,7 @@ const miniGroups = computed(() => {
   }
   const out = []
   for (const group of groups.values()) {
+    if (group.camera) { out.push(group); continue }
     const bottom = group.items.reduce((m, item) => Math.max(m, item.rect.y + item.rect.h - group.rect.y), 0)
     group.contentH = Math.max(group.rect.h, bottom)
     out.push(group)
@@ -840,8 +916,9 @@ function clearMiniTransitions() {
   for (const entry of leavingGroups.values()) clearTimeout(entry.timer)
   leavingGroups.clear()
 }
-watch([miniGroups, () => work.work?.id, scopeId], ([nextGroups, wId, sId], [oldGroups, oldWId, oldSId]) => {
-  if (wId !== oldWId || sId !== oldSId || prefersReducedMotion()) {
+const miniLines = computed(() => miniViews.value.size ? edges.value.filter(e => e.clipId) : [])
+watch([miniGroups, () => work.work?.id, scopeId, reading, miniLines], ([nextGroups, wId, sId, mode], [oldGroups, oldWId, oldSId, oldMode, oldLines]) => {
+  if (mode !== oldMode || wId !== oldWId || sId !== oldSId || prefersReducedMotion()) {
     clearMiniTransitions()
     return
   }
@@ -874,7 +951,7 @@ watch([miniGroups, () => work.work?.id, scopeId], ([nextGroups, wId, sId], [oldG
     const prevLeaving = leavingGroups.get(id)
     if (prevLeaving) clearTimeout(prevLeaving.timer)
     leavingGroups.set(id, {
-      group: oldGroup,
+      group: {...oldGroup, lines:oldLines.filter(e => e.clipId === id)},
       timer: setTimeout(() => {
         leavingGroups.delete(id)
       }, 190)
@@ -889,7 +966,7 @@ const renderMiniGroups = computed(() => {
     const cardNode = nodeById(id)
     const card = cardNode ? rectOf(cardNode) : null
     let rect = entry.group.rect
-    if (card) {
+    if (card && !entry.group.camera) {
       const top = metrics.value.headH + metrics.value.progressH + metrics.value.padY
       const bottom = metrics.value.footH + metrics.value.padY
       rect = {
@@ -904,10 +981,11 @@ const renderMiniGroups = computed(() => {
   return out
 })
 function miniScrollStyle(group) {
+  const pad = group.camera ? 0 : MINI_SCROLL_PAD
   return {
-    left: (group.rect.x - MINI_SCROLL_PAD) + 'px',
+    left: (group.rect.x - pad) + 'px',
     top: group.rect.y + 'px',
-    width: (group.rect.w + MINI_SCROLL_PAD * 2) + 'px',
+    width: (group.rect.w + pad * 2) + 'px',
     height: group.rect.h + 'px'
   }
 }
@@ -928,6 +1006,10 @@ function ensureMiniVisible(id) {
   const item = miniById.value.get(id)
   if (!item?.clipId) return
   const group = miniGroups.value.find((g) => g.id === item.clipId)
+  if (group?.camera) {
+    if (!item.visible) fitMini(group.id)
+    return
+  }
   const el = group && miniScrollEls.get(group.id)
   if (!group || !el) return
   const top = item.rect.y - group.rect.y
@@ -942,17 +1024,20 @@ function ensureMiniVisible(id) {
   }
 }
 function miniStyle(item, group, idx = 0) {
+  const r = item.local || item.rect
   return {
-    left: (item.rect.x - group.rect.x + MINI_SCROLL_PAD) + 'px',
+    left: (item.rect.x - group.rect.x + (item.local ? 0 : MINI_SCROLL_PAD)) + 'px',
     top: (item.rect.y - group.rect.y) + 'px',
-    width: item.rect.w + 'px',
-    height: item.rect.h + 'px',
+    width: r.w + 'px',
+    height: r.h + 'px',
+    scale: item.local ? group.camera.z : undefined,
     zIndex: 2 + item.depth,
     '--mini-delay': group.entering ? `${Math.min(idx, 6) * 24}ms` : '0ms',
     ...(item.node.kind === 'container' ? { '--bc': item.node.color || CONTAINER_COLORS[0][0] } : {})
   }
 }
 function selectMini(n) {
+  if (miniById.value.get(n.id)?.local) activeMiniId.value = n.parentId
   work.selOlnodeId = n.id
   selectedEdgeKey.value = null
   drawerId.value = null
@@ -973,6 +1058,83 @@ function onMiniDbl(item, event) {
   startInlineEdit(n, { focus })
 }
 
+// 拆窗服务在加载时读取 location。仅在挂载后取锁，避免在内存渲染中初始化桌面服务。
+let miniLocked = () => true
+onMounted(async () => {
+  const {isPopped} = await import('../../../../services/panelwindows.js')
+  miniLocked = id => isPopped(work, 'outline', id)
+})
+function canEditMini(node) {
+  return reading.value && !!work.work && !work.work.deletedAt && !!node && nodeById(node.id) === node &&
+    (!node.workId || node.workId === work.work.id) && !work.aiApplying && !ui.readMode &&
+    !ui.autosave?.restoring && !work.olBoardReadOnly && !tidyPreview.value &&
+    !miniLocked(node.id) && !(node.parentId && miniLocked(node.parentId))
+}
+function cancelMiniPointer() {
+  if (miniDraft.value || (reading.value && isMiniBox(nodeById(resizing.value)))) cancelGesture?.()
+}
+function onMiniOutside(event) {
+  const id = activeMiniId.value
+  if (!id || !canvasEl.value || event.target.closest?.('.oc-dock-row,.creation,.oc-placement-surface,.or-mini-controls')) return
+  if (!miniContains(miniViewport(id), canvasPt(event))) activeMiniId.value = null
+}
+function onMiniPan(e, id) {
+  if (e.button !== 0 || viewMulti.value) return
+  const view = miniViews.value.get(id)
+  if (!view) return
+  activeMiniId.value = id
+  work.selOlnodeId = id
+  const start = canvasPt(e)
+  const finish = () => { miniDraft.value = null }
+  pointerGesture(e, ev => {
+    const p = canvasPt(ev)
+    miniDraft.value = {id, camera: panMini(view.camera, p.x - start.x, p.y - start.y)}
+  }, (_, moved) => {
+    if (moved && miniDraft.value) saveMini(id, miniDraft.value.camera)
+    finish()
+  }, finish)
+}
+function addMiniEvent(e, n) {
+  if (!canEditMini(n) || viewMulti.value || placement.consumePlacementDoubleClick()) return
+  const view = miniViews.value.get(n.id)
+  if (!view || !miniContains(view.rect, canvasPt(e))) return
+  const pt = miniLocalPoint(n.id, canvasPt(e))
+  const node = newNodeFields('event')
+  const {w,h} = newNodeSize(node)
+  const row = work.olnodeAdd(n.id, {...node, canvasX:snap(pt.x-w/2), canvasY:snap(pt.y-h/2)})
+  if (!row) return
+  if (!view.items.length) fitMini(n.id)
+  else saveMini(n.id, view.camera)
+  selectMini(row)
+}
+function dragMiniChild(e, item) {
+  const {node, local, clipId} = item
+  const view = miniViews.value.get(clipId)
+  activeMiniId.value = clipId
+  if (node.pin || !view || !canEditMini(node)) return
+  const start = canvasPt(e)
+  // 拖动时固定自适应相机，否则边界会追随被拖动的卡片，松手时还会重新居中。
+  const finish = () => {
+    dragPos.delete(node.id)
+    miniDraft.value = null
+  }
+  pointerGesture(e, ev => {
+    const pos = miniMovePosition(item, view.camera, start, canvasPt(ev), snap)
+    if (!pos) return
+    miniDraft.value = {id:clipId, camera:view.camera}
+    dragPos.set(node.id, pos)
+  }, (ev, moved) => {
+    const pos = dragPos.get(node.id)
+    if (moved && pos && canEditMini(node) && !node.pin && node.parentId === clipId &&
+        miniContains(miniViewport(clipId), canvasPt(ev)) && (pos.x !== local.x || pos.y !== local.y)) {
+      work.olnodePushUndo(true)
+      work.olnodeSetCanvas(node.id, pos.x, pos.y)
+      saveMini(clipId, view.camera)
+    }
+    finish()
+  }, finish)
+}
+
 /* ---------- 容器内迷你卡拖动（v1.1.8）：容器内重排 / 拖出回当前层 / 拖入其它容器 ----------
  * 迷你卡位于滚动内容区里，拖影挂到画布内层，拖出容器时不会被内容区裁剪。 */
 const miniDrag = ref(null)
@@ -983,7 +1145,7 @@ function miniDropTarget(node, pt) {
     if (id === node.id || desc.has(id)) continue
     const c = nodeById(id)
     const r = c ? rectOf(c) : null
-    if (!r) continue
+    if (!r || !miniHit(id, pt)) continue
     if (pt.x < r.x || pt.x > r.x + r.w || pt.y < r.y || pt.y > r.y + r.h) continue
     const area = r.w * r.h
     if (!best || area < best.area) best = { id, area }
@@ -999,6 +1161,10 @@ function miniLayerRects(excludeId) {
 /* 落点坐标：回到当前层时按鼠标落点放置；移入其它容器时按该容器既有子模块范围追加。 */
 function miniPlacement(node, targetParentId, dropPoint) {
   const size = effSize(node, cardDensity.value)
+  if (dropPoint && miniContains(miniViewport(targetParentId), dropPoint)) {
+    const p = miniLocalPoint(targetParentId, dropPoint)
+    return {x:snap(p.x - size.w/2), y:snap(p.y - size.h/2)}
+  }
   if ((targetParentId || null) === scopeId.value && dropPoint) {
     /* 拖出容器时以落点为中心放置（只做真实重叠避让，不做大间距平移——
      * 旧口径 24px 余量会把卡片推离鼠标几百像素）。 */
@@ -1058,7 +1224,7 @@ function applyMiniDrop(node, item, drop) {
   const hit = miniDropTarget(node, drop)
   if (hit) {
     if (hit.id === parentId) reorderMini(node, parentId, drop)
-    else moveMiniTo(node, hit.id, null)
+    else moveMiniTo(node, hit.id, miniViewport(hit.id) ? drop : null)
     return
   }
   const clip = item.clipId && nodeById(item.clipId)
@@ -1092,6 +1258,7 @@ function onMiniDown(e, item) {
   selectedEdgeKey.value = null
   drawerId.value = null
   const start = { mx: e.clientX, my: e.clientY }
+  if (item.local) return dragMiniChild(e, item)
   miniDrag.value = { id: n.id, node: n, w: r.w, h: r.h, ghostX: r.x, ghostY: r.y, moved: false, targetId: null }
   const state = miniDrag.value
   pointerGesture(e, (ev) => {
@@ -1197,7 +1364,7 @@ const bounds = computed(() => {
     y1 = Math.max(y1, r.y + r.h)
   }
   for (const n of visNodes.value) eat(rectOf(n))
-  for (const item of miniItems.value) eat(rectOf(item.node) || item.rect)
+  for (const item of miniItems.value) if (!item.local) eat(rectOf(item.node) || item.rect)
   for (const s of sats.value) eat({ x: s.x, y: s.y, w: 150, h: 22 })
   if (x0 === Infinity) return { x: 0, y: 0, w: 600, h: 400 }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
@@ -1289,7 +1456,7 @@ function tidyAll() {
   dragPos.clear()
   nextTick(() => fitView())
 }
-defineExpose({ tidyAll })
+defineExpose({ tidyAll, activeMiniId, miniViewport, miniLocalPoint, fitMini })
 function setPref(k, v) {
   work.canvasPrefs[k] = v
   work.saveCanvasPrefs()
@@ -1313,12 +1480,12 @@ function hitConnTarget(pt, exclude = new Set()) {
   // 拖线目标优先命中子模块（事件/便签/引用卡/锚点/卷），其次无子模块的容器；迷你卡也是可连接目标。
   const nodes = [...visNodes.value, ...miniItems.value.map((i) => i.node)].reverse()
   for (const n of nodes) {
-    if (exclude.has(n.id) || n.kind === 'container') continue
+    if (exclude.has(n.id) || n.kind === 'container' || !miniHit(n.id, pt)) continue
     const r = rectOf(n)
     if (r && pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h) return n
   }
   for (const n of nodes) {
-    if (exclude.has(n.id)) continue
+    if (exclude.has(n.id) || !miniHit(n.id, pt)) continue
     const r = rectOf(n)
     if (r && pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h) return n
   }
@@ -1499,7 +1666,7 @@ function scopeSubtreeNodes() {
   return scopeId.value ? descendantsOf(live.value, scopeId.value) : live.value.slice()
 }
 function expandAllDeep() {
-  const ids = scopeSubtreeNodes().filter((n) => n.kind === 'container' && kidsOf(n).length).map((n) => n.id)
+  const ids = scopeSubtreeNodes().filter((n) => n.kind === 'container' && (kidsOf(n).length || (reading.value && isMiniBox(n)))).map((n) => n.id)
   if (!ids.length) return
   const list = new Set(work.canvasPrefs.expanded || [])
   for (const id of ids) {
@@ -1549,7 +1716,9 @@ function onNodeDown(e, n) {
   selectedEdgeKey.value=null;flowMode.value='idle'
   work.selOlnodeId = n.id
   closeFloaters()
-  const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(n.id)] : [n]
+  // 自由小画布的子项使用单独的坐标系，移动外框不能再平移一遍子项。
+  const group = n.kind === 'container' && !(reading.value && isMiniBox(n))
+    ? [n, ...work.olnodeDescendants(n.id)] : [n]
   draggingId.value = n.id
   const start = { mx: e.clientX, my: e.clientY, origins: group.map(g => ({ id:g.id, ...(rawPosition(g) || {x:0,y:0}) })) }
   const finish=()=>{dragPos.clear();draggingId.value=null;frozenOffsets.value=null}
@@ -1613,14 +1782,21 @@ function startResize(e, n, dir) {
   if (e.button !== 0) return
   e.stopPropagation()
   e.preventDefault()
+  const free = reading.value && isMiniBox(n)
+  if (free && (!canEditMini(n) || n.pin)) return
   resizing.value = n.id
-  resizeSmooth.value = n.kind === 'container'
+  resizeSmooth.value = !free && n.kind === 'container'
   const current = rectOf(n) || effSize(n, cardDensity.value)
   const base = { w: current.w, h: current.h }
+  const wasOpen = expandedSet.value.has(n.id)
+  const gate = free && miniGates(
+    miniViews.value.get(n.id)?.bounds || miniBounds(miniChildren(live.value, n, {posOf:rawPosition, leafSize:sizeOf}).map(i => i.local)),
+    viewportSize(), n.outlineFrame && wasOpen ? base : null
+  )
   const p0 = rawPosition(n) || {x:0,y:0}
-  const minW = n.kind === 'container' ? metrics.value.cardMinW : 96
-  const maxW = n.kind === 'container' ? metrics.value.cardMaxW : Infinity
-  const minH = n.kind === 'container' ? metrics.value.collapsedH : 36
+  const minW = !free && n.kind === 'container' ? metrics.value.cardMinW : 96
+  const maxW = !free && n.kind === 'container' ? metrics.value.cardMaxW : Infinity
+  const minH = free ? 54 : n.kind === 'container' ? metrics.value.collapsedH : 36
   const mx = e.clientX
   const my = e.clientY
   /* 拖拽方向决定可变轴：未拖的轴保持原值不落库（否则横拖会把高度钉死在当前值） */
@@ -1643,15 +1819,35 @@ function startResize(e, n, dir) {
       h = Math.max(minH, base.h - dy)
       y = p0.y + (base.h - h)
     }
+    if (free) {
+      w = Math.round(w)
+      h = Math.round(h)
+      resizePreviewExpanded.set(n.id, miniOpen({w,h}, gate, dir, isExpanded(n.id)))
+    }
     dragSize.set(n.id, { w, h })
     if (dir.includes('w') || dir.includes('n')) dragPos.set(n.id, { x: Math.round(x), y: Math.round(y) })
-    if (n.kind === 'container' && kidsOf(n).length) {
+    if (!free && n.kind === 'container' && kidsOf(n).length) {
       resizePreviewExpanded.set(n.id, shouldShowContainerContent(live.value, n, w, h, expandedSet.value, reading.value))
     }
   }
   const finish=()=>{dragSize.delete(n.id);dragPos.delete(n.id);resizePreviewExpanded.delete(n.id);resizing.value=false;resizeSmooth.value=false}
   pointerGesture(e,apply,(ev,moved)=>{
     const size=dragSize.get(n.id),pos=dragPos.get(n.id)
+    if (free) {
+      if (moved && size && canEditMini(n) && !n.pin && (n.parentId || null) === scopeId.value &&
+          (size.w !== base.w || size.h !== base.h)) {
+        const show = isExpanded(n.id)
+        const switched = show !== wasOpen
+        work.olnodePushUndo(true)
+        if (pos) work.olnodeSetCanvas(n.id,pos.x,pos.y)
+        // 两种状态的另一轴可能不同，跨门槛时以最后一帧的两条边为准。
+        work.olnodeSetSize(n.id, canW || switched ? size.w : null, canH || switched ? size.h : null, {collapsed:!show})
+        if (switched) setExpanded(n.id, show)
+        if (show) fitMini(n.id)
+      }
+      finish()
+      return
+    }
     if(moved) {
       work.olnodePushUndo(true)
       if(pos) work.olnodeSetCanvas(n.id,pos.x,pos.y)
@@ -1751,6 +1947,11 @@ const embeddedText = computed(()=>{
 })
 function onWheelC(e) {
   if (marquee.value) return
+  const view = miniViews.value.get(activeMiniId.value)
+  if (view && miniContains(view.rect, canvasPt(e))) {
+    if (!cancelGesture && e.deltaY) saveMini(view.id, zoomMini(view.camera, view.rect, canvasPt(e), e.deltaY < 0 ? 1.12 : 1/1.12))
+    return
+  }
   blankCtx.value = null
   onWheel(e)
 }
@@ -1802,6 +2003,11 @@ function onKey(e) {
     return
   }
   if (e.key === 'Escape') {
+    if (activeMiniId.value && !cancelGesture && !placementDraft.value && !editText.value &&
+        !connecting.value && !ctxMenu.value && !blankCtx.value && !searchOpen.value) {
+      activeMiniId.value=null
+      return
+    }
     if (focused.value && !cancelGesture && !placementDraft.value && !editText.value && !editTitle.value &&
         !connecting.value && !ctxMenu.value && !edgeEdit.value && !searchOpen.value && !tagPop.value &&
         !edgeCtx.value && !blankCtx.value && !juncCtx.value && !branchDropMenu.value && !groupDetailsOpen.value &&
@@ -1987,7 +2193,6 @@ function onInlineWheel(e) {
 /* ---------- 锚点拖线建边（从拖出的接口出发，fromSide 随边存储） ---------- */
 /* ---------- 连接点：贴合宿主渲染几何 + 双入口创建 + 沿线滑动 + 抉择标签 + 空白新建 ---------- */
 const selectedJunctionKey = ref(null)
-const juncSlideDraft = ref(null) // { ownerId, relId, junctionId, t }
 const juncLabelInput = ref(null)
 const juncLabelDraft = ref('')
 const hoveredBranchSpot = ref(null) // { ownerId, relId, edgeKey, t, x, y }
@@ -2078,10 +2283,11 @@ const junctionItems = computed(() => {
       const sliding = juncSlideDraft.value && juncSlideDraft.value.relId === edge.rel.id && juncSlideDraft.value.junctionId === j.id
       const t = sliding ? juncSlideDraft.value.t : j.t
       const p = pointAtT(edge, t)
-      if (!p) continue
+      if (!p || (edge.clipId && !miniContains(miniViewport(edge.clipId), p))) continue
       const branchCount = branchCounts.get(`${edge.ownerId}:${edge.rel.id}:${j.id}`) || 0
       out.push({
         key: j.id,
+        clipId: edge.clipId,
         ownerId: edge.ownerId,
         relId: edge.rel.id,
         edgeKey: edge.key,
@@ -2100,6 +2306,16 @@ const junctionItems = computed(() => {
   return out
 })
 const selectedJunction = computed(() => junctionItems.value.find((j) => j.junctionId === selectedJunctionKey.value) || null)
+const labelLayers = computed(() => {
+  const layers = new Map()
+  function layer(id) {
+    if (!layers.has(id)) layers.set(id, {id, edges:[], junctions:[]})
+    return layers.get(id)
+  }
+  for (const e of edges.value) if (e.label || e.status === 'blocked') layer(e.clipId).edges.push(e)
+  for (const j of junctionItems.value) if (j.label) layer(j.clipId).junctions.push(j)
+  return [...layers.values()]
+})
 watch(selectedJunction, (j) => {
   juncLabelDraft.value = j?.label || ''
 }, { immediate: true })
@@ -2260,11 +2476,13 @@ function snapEndpoint(pt,exclude) {
   const nodes=[...visNodes.value, ...miniItems.value.map(i=>i.node)].reverse().sort((a,b)=>(a.kind==='container')-(b.kind==='container'))
   let best=null
   for(const n of nodes) for(const [side,p] of Object.entries(portsOf(n))) {
+    if (!miniHit(n.id, pt) || !miniHit(n.id, p)) continue
     const d=Math.hypot(p.x-pt.x,p.y-pt.y)
     if(d<=radius&&(!best||d<best.dist)) best={nodeId:n.id,side,point:p,dist:d}
   }
   if(best) return best
   for(const j of junctionItems.value) {
+    if (j.clipId && !miniContains(miniViewport(j.clipId), pt)) continue
     if(edges.value.find(e=>e.rel?.id===j.relId)?.status==='blocked') continue
     if(!hostAllowed(j,exclude)) continue
     const d=Math.hypot(pt.x-j.x,pt.y-j.y)
@@ -2273,11 +2491,12 @@ function snapEndpoint(pt,exclude) {
   if(best) return best
   const n=hitConnTarget(pt)
   if(n) {
-    const [side,p]=Object.entries(portsOf(n)).sort((a,b)=>Math.hypot(pt.x-a[1].x,pt.y-a[1].y)-Math.hypot(pt.x-b[1].x,pt.y-b[1].y))[0]
-    return {nodeId:n.id,side,point:p}
+    const ports = Object.entries(portsOf(n)).filter(([,p]) => miniHit(n.id,p))
+    const nearest = ports.sort((a,b)=>Math.hypot(pt.x-a[1].x,pt.y-a[1].y)-Math.hypot(pt.x-b[1].x,pt.y-b[1].y))[0]
+    if (nearest) return {nodeId:n.id,side:nearest[0],point:nearest[1]}
   }
   for(const edge of edges.value) {
-    if(edge.group) continue
+    if(edge.group || edge.projected || (edge.clipId && !miniContains(miniViewport(edge.clipId),pt))) continue
     /* edge.key 是分组键（from|to|kind），store 命令只认真实 rel.id——v1.1.8 修复 */
     if(edge.status==='blocked'||!hostAllowed({relId:edge.rel.id},exclude)) continue
     const proj=projectOnRoute(pt,edge)
@@ -2291,6 +2510,12 @@ function endpointData(e) {
 }
 function beginConnection(e,source,edge=null,end='target',opts={}) {
   if(e.button!==0) return
+  const originId = source.nodeId || source.ownerId
+  const originMini = miniById.value.get(originId)
+  if (originMini?.local) {
+    if (!canEditMini(originMini.node)) return
+    activeMiniId.value = originMini.clipId
+  }
   e.preventDefault();e.stopPropagation();closeFloaters();branchDropMenu.value=null
   const originClient={x:e.clientX,y:e.clientY}
   const fixedTarget=edge?.target
@@ -2304,6 +2529,10 @@ function beginConnection(e,source,edge=null,end='target',opts={}) {
   },(ev,moved)=>{
     const st=connecting.value
     const preview=connGeometry.value
+    const targetId = st?.candidate?.nodeId || st?.candidate?.ownerId
+    if (originMini?.local || miniById.value.get(targetId)?.local || edge?.clipId) {
+      if (!canEditMini(nodeById(originId)) || (targetId && !canEditMini(nodeById(targetId)))) return finish()
+    }
     if (!moved) {
       finish()
       if (opts.clickSelectsJunction) selectJunction(opts.clickSelectsJunction)
@@ -2423,9 +2652,16 @@ function startRouteAdjust(event,handle) {
         a[axis]+=delta;b[axis]+=delta;waypoints=[a,b]
       } else {pts[handle.index][axis]+=delta;pts[handle.index+1][axis]+=delta;waypoints=pts.slice(1,-1)}
     }
+    if (edge.clipId) {
+      if (!miniViewport(edge.clipId)) return
+      waypoints = waypoints.map((point,index) => handle.curve && index !== handle.index
+        ? point : miniLocalPoint(edge.clipId,point))
+    }
     routeDraft.value={key:edge.key,routing:{version:1,waypoints}}
   },(ev,moved)=>{
-    if(moved&&routeDraft.value) work.olnodeRelGesture({type:'patch',ownerId:edge.ownerId,relId:edge.rel.id,patch:{routing:routeDraft.value.routing,custom:null}})
+    if(moved && routeDraft.value && (!edge.clipId || canEditMini(nodeById(edge.ownerId)))) {
+      work.olnodeRelGesture({type:'patch',ownerId:edge.ownerId,relId:edge.rel.id,patch:{routing:routeDraft.value.routing,custom:null}})
+    }
     finish()
   },finish)
 }
@@ -2954,6 +3190,9 @@ function bindCanvasActive() {
   window.addEventListener('outline-command', outlineCommand)
   window.addEventListener('keydown', onKey)
   window.addEventListener('mousedown', onWinDown, true)
+  window.addEventListener('mousedown', onMiniOutside, true)
+  window.addEventListener('pointercancel', cancelMiniPointer, true)
+  window.addEventListener('lostpointercapture', cancelMiniPointer, true)
   window.addEventListener('resize', positionSettings)
   if (!juncFlashTimer) juncFlashTimer = setInterval(() => juncFlashTick.value++, 400)
 }
@@ -2964,6 +3203,10 @@ function unbindCanvasActive() {
   if (outlineWorkspace) outlineWorkspace.actions.value = null
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('mousedown', onWinDown, true)
+  window.removeEventListener('mousedown', onMiniOutside, true)
+  window.removeEventListener('pointercancel', cancelMiniPointer, true)
+  window.removeEventListener('lostpointercapture', cancelMiniPointer, true)
+  activeMiniId.value = null
   window.removeEventListener('resize', positionSettings)
   clearInterval(juncFlashTimer)
   juncFlashTimer = 0
@@ -3254,7 +3497,12 @@ onBeforeUnmount(() => {
           :height="svgBox.h"
           :viewBox="svgBox.x + ' ' + svgBox.y + ' ' + svgBox.w + ' ' + svgBox.h"
         >
-          <g v-for="e in edges" :key="e.key" class="oc-edge" :class="{ selected: selectedEdgeKey === e.key, hovered: hoveredEdgeKey === e.key, blocked: e.status === 'blocked', projected: e.projected, grouped: e.group }" :data-rel="e.rel?.id || e.key" :data-edge-key="e.key" :data-status="e.status">
+          <defs>
+            <clipPath v-for="[id, view] in miniViews" :key="id" :id="miniClipPrefix + id" clipPathUnits="userSpaceOnUse">
+              <rect :x="view.rect.x" :y="view.rect.y" :width="view.rect.w" :height="view.rect.h" />
+            </clipPath>
+          </defs>
+          <g v-for="e in edges" :key="e.key" class="oc-edge" :clip-path="miniClip(e.clipId)" :class="{ 'or-mini-appearing': enteringGroupIds.has(e.clipId), selected: selectedEdgeKey === e.key, hovered: hoveredEdgeKey === e.key, blocked: e.status === 'blocked', projected: e.projected, grouped: e.group }" :data-rel="e.rel?.id || e.key" :data-edge-key="e.key" :data-status="e.status">
             <path class="oc-edge-highlight" :d="e.d" fill="none" stroke="var(--accent)" :stroke-width="relEdgeWidth(e.rel) + 3 / zoom" />
             <path class="oc-edge-visible" :d="e.dTrim || e.d" fill="none" :stroke="e.color" :stroke-width="relEdgeWidth(e.rel)" :stroke-dasharray="e.status === 'blocked' ? '4 6' : e.dashed" />
             <circle v-if="e.projectedTo" :cx="e.b.x" :cy="e.b.y" r="2.8" fill="var(--bg-panel, #fffef9)" :stroke="e.color" stroke-width="1.2" />
@@ -3263,10 +3511,10 @@ onBeforeUnmount(() => {
               <title>{{ e.group ? `合并关系 · ${e.relations.length} 条真实连线` : e.status === 'blocked' ? '路径受阻 · 请移动模块或调整路径' : '单击选中 · 悬停「＋」拖出分支 · 双击编辑' }}</title>
             </path>
           </g>
-          <polygon v-for="(h, i) in edgeDecor.heads" :key="'a' + i" :points="h" :fill="edgeDecor.fills[i]" />
+          <polygon v-for="(h, i) in edgeDecor.heads" :key="'a' + i" :clip-path="miniClip(edgeDecor.clips[i])" :class="{'or-mini-appearing': enteringGroupIds.has(edgeDecor.clips[i])}" :points="h" :fill="edgeDecor.fills[i]" />
           <!-- 连接点：直接锚定在宿主渲染路径上；有分支实心外环 / 空点半透明环；
                直接按住外拖 = 引出分支，Alt+拖动 = 沿线调位，单击选中，双击编辑抉择标签，右键菜单 -->
-          <g v-for="j in junctionItems" :key="'j' + j.key" class="oc-junc" :class="{ flash: j.flash, selected: j.selected, 'has-branch': j.branchCount > 0 }" :style="{ '--junc-color': j.color }" :data-junc-id="j.junctionId" :data-rel-id="j.relId">
+          <g v-for="j in junctionItems" :key="'j' + j.key" class="oc-junc" :clip-path="miniClip(j.clipId)" :class="{ flash: j.flash, selected: j.selected, 'has-branch': j.branchCount > 0 }" :style="{ '--junc-color': j.color }" :data-junc-id="j.junctionId" :data-rel-id="j.relId">
             <circle v-if="j.selected" class="oc-junc-ring" :cx="j.x" :cy="j.y" :r="9 / Math.min(1, zoom)" vector-effect="non-scaling-stroke" />
             <circle class="oc-junc-hit" :cx="j.x" :cy="j.y" :r="12 / zoom" fill="transparent" :data-junc="j.key" @mousedown.stop.prevent="onJunctionDown($event, j)" @dblclick.stop="onJunctionDbl(j)" @contextmenu.prevent.stop="openJunctionCtx($event, j)">
               <title>{{ j.label ? `抉择「${j.label}」· ` : '' }}按住拖出分支 · 单击选中调位/标名 · Alt+拖动沿线滑动 · 双击编名 · 右键菜单</title>
@@ -3283,7 +3531,7 @@ onBeforeUnmount(() => {
           <path v-if="connecting" class="oc-connection-preview" :class="{ blocked: connGeometry?.status === 'blocked' }" :d="connPath" fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-dasharray="6 4" />
           <path v-else-if="branchDropPreview" class="oc-connection-preview" :d="branchDropPreview.d" fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-dasharray="6 4" />
           <circle v-if="connecting?.candidate" class="oc-snap-indicator" :cx="connecting.candidate.point.x" :cy="connecting.candidate.point.y" :r="8 / zoom" vector-effect="non-scaling-stroke" />
-          <g v-if="selectedEdge && !connecting && !selectedEdge.group && !selectedEdge.projected" class="oc-selection-handles">
+          <g v-if="selectedEdge && !connecting && !selectedEdge.group && !selectedEdge.projected" class="oc-selection-handles" :clip-path="miniClip(selectedEdge.clipId)">
             <circle v-for="end in ['source', 'target']" :key="end" class="oc-endpoint" :data-end="end" :cx="end === 'source' ? selectedEdge.a.x : selectedEdge.b.x" :cy="end === 'source' ? selectedEdge.a.y : selectedEdge.b.y" :r="5 / zoom" vector-effect="non-scaling-stroke" @mousedown.stop="startReconnect($event, selectedEdge, end)"><title>拖动以重连{{ end === 'source' ? '起点' : '终点' }}</title></circle>
             <circle v-for="h in routeHandles" :key="h.key" class="oc-route-handle" :class="{ horizontal: h.horizontal, curve: h.curve }" :cx="h.point.x" :cy="h.point.y" :r="4 / zoom" vector-effect="non-scaling-stroke" @mousedown.stop="startRouteAdjust($event, h)"><title>{{ h.curve ? '拖动调整曲线路径' : '沿垂直方向拖动线段' }}</title></circle>
           </g>
@@ -3294,6 +3542,7 @@ onBeforeUnmount(() => {
           v-for="n in visNodes"
           :key="n.id"
           class="oc-node"
+          :data-mini-box="reading && isMiniBox(n) ? (isExpanded(n.id) ? 'open' : 'closed') : null"
           :data-node-id="n.id"
           :class="['oc-' + n.kind, 'sh-' + (n.shape || 'process'), { node:!!outlineWorkspace && !['container','textbox'].includes(n.kind), event:!!outlineWorkspace && n.kind==='event', note:!!outlineWorkspace && n.kind==='note', cite:!!outlineWorkspace && n.kind==='cite', anchor:!!outlineWorkspace && n.kind==='anchor', selected:!!outlineWorkspace && work.selOlnodeId===n.id, sel: work.selOlnodeId === n.id, flash: flashIds.has(n.id), pinned: n.pin, resizing: resizing === n.id, 'oc-small-card': n.kind !== 'container' && (rectOf(n)?.h ?? Infinity) < 92, 'resize-smooth': resizeSmooth && resizing === n.id, editing: editText && editText.id === n.id, 'drop-target': miniDrag && miniDrag.moved && miniDrag.targetId === n.id }]"
           :style="nodeStyle(n)"
@@ -3350,7 +3599,19 @@ onBeforeUnmount(() => {
               <div class="bar"><i :style="{ width: containerProgress(n).pct + '%' }" /></div>
               <span class="done">{{ containerProgress(n).total ? containerProgress(n).done + ' / ' + containerProgress(n).total : '待添加事件' }}</span>
             </div>
-            <div class="oc-cfoot">
+            <template v-if="miniViews.has(n.id)">
+              <div class="or-mini-controls">
+                <button type="button" title="适应内部内容" @mousedown.stop @dblclick.stop @click.stop="activeMiniId=n.id; fitMini(n.id)">{{ Math.round(miniViews.get(n.id).camera.z * 100) }}%</button>
+                <button type="button" title="进入容器" aria-label="进入容器" @mousedown.stop @dblclick.stop @click.stop="focusScope(n.id)">↗</button>
+              </div>
+              <div class="or-mini-surface" :class="{active:activeMiniId===n.id}" :data-mini-surface="n.id"
+                :style="{top: (miniViewport(n.id).y - rectOf(n).y - 1) + 'px'}"
+                title="单击激活，拖动平移，滚轮缩放，双击新建事件" @mousedown.stop.prevent="onMiniPan($event,n.id)"
+                @dblclick.stop.prevent="addMiniEvent($event,n)" @contextmenu.prevent.stop="activeMiniId=n.id">
+                <span v-if="!miniViews.get(n.id).items.length">双击新建事件</span>
+              </div>
+            </template>
+            <div v-else class="oc-cfoot">
               <button class="enter" type="button" @dblclick.stop @click.stop="focusScope(n.id)">进入容器 ↗</button>
               <button class="inspect" type="button" @dblclick.stop @click.stop="drawerId = n.id">设置</button>
             </div>
@@ -3520,15 +3781,21 @@ onBeforeUnmount(() => {
           v-for="group in renderMiniGroups"
           :key="'mini-scroll-' + group.id"
           class="oc-mini-scroll"
-          :class="{ 'oc-mini-entering': group.entering, 'oc-mini-leaving': group.leaving }"
+          :class="{ 'oc-mini-entering': group.entering, 'oc-mini-leaving': group.leaving, 'or-mini-view': !!group.camera }"
+          :inert="group.leaving"
           :style="miniScrollStyle(group)"
           :data-mini-scroll="group.id"
           :ref="(el) => setMiniScrollEl(group.id, el)"
           @scroll="onMiniScroll(group.id, $event)"
           @mousedown.stop
           @click.stop
-          @wheel.stop
+          @wheel="!group.camera && $event.stopPropagation()"
         >
+          <svg v-if="group.leaving && group.lines?.length" class="or-mini-traces" aria-hidden="true"
+            :viewBox="[group.rect.x, group.rect.y, group.rect.w, group.rect.h].join(' ')">
+            <path v-for="edge in group.lines" :key="edge.key" :d="edge.d" fill="none"
+              :stroke="edge.color" :stroke-width="relEdgeWidth(edge.rel)" :stroke-dasharray="edge.dashed" />
+          </svg>
           <div class="oc-mini-content" :style="{ height: group.contentH + 'px' }">
             <div
               v-for="(item, idx) in group.items"
@@ -3621,7 +3888,7 @@ onBeforeUnmount(() => {
                   </template>
                   <div class="oc-mini-actions">
                     <button class="enter" type="button" @dblclick.stop @click.stop="focusScope(item.node.id)">进入 ↗</button>
-                    <button type="button" @dblclick.stop @click.stop="toggleInline(item.node.id)">{{ isExpanded(item.node.id) ? '收起' : '展开' }}</button>
+                    <button v-if="!item.local" type="button" @dblclick.stop @click.stop="toggleInline(item.node.id)">{{ isExpanded(item.node.id) ? '收起' : '展开' }}</button>
                     <button class="more" type="button" @dblclick.stop @click.stop="drawerId = item.node.id">设置</button>
                   </div>
                 </template>
@@ -3630,7 +3897,7 @@ onBeforeUnmount(() => {
                     v-if="['cite', 'volume', 'event'].includes(item.node.kind)"
                     :kind="item.node.kind"
                     :shape="item.node.shape"
-                    :rect="item.rect"
+                    :rect="item.local || item.rect"
                     :title="cardTitleOf(item.node)"
                     :summary="item.node.kind === 'volume' ? subOf(item.node) : plainText(item.node).trim() || (item.node.kind === 'cite' ? subOf(item.node) : '')"
                     :status="item.node.kind === 'event' ? statusLabel(item.node) : ''"
@@ -3727,7 +3994,7 @@ onBeforeUnmount(() => {
         </div>
 
         <template v-if="selectedEdge && !connecting && !selectedEdge.group && !selectedEdge.projected">
-          <button v-for="end in ['source','target']" :key="'endpoint-'+end" class="oc-endpoint-control" :data-end="end" :aria-label="end === 'source' ? '重连起点' : '重连终点'" :style="{left:(end === 'source' ? selectedEdge.a.x : selectedEdge.b.x)+'px',top:(end === 'source' ? selectedEdge.a.y : selectedEdge.b.y)+'px',width:14/zoom+'px',height:14/zoom+'px'}" @mousedown.stop="startReconnect($event,selectedEdge,end)" />
+          <button v-for="end in ['source','target']" :key="'endpoint-'+end" v-show="!selectedEdge.clipId || miniContains(miniViewport(selectedEdge.clipId),end === 'source' ? selectedEdge.a : selectedEdge.b)" class="oc-endpoint-control" :data-end="end" :aria-label="end === 'source' ? '重连起点' : '重连终点'" :style="{left:(end === 'source' ? selectedEdge.a.x : selectedEdge.b.x)+'px',top:(end === 'source' ? selectedEdge.a.y : selectedEdge.b.y)+'px',width:14/zoom+'px',height:14/zoom+'px'}" @mousedown.stop="startReconnect($event,selectedEdge,end)" />
         </template>
 
         <!-- 关系链接令牌卫星 -->
@@ -3746,9 +4013,9 @@ onBeforeUnmount(() => {
           <span class="om-sat-text">{{ st.display }}</span>
         </a>
 
-        <!-- 连线标签（纯展示 + 双击拉直；左键编辑入口已随塑形改版取消） -->
+        <div v-for="layer in labelLayers" :key="'labels-' + layer.id" :class="layer.id ? 'or-mini-labels' : 'or-world-labels'" :style="miniOverlay(layer.id)">
         <div
-          v-for="e in edges.filter((x) => x.label || x.status === 'blocked')"
+          v-for="e in layer.edges"
           :key="'l' + e.key"
           class="oc-elabel" :class="{ selected: selectedEdgeKey === e.key, hovered: hoveredEdgeKey === e.key, 'light-bg': e.labelLight, blocked: e.status === 'blocked', projected: e.projected, grouped: e.group }"
           @mouseenter="hoveredEdgeKey = e.key"
@@ -3761,7 +4028,7 @@ onBeforeUnmount(() => {
 
         <!-- 连接点抉择短标签（仅当连接点填写了抉择说明时展示） -->
         <div
-          v-for="j in junctionItems.filter((x) => x.label)"
+          v-for="j in layer.junctions"
           :key="'jl' + j.key"
           class="oc-junc-label"
           :class="{ selected: j.selected }"
@@ -3771,6 +4038,7 @@ onBeforeUnmount(() => {
           @dblclick.stop="onJunctionDbl(j)"
           @contextmenu.prevent.stop="openJunctionCtx($event, j)"
         ><span class="oc-junc-label-dot" aria-hidden="true">◆</span>{{ j.label }}</div>
+        </div>
 
         <Teleport to=".app-root" v-if="selectedEdge && !connecting && flowMode !== 'adjust' && !edgeEdit">
           <div class="oc-edge-tools" :style="edgeToolsStyle" @mousedown.stop>
