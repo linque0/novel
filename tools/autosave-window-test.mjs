@@ -602,6 +602,7 @@ async function windowsFixture() {
       return { work: { id }, chapters: [ch], volumes: [{ id: 'v1' }] }
     } },
     db: { mubu: table, annotations: table, bookmarks: table, olnodes: table },
+    readOutlineBundle: async () => ({ olnodes: [], olBoard: null, olBoardReadOnly: false }),
     readWritingPosition: async () => position, resolveWritingChapter
   })
   const work = {

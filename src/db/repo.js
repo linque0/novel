@@ -1,6 +1,7 @@
 import Dexie from 'dexie'
 import { memoryJob } from '../services/ai/memory-queue-core.js'
 import { createBackupRepository } from './backup-repo.js'
+import { readOutlineBundle } from './outline-board.js'
 import { db, uid, now, todayStr } from './database'
 import { createTrashRepository } from './trash-repo.js'
 import { catalog } from '../services/recycle-core.js'
@@ -42,8 +43,8 @@ export async function loadWorkBundle(workId) {
   ])
   // 资产只保留元信息，blob 按需读取，避免大图全部驻留内存
   const assets = assetRows.map(({ blob, ...meta }) => meta)
-  const olnodes = await db.olnodes.where('workId').equals(workId).toArray()
-  return { work: works, volumes, chapters, outlines, characters, relations, lorecats, lore, snippets, assets, links, mubu, annotations, lorelinks, olnodes }
+  const outline = await readOutlineBundle(workId)
+  return { work: works, volumes, chapters, outlines, characters, relations, lorecats, lore, snippets, assets, links, mubu, annotations, lorelinks, ...outline }
 }
 
 export async function listWorks() {

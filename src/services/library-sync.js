@@ -207,7 +207,8 @@ export async function resolveLibraryConflict(item, choice) {
     if (!target || status.dir !== target || item.dir !== target) throw new Error('作品库位置已变动，请重新核对')
     const snapshot = await bounded(librarySnapshot({ dir: target }))
     if (!Array.isArray(snapshot.data?.[item.table])) throw new Error('无法核对最新版本')
-    const current = snapshot.data[item.table].find(row => row.id === item.entityId) || null
+    const current = snapshot.data[item.table].find(row =>
+      (item.table === 'appconfig' ? row.key : row.id) === item.entityId) || null
     const revision = current ? snapshot.revisions?.[item.key] : 0
     const match = inspectConflict({ table: item.table, id: item.entityId, row: item.remote, kind: item.remote ? 'put' : 'delete' },
       { table: item.table, id: item.entityId, current, currentRevision: revision })
@@ -221,7 +222,8 @@ export async function resolveLibraryConflict(item, choice) {
       throw new Error('作品库中的附件不完整，已保留本机版本')
     }
     await withEditors(active => {
-      const owner = item.table === 'works' ? item.entityId : item.local?.workId || item.remote?.workId
+      const owner = item.table === 'works' ? item.entityId : item.table === 'appconfig'
+        ? item.local?.value?.workId || item.remote?.value?.workId : item.local?.workId || item.remote?.workId
       if (active.has('*') || active.has(owner) || (!owner && active.size)) throw new Error('请先关闭正在编辑这部作品的窗口')
       return chooseVersion(item, choice, value)
     })

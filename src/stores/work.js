@@ -16,7 +16,9 @@ import * as repo from '../db/repo'
 import { byOrder, catalog, visibleRelations, volumePlan } from '../services/recycle-core.js'
 import { confirmTrash } from '../services/trash-guards.js'
 import { withTrashWrite, mergeTrashChanges, trashAction } from '../services/trash-sync.js'
-import { stepOutlineHistory } from '../services/outline-history.js'
+import { outlineSnapshot, stepOutlineHistory } from '../services/outline-history.js'
+import { planBoardChange, sameBoard, validateBoard } from '../services/outline-board.js'
+import { readOutlineBundle } from '../db/outline-board.js'
 import { isPopped } from '../services/panelwindows.js'
 import { autosave, installWordLogHook, registerFlushHook } from '../services/autosave'
 import { countWords, stripTags } from '../services/wordcount'
@@ -96,6 +98,9 @@ export const useWorkStore = defineStore('work', {
     mubuSetId: null, // 当前设定集（顶层 mubu 节点）id；appconfig mubucoll:<workId> 按作品记忆
     bookmarks: [],
     olnodes: [],
+    olBoard: null,
+    olBoardReadOnly: false,
+    olReadEpoch: 0,
     annotations: [],
     outlineView: 'text', // 大纲视图：text 文本 | canvas 画布
     selOlnodeId: null,
@@ -268,6 +273,9 @@ export const useWorkStore = defineStore('work', {
         throw error
       })
       useUiStore().clearChapterSearch()
+      this.olBoard = null
+      this.olBoardReadOnly = true
+      this.olReadEpoch++
       this.work = b.work
       this.volumes = b.volumes
       this.chapters = b.chapters
@@ -285,7 +293,11 @@ export const useWorkStore = defineStore('work', {
       this.bookmarks = await db.bookmarks.where('workId').equals(workId).toArray()
       this.annotations = await db.annotations.where('workId').equals(workId).toArray()
       await this.migrateOlnodes(workId)
-      this.olnodes = await db.olnodes.where('workId').equals(workId).toArray()
+      const outline = await readOutlineBundle(workId)
+      if (this.work?.id !== workId) return
+      this.olnodes = outline.olnodes
+      this.olBoard = outline.olBoard
+      this.olBoardReadOnly = outline.olBoardReadOnly
       this.olUndo = []; this.olRedo = []; this.olUndoAt = 0
       await this.loadCanvasPrefs()
       await this.loadOlTypes()
@@ -1290,6 +1302,7 @@ export const useWorkStore = defineStore('work', {
         row.sortOrder = i * 1000
         autosave.mark('olnodes', row)
       })
+      this.olnodeReconcileBoard()
       return true
     },
 
@@ -1311,6 +1324,7 @@ export const useWorkStore = defineStore('work', {
           autosave.mark('olnodes', n)
         }
       }
+      this.olnodeReconcileBoard()
     },
 
     olnodeDescendants(id) {
@@ -1896,6 +1910,7 @@ export const useWorkStore = defineStore('work', {
       autosave.mark('olnodes', n)
       if (oldParent !== (targetParentId || null)) this.olnodeNormalize(oldParent)
       this.olnodeNormalize(targetParentId || null)
+      this.olnodeReconcileBoard()
       return true
     },
 
@@ -1951,28 +1966,87 @@ export const useWorkStore = defineStore('work', {
       this.olnodeNormalize(parentId)
       this.olnodeNormalize(row.id)
       autosave.mark('olnodes', row)
+      this.olnodeReconcileBoard()
       return row
     },
 
+    // 拆窗只传作品 ID，节点和布局必须从同一个本地事务重新读取。
+    async olnodeReloadSnapshot(workId) {
+      const book = this.work
+      const active = () => workId && book === this.work && book.id === workId &&
+        !this.aiApplying && !autosave.hasPendingOutline(workId)
+      if (!book || !active()) return false
+      const epoch = ++this.olReadEpoch
+      const snapshot = await readOutlineBundle(workId)
+      if (!active() || epoch !== this.olReadEpoch) return false
+      this.olnodes = snapshot.olnodes
+      this.olBoard = snapshot.olBoard
+      this.olBoardReadOnly = snapshot.olBoardReadOnly
+      this.olUndo = []; this.olRedo = []; this.olUndoAt = 0
+      if (!this.olnodes.some(n => n.id === this.selOlnodeId && !n.deletedAt)) this.selOlnodeId = null
+      return true
+    },
+
+    // 旧画布已压栈并登记节点，失效的分栏引用随原动作一起提交。
+    olnodeReconcileBoard() {
+      const previous = this.olBoard
+      if (!previous || this.olBoardReadOnly || previous.workId !== this.work?.id) return
+      const board = validateBoard(previous, this.work.id, this.olnodes, true)
+      if (sameBoard(previous, board)) return
+      board.revision++
+      this.olBoard = board
+      autosave.markOutlineBoard({ workId: this.work.id, previous, board, expectedRevision: previous.revision })
+    },
+
+    olnodeApplyBoard(board, nodePatch = [], { recordUndo = true } = {}) {
+      if (!this.work || this.work.deletedAt || this.olBoardReadOnly || this.aiApplying ||
+          useUiStore().readMode || useUiStore().autosave?.restoring || isPopped(this, 'outline', '') ||
+          !Array.isArray(nodePatch)) return false
+      const previous = this.olBoard
+      const workId = this.work.id
+      let plan
+      try {
+        plan = planBoardChange({ workId, board: previous, nodes: this.olnodes }, { board, nodePatch })
+      } catch { return false }
+      if (!plan || plan.nodePatch.some(row => isPopped(this, 'outline', row.id))) return false
+      if (recordUndo) this.olnodePushUndo(true, !!plan.board)
+      else this.olRedo = []
+      this.olUndoAt = 0
+      const byId = new Map(this.olnodes.map(n => [n.id, n]))
+      for (const row of plan.nodePatch) {
+        const node = byId.get(row.id)
+        const outlineBefore = node ? { ...node } : null
+        if (node) Object.assign(node, row)
+        else this.olnodes.push(row)
+        if (row.deletedAt && this.selOlnodeId === row.id) this.selOlnodeId = null
+        autosave.mark('olnodes', node || row, { outlineHistory: 'put', outlineBefore })
+      }
+      this.olBoard = plan.board
+      autosave.markOutlineBoard({ workId, previous, board: plan.board, expectedRevision: plan.expectedRevision })
+      return true
+    },
+
     /* 撤销 / 重做（快照栈）：结构操作前 force 快照，连续文本编辑按 1.2s 合并 */
-    olnodePushUndo(force = false) {
+    olnodePushUndo(force = false, includeBoard = !!this.olBoard) {
       if (this.aiApplying) return
       const t = Date.now()
       if (!force && this.olUndo.length && t - this.olUndoAt < 1200) {
         this.olUndoAt = t
         return
       }
-      this.olUndo.push(JSON.stringify(this.olnodes.map((n) => ({ ...n }))))
+      this.olUndo.push(outlineSnapshot(this, includeBoard))
       if (this.olUndo.length > 60) this.olUndo.shift()
       this.olRedo = []
       this.olUndoAt = t
     },
 
     olnodeUndo() {
+      if (useUiStore().readMode || isPopped(this, 'outline', '')) return false
       return stepOutlineHistory(this, 'undo', autosave)
     },
 
     olnodeRedo() {
+      if (useUiStore().readMode || isPopped(this, 'outline', '')) return false
       return stepOutlineHistory(this, 'redo', autosave)
     },
 

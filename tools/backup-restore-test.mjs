@@ -140,6 +140,22 @@ async function scenario(fault) {
   return { repo, storage, candidate, deps, events, json }
 }
 
+test('大纲布局随回收作品保留，恢复旧备份清除残留，再恢复新备份不丢扩展字段', async () => {
+  const repo = memoryRepo()
+  const old = await repo.capture()
+  const layout = { key: 'olboard:v1:w', value: {
+    workId, version: 1, revision: 5, areas: [], bands: [], members: {}, extra: { future: 1 }
+  } }
+  repo.rows.appconfig.push(layout)
+  repo.rows.works[0].deletedAt = 100
+  const saved = await repo.capture()
+  await repo.replace(old.json, saved)
+  assert.equal(repo.rows.appconfig.some(row => row.key === layout.key), false)
+  await repo.replace(saved.json, await repo.capture())
+  assert.deepEqual(repo.rows.appconfig.find(row => row.key === layout.key), layout)
+  assert.equal(repo.rows.works[0].deletedAt, 100)
+})
+
 test('v2 全量清单、草稿、分卷恢复、历史、附件、凭据及本地队列隔离', async () => {
   const { json, candidate, repo } = await scenario()
   const dump = JSON.parse(json)

@@ -11,7 +11,7 @@ const clone = structuredClone
 async function fixture() {
   const context = vm.createContext({ Blob, crypto: globalThis.crypto, window: { native: { libraryStatus: () => ({ dir:'lib' }) } },
     setTimeout: () => 1, clearTimeout() {} })
-  const sources = ['chapters','assets']
+  const sources = ['chapters','assets','olnodes']
   let n = 0, mw
   const tables = new Map()
   function table(name) {
@@ -20,6 +20,7 @@ async function fixture() {
     const put = row => rows.set(row.key ?? row.id, clone(row))
     const get = key => clone(rows.get(key))
     const api = {
+      hooks: {}, hook(type, fn) { this.hooks[type] = fn },
       rows, put, get, bulkGet: keys => keys.map(get), bulkPut: data => data.forEach(put),
       delete: key => rows.delete(key), bulkDelete: keys => keys.forEach(key=>rows.delete(key)),
       count: () => rows.size, update: (key, delta) => put({...get(key), ...delta}),
@@ -73,7 +74,7 @@ async function fixture() {
     const service = (await load('../services/library-sync.js', {
       vue: { reactive: v => v }, '../db/database.js': { db, setWriteTap() {} },
       '../db/library-journal.js': api, './library.js': { libraryAvailable: () => true, ...bridge },
-      './library-ops.js': { isSyncable: t => sources.includes(t), isSecretRow: () => false, revisionsFromJSON: () => new Map() },
+      './library-ops.js': { isSyncable: t => sources.includes(t) || t === 'appconfig', isSecretRow: () => false, revisionsFromJSON: () => new Map() },
       './library-editors.js': { withEditors: run => run(editing) }, './library-recovery.js': rules
     })).namespace
     await service.installLibrarySync()
@@ -133,6 +134,58 @@ test('源表和待同步记录共用事务，读操作与远端导入不回写�
   assert.ok(aborted)
   hook.markLibraryRead(tx)
   hook.journalLocal(tx,'chapters',{id:'A'},'put','y')
+})
+
+test('布局独立键随节点同批同步，冲突时保留整组，偏好不入队', async () => {
+  const { api, db, hook, core } = await fixture()
+  const config = db.table('appconfig')
+  const tx = { idbtrans: { objectStore: db.table } }
+  await api.selectDestination('lib')
+  assert.ok(core.transaction(['appconfig'], 'readwrite').stores.includes('libraryOutbox'))
+  const key = 'olboard:v1:w'
+  const board = { key, value: { workId: 'w', version: 1, revision: 1 } }
+  for (const row of [{ key: 'olcanvas:w' }, board]) {
+    const context = {}
+    config.hooks.creating.call(context, row.key, row, tx)
+    config.put(row)
+    context.onsuccess?.()
+  }
+  assert.equal(db.libraryOutbox.count(), 1)
+  for (let i = 0; i < 60; i++) {
+    const row = { id: 'n' + i, workId: 'w' }
+    db.table('olnodes').put(row)
+    hook.journalLocal(tx, 'olnodes', row, 'put', row.id)
+  }
+  const batch = await api.claimBatch('lib', new Map())
+  assert.equal(batch.entries.length, 61)
+  const remote = { key, value: { workId: 'w', version: 1, revision: 2 } }
+  await api.settleBatch(batch, [], { key: 'appconfig:' + key, remote, revision: 6 })
+  assert.equal(await api.claimBatch('lib', new Map()), null)
+  // 冲突提示出现后仍有本地编辑，不能只把其余 60 行发出去。
+  const update = {}
+  config.hooks.updating.call(update, {}, key, board, tx)
+  update.onsuccess?.(board)
+  assert.equal(await api.claimBatch('lib', new Map()), null)
+  const [conflict] = await api.listConflicts()
+  assert.deepEqual(conflict.local, board)
+  await api.chooseVersion(conflict, 'local')
+  const retry = await api.claimBatch('lib', new Map())
+  assert.equal(retry.entries.find(e => e.id === key).baseRevision, 6)
+  assert.equal(retry.entries.length, 61)
+})
+
+test('另一窗口正编辑时远端布局和节点一起延后，关书再载入', async () => {
+  const { api, db } = await fixture()
+  const key = 'olboard:v1:w'
+  const ops = [
+    { table: 'appconfig', id: key, kind: 'put', revision: 2, row: { key, value: { workId: 'w' } } },
+    { table: 'olnodes', id: 'n', kind: 'put', revision: 2, row: { id: 'n', workId: 'w' } }
+  ]
+  assert.equal(await api.applyLibraryRows(ops, 'lib', new Set(['w'])), false)
+  assert.equal(db.table('appconfig').count() + db.table('olnodes').count(), 0)
+  assert.equal(await api.applyLibraryRows(ops, 'lib'), true)
+  assert.equal(db.table('appconfig').get(key).value.workId, 'w')
+  assert.equal(db.table('olnodes').get('n').workId, 'w')
 })
 
 test('旧快照不覆盖最后一句，回执丢失复用同批次，后续输入继续排队',async()=>{

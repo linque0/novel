@@ -8,7 +8,7 @@ import { babelParse, parse } from '@vue/compiler-sfc'
 import { marked } from 'marked'
 import { countWords, stripTags } from '../src/services/wordcount.js'
 import { revisionBody, revisionDiff, revisionFormat, revisionText, textToEditorHtml } from '../src/services/chapter-history.js'
-import { outlineChanges, stepOutlineHistory } from '../src/services/outline-history.js'
+import { outlineChanges, outlineSnapshot, stepOutlineHistory } from '../src/services/outline-history.js'
 import { flattenRelations, relationTransaction } from '../src/components/outline/canvas-relations.js'
 
 const source = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
@@ -94,7 +94,7 @@ function fixture(initial = base) {
   }, true)
   const { useWorkStore } = isolate('stores/work.js', ['useWorkStore'], {
     ...clock, defineStore, autosave, repo, registerFlushHook, useUiStore, isPopped: () => false,
-    stepOutlineHistory, relationTransaction, flattenRelations, countWords, stripTags
+    outlineSnapshot, stepOutlineHistory, relationTransaction, flattenRelations, countWords, stripTags
   })
   const work = useWorkStore(createPinia())
   work.work = { id: 'w' }

@@ -40,6 +40,10 @@ export async function handleAiEvent({ kind, data }) {
     const ai=useAiStore(); if(!ai.loaded)await ai.loadSettings();
     await runMemoryQueue(ai,data); return;
   }
+  if (kind === 'ai-source-changed' && data?.table === 'olboard') {
+    if (data.origin !== autosave.origin) await useWorkStore().olnodeReloadSnapshot(data.workId);
+    return;
+  }
   if (kind === 'ai-source-changed') cancelMemoryJobs(data?.workId);
   if (kind === 'book-source-changed') { await queueProjection(data?.workId); return; }
   const ai = useAiStore();
@@ -97,6 +101,7 @@ export async function handleAiEvent({ kind, data }) {
   if (
     work.work?.id === data.workId &&
     data.table &&
+    !data.outlineSnapshot &&
     data.origin !== autosave.origin &&
     !autosave.hasPending(data.table, data.id)
   ) {

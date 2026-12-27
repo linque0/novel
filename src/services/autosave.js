@@ -57,6 +57,17 @@ function schedule() {
   flushTimer = setTimeout(() => doFlush(), 1000)
 }
 
+// 同书连续命令共用首次读取的基线。失败期间有新输入时也必须以这个版本重试。
+function mergePending(older, newer) {
+  const item = mergeMemoryIntent(older, newer)
+  if (older?.table === 'olnodes') item.outlineBefore = older.outlineBefore
+  if (older?.boardChange && newer?.boardChange) {
+    const { previous, expectedRevision } = older.boardChange
+    item.boardChange = { ...newer.boardChange, previous, expectedRevision }
+  }
+  return item
+}
+
 // 同一版本只写一次。新一轮请求等待旧批次退出，但旧请求不代替新输入报成功。
 function doFlush(full = false) {
   if (composing()) return Promise.resolve(outcome(editVersion))
@@ -67,7 +78,10 @@ function doFlush(full = false) {
   }
   const batch = { version: editVersion, full: full || !!ui().autosave.error, generation: discardVersion }
   activeFlush = batch
-  for (const [key, it] of pending) flushing.set(key, it)
+  for (const [key, it] of pending) {
+    // 等待另一个事务时，画布仍可编辑，不能把下一帧节点写进上一版布局。
+    flushing.set(key, it.table === 'olnodes' ? { ...it, row: JSON.parse(JSON.stringify(it.row)) } : it)
+  }
   pending.clear()
   batch.promise = Promise.resolve().then(() => flushBatch(batch)).finally(() => { activeFlush = null })
   ui().autosave.saving = true
@@ -88,15 +102,23 @@ async function flushBatch({ version, full, generation }) {
     // 一次历史操作可能替换仍在排队的创建/改线。与同画布的待存节点一起提交，
     // 成功后才出队，失败沿用原重试逻辑；在途批次由 doFlush 串行化。
     const historyWorks = new Set()
-    for (const it of flushing.values()) if (it.outlineHistory) historyWorks.add(it.row.workId)
-    if (historyWorks.size && generation === discardVersion) {
-      const entries = [...flushing].filter(([, it]) => it.table === 'olnodes' && historyWorks.has(it.row.workId))
-      await outlineHistory.saveSnapshot(entries.map(([, it]) => it))
+    for (const it of flushing.values()) if (it.outlineHistory || it.boardChange) historyWorks.add(it.row.workId)
+    for (const workId of historyWorks) {
+      if (generation !== discardVersion) break
+      const layout = flushing.get('olboard:' + workId)
+      const entries = [...flushing].filter(([, it]) => it.table === 'olnodes' && it.row.workId === workId)
+      await outlineHistory.saveSnapshot(entries.map(([, it]) => it), layout?.boardChange)
+      if (layout) {
+        flushing.delete('olboard:' + workId)
+        written.push('olboard:' + workId)
+      }
       for (const [key] of entries) {
         flushing.delete(key)
         written.push(key)
       }
-      for (const [, it] of entries) notifySource(it.table, it.row)
+      // 单行通知仍供知识索引使用。另一窗口只凭批次通知回读整个事务。
+      for (const [, it] of entries) notifySource(it.table, it.row, true)
+      notifySource('olboard', { workId, id: workId })
     }
     for (const [key, it] of flushing) {
       if (generation !== discardVersion) break
@@ -148,7 +170,7 @@ async function flushBatch({ version, full, generation }) {
       status.notice = error
       for (const [key, it] of flushing) {
         const newer = pending.get(key)
-        pending.set(key, mergeMemoryIntent(it, newer))
+        pending.set(key, mergePending(it, newer))
       }
     }
     return { ...outcome(version, written, error), failed: true }
@@ -159,8 +181,9 @@ async function flushBatch({ version, full, generation }) {
   }
 }
 
-export function notifySource(table, row) {
+export function notifySource(table, row, outlineSnapshot = false) {
   const data = { workId: row.workId || (table === 'works' ? row.id : null), table, id: row.id, origin: autosave.origin }
+  if (outlineSnapshot) data.outlineSnapshot = true
   window.dispatchEvent(new CustomEvent('ai-source-changed', { detail: data }))
   window.native?.appBroadcast?.({ kind: 'ai-source-changed', data })
 }
@@ -209,9 +232,24 @@ export const autosave = {
     return JSON.stringify({ title: work.work?.title, chapter, rows }, null, 2)
   },
   hasPending(table, id) { return pending.has(`${table}:${id}`) || flushing.has(`${table}:${id}`) },
-  restoreOutlineSnapshot(put, remove) {
-    for (const row of put) this.mark('olnodes', row, { outlineHistory: 'put' })
-    for (const row of remove) this.mark('olnodes', { ...row, deletedAt: Date.now() }, { outlineHistory: 'delete' })
+  hasPendingOutline(workId) {
+    for (const queue of [pending, flushing]) for (const { table, row } of queue.values()) {
+      if ((table === 'olnodes' || table === 'olboard') && row.workId === workId) return true
+    }
+    return false
+  },
+  markOutlineBoard(change) {
+    const { workId, board } = change
+    this.mark('olboard', { id: workId, workId, board }, { boardChange: change })
+  },
+  restoreOutlineSnapshot(put, remove, change, before) {
+    for (const row of put) this.mark('olnodes', row, {
+      outlineHistory: 'put', outlineBefore: before && (before.get(row.id) ?? null)
+    })
+    for (const row of remove) this.mark('olnodes', { ...row, deletedAt: Date.now() }, {
+      outlineHistory: 'delete', outlineBefore: before?.get(row.id)
+    })
+    if (change) this.markOutlineBoard(change)
     void doFlush()
   },
   chapterRestored(row, snapshot) {
@@ -228,7 +266,7 @@ export const autosave = {
     if (!row || !row.id) return
     editVersion++
     const key = `${table}:${row.id}`
-    pending.set(key, mergeMemoryIntent(pending.get(key), { table, row, forceSnapshot: !!opts.forceSnapshot, ...opts }))
+    pending.set(key, mergePending(pending.get(key), { table, row, forceSnapshot: !!opts.forceSnapshot, ...opts }))
     ui().autosave.pending = pending.size
     schedule()
   },

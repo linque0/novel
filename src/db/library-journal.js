@@ -1,12 +1,12 @@
 import { db, uid } from './database.js'
-import { markLibraryRead, setOutboxTarget } from './outbox.js'
+import { boardOwner, markLibraryRead, setOutboxTarget } from './outbox.js'
 import { SOURCE_TABLES } from '../services/project/normalize.js'
 import { canForget, canImport, checkDestination, inspectConflict, libraryRevision } from '../services/library-recovery.js'
 
 const BATCH = '@submitting'
 const TARGET = '@destination'
 const localTables = [db.libraryOutbox, db.libraryMeta]
-const sourceTables = SOURCE_TABLES.map(t => db.table(t))
+const sourceTables = [...SOURCE_TABLES, 'appconfig'].map(t => db.table(t))
 const queue = db.libraryOutbox
 const meta = db.libraryMeta
 
@@ -108,7 +108,24 @@ export async function claimBatch(dir, fallbackRevisions) {
       checkDestination([frozen], dir)
       return frozen
     }
-    const rows = await queue.where('state').equals('pending').limit(50).toArray()
+    let rows = await queue.where('state').equals('pending').limit(50).toArray()
+    if (rows.some(p => p.outlineWorkId)) {
+      // 同书布局与节点不可被 50 项分页截断。冲突解决前整组留在本机。
+      const all = await queue.toArray()
+      const grouped = new Set(all.filter(p => boardOwner(p.table, p.id)).map(p => p.outlineWorkId))
+      const blocked = new Set(all.filter(p => p.state === 'conflict').map(p => p.outlineWorkId).filter(Boolean))
+      // 同一条目再次编辑会替换队列指针，已登记的冲突仍以 meta 为准。
+      const outline = all.filter(p => p.outlineWorkId && p.state === 'pending')
+      const known = await meta.bulkGet(outline.map(p => p.key))
+      for (const [i, pointer] of outline.entries()) {
+        if (!known[i]?.conflict) continue
+        blocked.add(pointer.outlineWorkId)
+        await queue.update(pointer.key, { state: 'conflict' })
+      }
+      const ready = all.filter(p => p.state === 'pending' && !blocked.has(p.outlineWorkId))
+      const selected = new Set(ready.slice(0, 50).map(p => p.outlineWorkId).filter(id => grouped.has(id)))
+      rows = ready.filter((p, i) => i < 50 || selected.has(p.outlineWorkId))
+    }
     checkDestination(rows, dir)
     const entries = []
     for (const pointer of rows) {
@@ -158,9 +175,21 @@ export async function applyLibraryRows(entries, dir, editing = new Set()) {
     markLibraryRead(tx)
     const keys = entries.map(e => e.table + ':' + e.id)
     const [pending, saved] = await Promise.all([queue.bulkGet(keys), meta.bulkGet(keys)])
+    // 活跃窗口或尚未确认的本机写入不能先收到远端批次的一半。
+    const boards = new Set(entries.map(op => boardOwner(op.table, op.id)).filter(Boolean))
+    const deferred = new Set()
+    const owners = await Promise.all(entries.map(async (op, i) => {
+      const board = boardOwner(op.table, op.id)
+      if (!board && (op.table !== 'olnodes' || !boards.size)) return null
+      const owner = board || op.row?.workId || (await db.table(op.table).get(op.id))?.workId
+      if (boards.has(owner) && !saved[i]?.conflict && (pending[i] ||
+          (editing.has(owner) && canImport(op, null, saved[i], dir)))) deferred.add(owner)
+      return owner
+    }))
     const put = new Map(), del = new Map(), stamps = [], collisions = []
     let complete = true
     await Promise.all(entries.map(async (op, i) => {
+      if (deferred.has(owners[i])) { complete = false; return }
       const key = keys[i]
       const revision = libraryRevision(op) || 0
       const prev = saved[i]
@@ -178,15 +207,18 @@ export async function applyLibraryRows(entries, dir, editing = new Set()) {
       // The next pull includes intervening edits even after a lost receipt.
       if (pending[i]) { complete = false; return }
       if (!canImport(op, null, prev, dir)) return
-      if (SOURCE_TABLES.includes(op.table) && (!prev || prev.dir !== dir || editing.size)) {
+      const board = boardOwner(op.table, op.id)
+      if ((board || SOURCE_TABLES.includes(op.table)) && (!prev || prev.dir !== dir || editing.size)) {
         const local = await db.table(op.table).get(op.id)
-        const owner = op.table === 'works' ? op.id : local?.workId || op.row?.workId
+        const owner = op.table === 'works' ? op.id : board || local?.workId || op.row?.workId
         if (local && (!prev || prev.dir !== dir || editing.has('*') || editing.has(owner) || (!owner && editing.size))) {
           const same = op.table !== 'assets' && inspectConflict({ ...op, kind: 'put', row: local },
             { table: op.table, id: op.id, current: remote, currentRevision: revision }).same
           if (!same) {
             stamps.push({ key, dir, revision, conflict: { remote, id: uid() } })
-            collisions.push({ key, dir, id: op.id, table: op.table, kind: 'put', state: 'conflict', token: uid() })
+            const outlineWorkId = board || (op.table === 'olnodes' && owner)
+            collisions.push({ key, dir, id: op.id, table: op.table, kind: 'put', state: 'conflict', token: uid(),
+              ...(outlineWorkId ? { outlineWorkId } : {}) })
             return
           }
         }
@@ -215,7 +247,8 @@ export async function listConflicts() {
 }
 
 export async function chooseVersion(shown, choice, remoteRow) {
-  if (!SOURCE_TABLES.includes(shown.table) || !['library','local'].includes(choice)) throw new Error('无效选择')
+  if (!(SOURCE_TABLES.includes(shown.table) || boardOwner(shown.table, shown.entityId)) ||
+      !['library','local'].includes(choice)) throw new Error('无效选择')
   const table = db.table(shown.table)
   return db.transaction('rw', [table, ...localTables], async tx => {
     const pointer = await queue.get(shown.key)
