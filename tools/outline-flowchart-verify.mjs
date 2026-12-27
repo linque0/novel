@@ -1,14 +1,6 @@
-/* 幻流大纲的旧容器兼容、分区投影、事件角色、导出与真实尺寸。 */
+/* 幻流画布沿用纸面尺寸与事件形状，另验共用画布导出引擎。 */
 import assert from 'node:assert/strict'
-import {
-  SCOPE_METRICS,
-  isFreeContainer,
-  freeExpandedSize,
-  freeContentBox,
-  containerCardSize,
-  buildLayerLayout,
-  projectRelations,
-} from '../src/components/skins/latent/outline/outline-scope.js'
+import { effSize, SHAPE_LABEL } from '../src/components/skins/latent/outline/canvas-model.js'
 import {
   wrapTextLines,
   buildOutlineExportSvg,
@@ -27,112 +19,13 @@ const check = (name, fn) => {
   }
 }
 
-const mk = (id, kind, extra = {}) => ({
-  id,
-  kind,
-  parentId: null,
-  canvasX: 0,
-  canvasY: 0,
-  shape: 'process',
-  pin: false,
-  sortOrder: 0,
-  rels: [],
-  ...extra
-})
-
-import { effSize, SHAPE_LABEL } from '../src/components/skins/latent/outline/canvas-model.js'
-import { outlineLayout } from '../src/components/skins/latent/outline/outline-layout.js'
-
-check('默认全幅，钉住侧栏占用宽度并保留画布最小空间', () => {
-  assert.equal(outlineLayout({ width: 1440 }).canvas, 1440)
-  assert.equal(outlineLayout({ width: 1440, leftOpen: true, rightOpen: true }).canvas, 844)
-  assert.equal(outlineLayout({ width: 830, leftOpen: true, rightOpen: true }).canvas, 830)
-})
-
-check('七类尺寸与四种事件角色保持矩形端口', () => {
-  for (const [kind, w, h] of [['event',176,104], ['note',164,94], ['cite',168,86], ['anchor',164,66],
-    ['volume',184,80], ['textbox',200,68], ['container',236,82]]) {
-    assert.deepEqual(effSize({ kind }, 'draft'), { w, h })
-  }
-  for (const shape of Object.keys(SHAPE_LABEL)) {
-    const event = { kind:'event', shape }
-    assert.deepEqual(effSize(event,'draft'), { w:176, h:104 })
-    assert.deepEqual(effSize({ ...event, w:300, h:145 },'draft'), { w:300, h:145 })
-  }
-})
-
-check('旧分区含 compact 按原始子卡显示', () => {
-  const stdBox = mk('g0', 'container', { title: '标准容器' })
-  const e0 = mk('ge0', 'event', { parentId: 'g0', title: '原尺寸事件', canvasX: 40, canvasY: 140 })
-  assert.equal(isFreeContainer(stdBox), true)
-  assert.deepEqual(containerCardSize([stdBox, e0], stdBox, new Set()), { w: SCOPE_METRICS.cardW, h: SCOPE_METRICS.collapsedH })
-  assert.deepEqual(containerCardSize([stdBox, e0], stdBox, new Set(['g0'])), { w: SCOPE_METRICS.freeBoxDefaultW, h: SCOPE_METRICS.freeBoxDefaultH })
-  const boxLayout = buildLayerLayout([stdBox, e0], null, new Set(['g0']))
-  assert.equal(boxLayout.freeChildren.length, 1)
-  assert.deepEqual(freeContentBox(stdBox, {x:100,y:200,w:760,h:480}), {x:100,y:234,w:760,h:446})
-
-  const compactC = mk('g1', 'container', { title: '紧凑预览容器', containerLayout: 'compact', w: 1600, h: 400, manualW: true })
-  const e1 = mk('ge1', 'event', { parentId: 'g1', title: '子事件1' })
-  assert.ok(isFreeContainer(compactC))
-  const layout = buildLayerLayout([compactC, e1], null, new Set(['g1']))
-  assert.equal(layout.sizes.get('g1').w, 1600)
-  assert.equal(layout.freeChildren[0].node, e1)
-})
-
-check('不同预设统一小尺寸折叠，展开保留存量大图尺寸', () => {
-  const freeL = mk('f1', 'container', { containerLayout: 'free', w: 1500, h: 360, freeW: 1500, freeH: 360 })
-  const freeT = mk('f2', 'container', { containerLayout: 'free', laneHeader: 'top', w: 5000, h: 120 })
-  const freeSmall = mk('f3', 'container', { containerLayout: 'free', w: 100, h: 40 })
-  assert.equal(isFreeContainer(freeL), true)
-  assert.deepEqual(freeExpandedSize(freeSmall), {w:260,h:160})
-  assert.deepEqual(containerCardSize([freeL], freeL, new Set(['f1'])), { w: 1500, h: 360 })
-  assert.deepEqual(containerCardSize([freeT], freeT, new Set(['f2'])), { w: 5000, h: 160 })
-  for (const lane of [freeL, freeT]) {
-    assert.deepEqual(containerCardSize([lane],lane,new Set()), {w:236,h:82})
-    assert.deepEqual(freeContentBox(lane,{x:100,y:200,w:1080,h:340}), {x:100,y:234,w:1080,h:306})
-  }
-})
-
-check('展开态自由泳道收集 freeChildren 并天然支持跨泳道直连', () => {
-  const lane1 = mk('l1', 'container', { containerLayout: 'free', title: '泳道A', w: 1500, h: 340, canvasX: 0, canvasY: 0 })
-  const lane2 = mk('l2', 'container', { containerLayout: 'free', title: '泳道B', w: 1500, h: 340, canvasX: 0, canvasY: 400 })
-  const n1 = mk('n1', 'event', { parentId: 'l1', title: '起点', canvasX: 120, canvasY: 80, shape: 'process', rels: [{ id: 'r1', toId: 'n2', kind: '因果', arrows: '->', label: '触发' }] })
-  const n2 = mk('n2', 'event', { parentId: 'l2', title: '判定', canvasX: 520, canvasY: 480, shape: 'diamond' })
-  const nodes = [lane1, lane2, n1, n2]
-  const expanded = new Set(['l1', 'l2'])
-  const layout = buildLayerLayout(nodes, null, expanded)
-  assert.equal(layout.freeChildren.length, 2)
-  assert.ok(layout.visibleIds.has('n1') && layout.visibleIds.has('n2'))
-
-  const rels = projectRelations([{ owner: n1, rel: n1.rels[0] }], nodes, null, layout)
-  assert.equal(rels.groups.length, 1)
-  assert.equal(rels.groups[0].from, 'n1')
-  assert.equal(rels.groups[0].to, 'n2')
-  assert.equal(rels.groups[0].projected, false)
-
-  // 折叠泳道 B 后，跨泳道连线自动投影回泳道 B 容器本身
-  const collapsedLayout = buildLayerLayout(nodes, null, new Set(['l1']))
-  const collapsedRels = projectRelations([{ owner: n1, rel: n1.rels[0] }], nodes, null, collapsedLayout)
-  assert.equal(collapsedRels.groups.length, 1)
-  assert.equal(collapsedRels.groups[0].from, 'n1')
-  assert.equal(collapsedRels.groups[0].to, 'l2')
-  assert.equal(collapsedRels.groups[0].projected, true)
-  assert.equal(collapsedRels.groups[0].projectedTo, true)
-})
-
-check('幻流导出使用矩形角色卡、分区标题和深浅色', () => {
-  for (const dark of [true, false]) {
-    const { svg } = buildOutlineExportSvg({
-      nodes: [
-        { kind:'container', title:'旧容器', containerLayout:'compact', expanded:true, rect:{x:0,y:0,w:540,h:280} },
-        { kind:'event', title:'转机 & 答案', shape:'diamond', summary:'选择', rect:{x:50,y:50,w:176,h:104} }
-      ], theme: {dark,skin:'latent'}
-    })
-    assert.match(svg,/转折/)
-    assert.match(svg,/转机 &amp; 答案/)
-    assert.match(svg,/M0 34H540/)
-    assert.ok(svg.includes(dark ? '#e2b670' : '#a66d1f'))
-    assert.ok(!svg.includes('<polygon'))
+check('纸面卡片尺寸和四种事件形状匹配旧画布', () => {
+  const event = {kind: 'event', shape: 'process'}
+  assert.deepEqual(effSize(event, 'draft'), { w: 204, h: 141 })
+  assert.deepEqual(SHAPE_LABEL, { process: '矩形', para: '平行四边形', diamond: '菱形', ellipse: '椭圆' })
+  for (const shape of ['diamond', 'ellipse', 'para']) {
+    assert.notDeepEqual(effSize({ ...event, shape }, 'draft'), effSize(event, 'draft'))
+    assert.deepEqual(effSize({ ...event, shape, w: 300, h: 145 }, 'draft'), { w: 300, h: 145 })
   }
 })
 

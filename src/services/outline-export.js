@@ -1,4 +1,3 @@
-import { EVENT_ROLES } from '../components/skins/latent/outline/canvas-model.js'
 import { saveTextFile } from './fileio.js'
 
 const KIND_LABELS = {
@@ -152,69 +151,6 @@ function computeExportBounds(nodes, edges, junctions, padding = 48) {
     w: Math.max(240, Math.ceil(x1 - x0 + padding * 2)),
     h: Math.max(180, Math.ceil(y1 - y0 + padding * 2))
   }
-}
-
-function renderSectionNode(n, dark) {
-  const { x, y, w, h } = n.rect
-  const section = n.kind === 'container'
-  const open = section && n.expanded
-  const role = EVENT_ROLES[n.shape] || EVENT_ROLES.process
-  const color = dark ? 'dark' : 'light'
-  const accent = section ? rgba(n.color, 1) : n.kind === 'event' ? role[color] :
-    ({ note: dark ? '#e5be76' : '#96621a', cite: dark ? '#8ca7e0' : '#4b6396',
-      anchor: dark ? '#79bfa3' : '#36735a', volume: dark ? '#d9cfc0' : '#796345' })[n.kind]
-  const ink = dark ? '#f6f3fc' : '#2d2a36'
-  const muted = dark ? '#c5bfce' : '#514d5c'
-  const fill = dark ? '#201d2d' : '#fcfaf6'
-  const rule = dark ? '#494356' : '#d6d1cb'
-  const rows = []
-  function text(value, left, baseline, size, paint, weight = 400) {
-    if (value && baseline <= h - 4) {
-      rows.push(`<text x="${left}" y="${baseline}" font-size="${size}" font-weight="${weight}" fill="${paint}">${esc(value)}</text>`)
-    }
-  }
-  const line = (s, width, size) => wrapTextLines(s, width, size, 1)[0]
-  if (n.kind === 'textbox') {
-    const lines = wrapTextLines(n.summary || n.title, w - 24, 17, Math.floor(h / 22))
-    lines.forEach((s, i) => text(s, 12, 21 + 22 * i, 17, ink, 500))
-  } else if (open) {
-    rows.push(`<rect width="${w}" height="${h}" rx="16" fill="${accent}" fill-opacity=".09" stroke="${accent}" stroke-opacity=".65"/>`)
-    rows.push(`<path d="M0 34H${w}" stroke="${rule}"/><circle cx="16" cy="17" r="4" fill="${accent}"/>`)
-    text(line(n.title, w - 105, 13), 28, 22, 13, ink, 500)
-    text(`${n.progress?.done || 0}/${n.progress?.total || 0}`, w - 66, 22, 11, muted)
-  } else {
-    rows.push(`<rect width="${w}" height="${h}" rx="12" fill="${fill}" fill-opacity=".94" stroke="${rule}"/>`)
-    if (n.kind === 'volume') {
-      rows.push(`<rect x="4" y="4" width="${w - 8}" height="${h - 8}" rx="9" fill="none" stroke="${rule}"/>`)
-    } else if (n.kind === 'note') {
-      rows.push(`<rect x="14" width="${w - 28}" height="2" rx="1" fill="${accent}"/>`)
-    } else {
-      rows.push(`<rect y="12" width="3" height="${h - 24}" rx="1.5" fill="${accent}"/>`)
-    }
-    const label = section ? `${n.progress?.done || 0}/${n.progress?.total || 0} 事件` :
-      n.kind === 'event' ? role.label : KIND_LABELS[n.kind]
-    text(label, 13, 19, 11, section ? muted : accent, 500)
-    if (n.kind === 'event' || n.kind === 'anchor') {
-      rows.push(`<circle cx="45" cy="15" r="3" fill="${STATUS_COLORS[n.status] || '#b8bfa9'}"/>`)
-      text(line(n.association || STATUS_LABELS[n.status], w - 68, 10), 56, 19, 10, muted)
-    }
-    let cursor = h < 50 ? 18 : 39
-    if (h < 50) rows.splice(2)
-    const titles = wrapTextLines(n.title, w - 24, 13.5, h < 80 || section ? 1 : 2)
-    for (const title of titles) {
-      text(title, 13, cursor, 13.5, ink, 500)
-      cursor += 18
-    }
-    const tags = n.tags?.length && h >= 96 ? n.tags.join('  ·  ') : ''
-    const count = Math.max(0, Math.floor((h - cursor + (tags ? 0 : 12)) / 17))
-    const lines = wrapTextLines(n.summary, w - 25, 11.5, section ? 1 : count)
-    lines.forEach((s, i) => text(s, 13, cursor + 17 * i, 11.5, muted))
-    if (tags) text(line(tags, w - 26, 10), 13, h - 8, 10, muted)
-    if (section && n.progress?.pct) {
-      rows.push(`<rect x="12" y="${h - 2}" width="${(w - 24) * n.progress.pct / 100}" height="2" fill="${accent}"/>`)
-    }
-  }
-  return `<g transform="translate(${x},${y})" data-kind="${esc(n.kind)}">${rows.join('')}</g>`
 }
 
 function renderFreeLaneSvg(n, theme) {
@@ -430,7 +366,6 @@ export function buildOutlineExportSvg({
   const bg = theme.bg || (dark ? '#191624' : '#f0f3e9')
   const dot = theme.dot || (dark ? 'rgba(218,203,229,0.22)' : 'rgba(130,148,125,0.26)')
   const bounds = computeExportBounds(nodes, edges, junctions, 48)
-  const latent = theme.skin === 'latent'
   const freeLanes = nodes.filter((n) => n.kind === 'container' && n.containerLayout !== 'compact')
   const gridContainers = nodes.filter((n) => n.kind === 'container' && n.containerLayout === 'compact')
   const cards = nodes.filter((n) => n.kind !== 'container')
@@ -441,15 +376,12 @@ export function buildOutlineExportSvg({
   parts.push(`<title>${esc(title)}</title>`)
   parts.push(`<defs><pattern id="oc-export-dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="12" cy="12" r="0.9" fill="${dot}"/></pattern></defs>`)
   parts.push(`<rect x="${bounds.x}" y="${bounds.y}" width="${bounds.w}" height="${bounds.h}" fill="${bg}"/>`)
-  if (theme.showDots !== false) parts.push(`<rect x="${bounds.x}" y="${bounds.y}" width="${bounds.w}" height="${bounds.h}" fill="url(#oc-export-dots)"/>`)
+  parts.push(`<rect x="${bounds.x}" y="${bounds.y}" width="${bounds.w}" height="${bounds.h}" fill="url(#oc-export-dots)"/>`)
 
   // 1. 自由泳道底框
-  if (latent) {
-    for (const n of nodes) if (n.kind === 'container' && n.expanded) parts.push(renderSectionNode(n, dark))
-  } else {
-    for (const lane of freeLanes) parts.push(renderFreeLaneSvg(lane, { dark }))
-    for (const box of gridContainers) parts.push(renderGridContainerSvg(box, { dark }))
-  }
+  for (const lane of freeLanes) parts.push(renderFreeLaneSvg(lane, { dark }))
+  // 2. 传统网格容器
+  for (const box of gridContainers) parts.push(renderGridContainerSvg(box, { dark }))
   // 3. 节点之间的连线与箭头（置于容器之上、卡片之下）
   parts.push('<g data-export-layer="edges">')
   for (const e of edges) {
@@ -469,11 +401,7 @@ export function buildOutlineExportSvg({
 
   // 4. 全部非容器节点与迷你卡
   parts.push('<g data-export-layer="cards">')
-  if (latent) {
-    for (const n of nodes) if (n.kind !== 'container' || !n.expanded) parts.push(renderSectionNode(n, dark))
-  } else {
-    for (const card of cards) parts.push(renderCardNodeSvg(card, { dark }))
-  }
+  for (const card of cards) parts.push(renderCardNodeSvg(card, { dark }))
   parts.push('</g>')
 
   // 5. 连线标签与分叉连接点（始终置顶清晰可读）

@@ -24,10 +24,10 @@ function node(id, parentId, kind, extra = {}) {
 
 const rows = [
   node('root-event', null, 'event', { canvasX: 900, status: 'planned' }),
-  node('A', null, 'container', { w: 460, canvasX: 40 }),
-  node('B', null, 'container', { w: 460, canvasX: 560 }),
+  node('A', null, 'container', { containerLayout: 'compact', w: 460, canvasX: 40 }),
+  node('B', null, 'container', { containerLayout: 'compact', w: 460, canvasX: 560 }),
   node('a1', 'A', 'event', { canvasX: 60, canvasY: 60, w: 224, h: 154, status: 'done' }),
-  node('a2', 'A', 'container', { canvasX: 320, canvasY: 60, w: 460 }),
+  node('a2', 'A', 'container', { containerLayout: 'compact', canvasX: 320, canvasY: 60, w: 460 }),
   node('a2e', 'a2', 'event', { canvasX: 360, canvasY: 120, w: 224, h: 154, status: 'writing' }),
   node('b1', 'B', 'event', { canvasX: 620, canvasY: 60, w: 224, h: 154, status: 'done' })
 ]
@@ -60,12 +60,12 @@ ok(openA.h === SCOPE_METRICS.collapsedH + 8 + SCOPE_METRICS.miniContainerH, 'A e
 const openA2 = containerCardSize(rows, byId.get('A'), new Set(['A', 'a2']))
 ok(openA2.h > openA.h, 'nested expansion grows parent')
 
-/* 自适应宽高：0/1 项单列紧凑，2-4 项双列，5+ 项三列 */
+/* 自适应宽高（紧凑预览模式）：0/1 项单列紧凑，2-4 项双列，5+ 项三列 */
 const adaptiveRows = [
-  node('E0', null, 'container', { canvasX: 0 }),
-  node('E1', null, 'container', { canvasX: 400 }),
+  node('E0', null, 'container', { containerLayout: 'compact', canvasX: 0 }),
+  node('E1', null, 'container', { containerLayout: 'compact', canvasX: 400 }),
   node('e1a', 'E1', 'event', { canvasX: 0, canvasY: 0 }),
-  node('E5', null, 'container', { canvasX: 900 }),
+  node('E5', null, 'container', { containerLayout: 'compact', canvasX: 900 }),
   node('e5a', 'E5', 'event', {}),
   node('e5b', 'E5', 'event', {}),
   node('e5c', 'E5', 'event', {}),
