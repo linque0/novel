@@ -1,0 +1,107 @@
+<script setup>
+import { computed } from 'vue'
+import { NDropdown } from 'naive-ui'
+import Glyph from './OutlineGlyph.vue'
+
+const props = defineProps({
+  layout: Object,
+  tools: Array,
+  active: String,
+  zoom: Number,
+  chapters: Array,
+  volumes: Array,
+  empty: Boolean
+})
+const emit = defineEmits(['select', 'link', 'zoom', 'fit'])
+const modules = computed(() => [
+  { kind: 'select', label: '选择', icon: 'pointer' },
+  { kind: 'multi', label: '多选', icon: 'multi' },
+  ...props.tools.map((tool) => ({
+    ...tool,
+    label: tool.kind === 'anchor' ? '章节' : tool.label,
+    icon: { cite: 'link', textbox: 'text' }[tool.kind] || tool.kind
+  }))
+])
+function options(kind) {
+  if (kind === 'anchor') return props.chapters
+  if (kind === 'volume') return props.volumes
+}
+const visible = computed(() => modules.value.filter((item) => props.layout.visibleTools.includes(item.kind)))
+const more = computed(() =>
+  modules.value
+    .filter((item) => props.layout.overflowTools.includes(item.kind))
+    .map(({ kind, label }) => ({ key: kind, label, children: options(kind) }))
+)
+function choose(key, option) {
+  for (const kind of ['anchor', 'volume']) {
+    if (options(kind).some((item) => item === option || item.key === key)) return emit('link', kind, key)
+  }
+  emit('select', key)
+}
+</script>
+<template>
+  <footer class="oc-dock-row" :class="{ 'is-compact': layout.compact }" @mousedown.stop @wheel.stop>
+    <div v-if="layout.legend && !empty" class="oc-dock-legend">
+      <span>情节推进</span><span>关联与伏笔</span>
+    </div>
+    <div
+      class="oc-dock"
+      role="toolbar"
+      aria-label="画布工具"
+      :style="{ left: layout.dockLeft + 'px', width: layout.dockWidth + 'px' }"
+    >
+      <template v-for="tool in visible" :key="tool.kind">
+        <NDropdown
+          v-if="options(tool.kind)"
+          trigger="click"
+          placement="top"
+          :options="options(tool.kind)"
+          @select="(key) => emit('link', tool.kind, key)"
+        >
+          <button type="button" :title="'添加' + tool.label" :aria-pressed="active === tool.kind">
+            <Glyph :name="tool.icon" /><span>{{ tool.label }}</span>
+          </button>
+        </NDropdown>
+        <button v-else type="button" :aria-pressed="active === tool.kind" @click="emit('select', tool.kind)">
+          <Glyph :name="tool.icon" /><span>{{ tool.label }}</span>
+        </button>
+        <i v-if="tool.kind === 'multi'"></i>
+      </template>
+      <NDropdown v-if="more.length" trigger="click" placement="top" :options="more" @select="choose">
+        <button type="button" :aria-pressed="layout.overflowTools.includes(active)">
+          <Glyph name="more" /><span>更多</span>
+        </button>
+      </NDropdown>
+    </div>
+    <div
+      class="oc-dock-zoom"
+      :style="{ width: layout.zoomWidth + 'px' }"
+      role="group"
+      aria-label="当前层视野"
+    >
+      <button
+        type="button"
+        :disabled="zoom <= 0.3"
+        title="缩小"
+        aria-label="缩小"
+        @click="emit('zoom', Math.max(0.3, zoom - 0.15))"
+      >
+        −
+      </button>
+      <button type="button" title="恢复 100%" @click="emit('zoom', 1)">{{ Math.round(zoom * 100) }}%</button>
+      <button
+        type="button"
+        :disabled="zoom >= 2.2"
+        title="放大"
+        aria-label="放大"
+        @click="emit('zoom', Math.min(2.2, zoom + 0.15))"
+      >
+        ＋
+      </button>
+      <i></i>
+      <button type="button" title="适应当前层" aria-label="适应当前层" @click="emit('fit')">
+        <Glyph name="expand" :size="14" /><span v-if="!layout.zoomCompact">适应当前层</span>
+      </button>
+    </div>
+  </footer>
+</template>

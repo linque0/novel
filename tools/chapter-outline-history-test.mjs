@@ -446,7 +446,9 @@ for (const file of ['components/OutlineCanvas.vue', 'components/skins/latent/out
     const calls = []
     const { onKey } = isolate(file, ['onKey'], {
       document: { querySelector: noop }, settingsOpen: {}, scopeMenuOpen: {},
-      arrangeId: {}, wrapOpen: {},
+      arrangeId: {}, wrapOpen: {}, tidyPreview: {}, cancelGesture: noop,
+      outlineWorkspace: null, reading: {value:false},
+      work: { olnodeUndo: () => calls.push('undo'), olnodeRedo: () => calls.push('redo') },
       applyCanvasHistory: action => calls.push(action)
     })
     const press = options => {
@@ -460,8 +462,106 @@ for (const file of ['components/OutlineCanvas.vue', 'components/skins/latent/out
     for (const options of [
       { target:{ isContentEditable:true } }, { target:{ matches: () => true } },
       { target:{ closest: selector => selector.includes('.n-modal') } }, { isComposing:true },
-      { altKey:true }, { defaultPrevented:true }, { ctrlKey:false }
+      { altKey:true }, { defaultPrevented:true }, { ctrlKey:false }, { key: 'p' }
     ]) assert.equal(press(options), false)
     assert.deepEqual(calls, ['undo', 'redo', 'redo'])
   })
 }
+
+test('幻流撤销先中止手势，再恢复历史。应用 AI 结果期间不执行', () => {
+  const calls = []
+  const work = { aiApplying: true, olnodeUndo: () => calls.push('undo'), olnodeRedo: () => calls.push('redo') }
+  const { applyCanvasHistory } = isolate('components/skins/latent/outline/OutlineCanvas.vue', ['applyCanvasHistory'], {
+    work, cancelGesture: () => calls.push('cancel'), placement: { cancel: noop },
+    closeFloaters: noop, picked: new Set(), drawerId: {}, selectedEdgeKey: {}, selectedJunctionKey: {}, flowMode: {}
+  })
+  applyCanvasHistory('undo')
+  assert.deepEqual(calls, [])
+  work.aiApplying = false
+  applyCanvasHistory('undo')
+  assert.deepEqual(calls, ['cancel', 'undo'])
+})
+
+test('幻流的封装弹窗和抽屉拦截画布删除与微移，缺坐标旧卡从显示位置开始移动', () => {
+  const calls=[]
+  const wrapOpen={value:true},activeDrawer={value:null}
+  const work={selOlnodeId:'old',olnodeRemove:id=>calls.push(id),olnodePushUndo:noop,
+    olnodeSetCanvas:(...args)=>calls.push(args)}
+  const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'], {
+    work, document:{querySelector:noop}, wrapOpen, tidyPreview:{}, scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:{activeDrawer},
+    reading:{value:true}, drawerId:{}, editTitle:{},editText:{},edgeEdit:{},tagPop:{},connecting:{},citePick:{},
+    branchDropMenu:{},selectedEdge:{},selectedJunction:{}, visibleIdSet:{value:new Set(['old'])},
+    nodeById:()=>({id:'old'}),rawPosition:()=>({x:135,y:211})
+  })
+  const press=key=>onKey({key,target:{},preventDefault:noop})
+  press('Delete')
+  press('ArrowRight')
+  wrapOpen.value=false
+  activeDrawer.value='left'
+  press('Backspace')
+  assert.deepEqual(calls,[])
+  activeDrawer.value=null
+  press('ArrowRight')
+  assert.deepEqual(calls,[['old',143,211]])
+})
+
+test('焦点在画布设置对话框时，Esc 应先关闭设置', () => {
+  const calls=[]
+  const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'],{
+    tidyPreview:{},wrapOpen:{},outlineWorkspace:null,work:{},settingsOpen:{value:true},
+    scopeMenuOpen:{},updateSettings:open=>calls.push(open)
+  })
+  onKey({key:'Escape',target:{closest:()=>true},preventDefault:noop})
+  assert.deepEqual(calls,[false])
+})
+
+test('阅读模式下展开、收起、总览和展开全部只存视野，100 次不写节点',()=>{
+  const node={id:'c',kind:'container',w:445,h:338,canvasX:70,canvasY:88}
+  const live = [node,{id:'e',kind:'event',parentId:'c'}]
+  const before = structuredClone(live)
+  let writes=0
+  const work={canvasPrefs:{expanded:[]},saveCanvasPrefs:noop,olnodeClearSize:()=>writes++,olnodeSetCanvas:()=>writes++}
+  const funcs=isolate('components/skins/latent/outline/OutlineCanvas.vue',
+    ['toggleInline','setExpanded','overview','collapseAllDeep','expandAllDeep'],{
+      work,reading:{value:true},isExpanded:id=>work.canvasPrefs.expanded.includes(id),
+      scopeSubtreeNodes:()=>live,visNodes:{value:[node]},kidsOf:()=>[live[1]],
+      nodeById:id=>live.find(n=>n.id===id),nextTick:cb=>cb(),fitLayer:noop
+    })
+  for(let i=0;i<100;i++) {
+    funcs.toggleInline('c')
+    assert.deepEqual(work.canvasPrefs.expanded,['c'])
+    funcs.toggleInline('c')
+  }
+  funcs.expandAllDeep()
+  funcs.overview()
+  funcs.collapseAllDeep()
+  assert.equal(writes,0)
+  assert.deepEqual(live,before)
+  assert.deepEqual(work.canvasPrefs.expanded,[])
+})
+
+test('整理取消后恢复原视野，确认后只压一次历史，换作品时丢弃预览',()=>{
+  const node={id:'e',canvasX:12,canvasY:18}
+  const stack=[], positions=[]
+  const work={work:{id:'A'},olnodePushUndo:force=>stack.push(force)}
+  const tidyPreview={value:null},tx={value:132},ty={value:212},zoom={value:1.24},scopeId={value:null}
+  const {commitTidy,cancelTidy,tidySignature}=isolate('components/skins/latent/outline/OutlineCanvas.vue',
+    ['commitTidy','cancelTidy','tidySignature'],{
+      tidyPreview,work,scopeId,visNodes:{value:[node]},tx,ty,zoom,
+      applyPositions:changes=>positions.push(...changes)
+    })
+  const preview=()=>({workId:'A',scope:null,tx:42,ty:43,zoom:.83,before:tidySignature(),positions:new Map([['e',{x:60,y:60}]])})
+  tidyPreview.value=preview()
+  cancelTidy()
+  assert.deepEqual([tx.value,ty.value,zoom.value],[42,43,.83])
+  assert.deepEqual(positions,[])
+  tidyPreview.value=preview()
+  commitTidy()
+  assert.deepEqual(stack,[true])
+  assert.equal(positions.length,1)
+  tidyPreview.value=preview()
+  work.work.id='B'
+  commitTidy()
+  assert.equal(positions.length,1)
+  assert.equal(tidyPreview.value,null)
+})

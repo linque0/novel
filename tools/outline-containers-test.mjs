@@ -46,3 +46,56 @@ test('展开时子卡跟随外框拖动，折叠时关系投影到最近可见�
     assert.equal(edge.to, 'end')
   }
 })
+
+test('大纲分阶段入口默认关闭，只有已验证阶段才开放相应能力', async () => {
+  const { outlineCapabilities } = await import('../src/components/skins/latent/outline/outline-rollout.js')
+  const off = { reading: false, containers: false, bands: false, areas: false }
+  assert.deepEqual(outlineCapabilities(), off)
+  assert.deepEqual(outlineCapabilities('invalid'), off)
+  assert.deepEqual(outlineCapabilities('reading'), { ...off, reading: true })
+  assert.deepEqual(outlineCapabilities('bands'), { ...off, reading: true, containers: true, bands: true })
+  assert.ok(Object.isFrozen(outlineCapabilities('areas')))
+})
+
+test('阅读版卡片去除进度行，展开后网格和命中使用相同起点', async () => {
+  const { scopeMetrics, containerDigests } = await import('../src/components/skins/latent/outline/outline-scope.js')
+  const cards = [{ id:'box', kind:'container', canvasX:30, canvasY:70 },
+    {id:'a',kind:'event',parentId:'box',title:'出城',rels:[{kind:'因果',toId:'b'}]},
+    {id:'b',kind:'event',parentId:'box',title:'遇伏'}]
+  const m = scopeMetrics(true)
+  assert.equal(m.progressH,0)
+  const compact=buildLayerLayout(cards,null,new Set(),{reading:true})
+  assert.ok(compact.sizes.get('box').w < 460 && compact.sizes.get('box').h < 178)
+  const open=buildLayerLayout(cards,null,new Set(['box']),{reading:true})
+  assert.equal(open.mini.byId.get('a').rect.y,70+m.headH+m.padY)
+  const digest=()=>containerDigests(cards).get('box')
+  assert.equal(digest().label,'2 个事件')
+  assert.equal(digest().summary,'出城 → 遇伏')
+  cards[1].rels[0]._out=[{kind:'因果',toId:'outside'}]
+  assert.ok(!digest().summary.includes('→'))
+  cards[1].rels[0]._out=[]
+  cards.push({id:'sub',kind:'container',parentId:'box'},{id:'n',kind:'note',parentId:'sub'})
+  assert.equal(containerDigests(cards).get('sub').label,'1 个模块')
+  assert.ok(digest().detail.includes('直属 3'))
+  cards[1].rels[0]._out=[{kind:'因果',toId:'sub'}]
+  assert.ok(!digest().summary.includes('→'))
+  cards[1].rels[0]._out=[]
+  cards[1].rels.push({kind:'因果',toId:'sub'})
+  assert.ok(!digest().summary.includes('→'))
+  cards[0].text='  信使失踪。\n次日才获救。'
+  assert.equal(digest().summary,'信使失踪。')
+  assert.equal(containerDigests([{id:'x',kind:'container'}]).get('x').label,'空容器')
+})
+
+test('长篇的摘要按父级一次索引，跨层内的事件只计一次，反向和分支不硬接成线', async () => {
+  const { containerDigests } = await import('../src/components/skins/latent/outline/outline-scope.js')
+  const nodes = Array.from({length:250}, (_,i) => ({id:'c'+i,kind:'container',parentId:i?'c'+(i-1):null}))
+  nodes.push({id:'leaf',parentId:'c249',kind:'event',title:'伏笔'})
+  const summaries=containerDigests(nodes)
+  assert.equal(summaries.size,250)
+  assert.equal(summaries.get('c0').label,'1 个事件')
+  assert.match(summaries.get('c0').detail,/249 个子容器/)
+  assert.equal(summaries.get('c249').summary,'伏笔')
+  nodes[0].parentId='c249'
+  assert.doesNotThrow(()=>containerDigests(nodes))
+})

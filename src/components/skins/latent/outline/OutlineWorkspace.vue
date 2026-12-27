@@ -6,22 +6,28 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useUiStore } from '../../../../stores/ui'
 import { useWorkStore } from '../../../../stores/work'
 import OIcon from '../../../OIcon.vue'
+import { capabilities } from './outline-rollout.js'
 import OutlineSidebar from './OutlineSidebar.vue'
 import { OUTLINE_LAYOUT_KEY, normalizeOutlineWidth, outlineLayout } from './outline-layout.js'
 
 const ui=useUiStore(),work=useWorkStore()
 const root=ref(null),detailTarget=ref(null),width=ref(0),activeDrawer=ref(null),actions=shallowRef(null)
+// 仅当前窗口的开发预览开关，刷新后回到配置的阶段。
+const preview=ref(capabilities.reading)
+const reading=computed(()=>preview.value && work.outlineView==='canvas')
+const focused=ref(false)
 const liveNodes=computed(()=>work.liveOlnodes())
 const hasDetails=computed(()=>work.outlineView==='canvas'&&liveNodes.value.length>0)
 const layout=computed(()=>outlineLayout({width:width.value,leftWidth:ui.outlineLeftWidth,rightWidth:ui.outlineRightWidth,leftOpen:ui.outlineSideOpen,rightOpen:hasDetails.value&&ui.outlineDetailOpen}))
 const narrow=computed(()=>layout.value.narrow)
-const leftVisible=computed(()=>narrow.value?activeDrawer.value==='left':ui.outlineSideOpen)
-const rightVisible=computed(()=>hasDetails.value&&(narrow.value?activeDrawer.value==='right':ui.outlineDetailOpen))
+const leftVisible=computed(()=>!focused.value && (narrow.value?activeDrawer.value==='left':ui.outlineSideOpen))
+const rightVisible=computed(()=>!focused.value&&hasDetails.value&&(narrow.value?activeDrawer.value==='right':ui.outlineDetailOpen))
 const selected=computed(()=>liveNodes.value.some(n=>n.id===work.selOlnodeId))
 const panelWidth=side=>narrow.value?Math.min(Math.max(side==='left'?260:320,ui[side==='left'?'outlineLeftWidth':'outlineRightWidth']),Math.max(0,width.value-32)):layout.value[side]
 let returnFocus=null
 function open(side) {
   if (side === 'right' && !hasDetails.value) return
+  focused.value=false
   if (narrow.value) {
     if (!activeDrawer.value) returnFocus = document.activeElement
     activeDrawer.value = side
@@ -34,14 +40,14 @@ function close(side) {
   }
   const returnToRail = side === 'left' && root.value?.querySelector('.ow-left')?.contains(document.activeElement)
   void ui.setPref(side === 'left' ? 'outlineSideOpen' : 'outlineDetailOpen', false)
-  if (returnToRail) nextTick(() => root.value?.querySelector('.ow-left-rail')?.focus({ preventScroll: true }))
+  if (returnToRail) nextTick(() => root.value?.querySelector('.ow-left-rail,.or-structure')?.focus({ preventScroll: true }))
 }
 async function openLeftFromRail() {
   open('left')
   await nextTick()
   root.value?.querySelector('.ow-left .ol-side-toggle')?.focus({ preventScroll: true })
 }
-provide(OUTLINE_LAYOUT_KEY,{detailTarget,narrow,open,close,actions,toggle:side=>(side==='left'?leftVisible.value:rightVisible.value)?close(side):open(side)})
+provide(OUTLINE_LAYOUT_KEY,{focused,preview,leftVisible,rightVisible,activeDrawer,detailTarget,narrow,open,close,actions,toggle:side=>(side==='left'?leftVisible.value:rightVisible.value)?close(side):open(side)})
 function reset(side){ui.setPref(side==='left'?'outlineLeftWidth':'outlineRightWidth',side==='left'?220:318)}
 function keyboard(side,e){
   if(!['ArrowLeft','ArrowRight','Home'].includes(e.key))return
@@ -88,7 +94,10 @@ function escape(e){
 }
 watch(activeDrawer,async(side,previous)=>{await nextTick();if(side)drawerControls()[0]?.focus();else if(previous&&returnFocus?.isConnected&&returnFocus.getClientRects().length)returnFocus.focus()})
 watch(narrow,()=>{cleanupDrag?.(true);activeDrawer.value=null})
-watch(() => work.outlineView, () => { activeDrawer.value = null })
+watch(() => [work.outlineView, work.work?.id, work.tab], () => {
+  activeDrawer.value = null
+  focused.value = false
+})
 watch(hasDetails, (available) => {
   if (!available && activeDrawer.value === 'right') activeDrawer.value = null
 })
@@ -117,6 +126,7 @@ onActivated(() => {
   bindWorkspaceListeners()
 })
 onDeactivated(() => {
+  focused.value=false
   cleanupDrag?.(true)
   unbindWorkspaceListeners()
 })
@@ -128,18 +138,18 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="ow-workspace" :class="{'is-narrow':narrow}" :data-layout="narrow?'drawer':'docked'">
-    <div v-if="narrow" class="ow-mobile-controls"><button type="button" @click="open('left')"><OIcon name="rows" :size="14"/> 故事结构</button><span>{{work.work?.title}}</span><button v-if="hasDetails" type="button" @click="open('right')">详情 <OIcon name="caret-left" :size="12"/></button></div>
+  <div ref="root" class="ow-workspace" :class="{'is-narrow':narrow,'ow-reading':reading,'ow-focused':focused}" :data-layout="narrow?'drawer':'docked'">
+    <div v-if="narrow&&!reading" class="ow-mobile-controls"><button type="button" @click="open('left')"><OIcon name="rows" :size="14"/> 故事结构</button><span>{{work.work?.title}}</span><button v-if="hasDetails" type="button" @click="open('right')">详情 <OIcon name="caret-left" :size="12"/></button></div>
     <button v-if="narrow&&activeDrawer" class="ow-scrim" type="button" aria-label="关闭侧栏" @click="activeDrawer=null"></button>
     <aside v-show="leftVisible" class="ow-left" :style="{width:panelWidth('left')+'px'}" :role="narrow?'dialog':undefined" :aria-modal="narrow?'true':undefined" aria-label="故事结构"><OutlineSidebar/></aside>
     <div v-if="!narrow&&leftVisible" class="ow-resizer ow-left-resizer" role="separator" tabindex="0" aria-label="调整故事结构宽度" aria-orientation="vertical" :aria-valuenow="layout.left" aria-valuemin="180" aria-valuemax="420" title="拖动调宽，双击复位" @pointerdown="startResize('left',$event)" @dblclick.prevent="reset('left')" @keydown="keyboard('left',$event)"></div>
-    <button v-if="!narrow&&!leftVisible" class="ow-rail ow-left-rail" type="button" aria-label="展开故事结构" title="展开故事结构" aria-expanded="false" @click="openLeftFromRail"><OIcon name="rows" :size="17"/><span>故事结构</span><small>{{liveNodes.length}}</small><OIcon name="caret-right" :size="12"/></button>
+    <button v-if="!reading&&!narrow&&!leftVisible" class="ow-rail ow-left-rail" type="button" aria-label="展开故事结构" title="展开故事结构" aria-expanded="false" @click="openLeftFromRail"><OIcon name="rows" :size="17"/><span>故事结构</span><small>{{liveNodes.length}}</small><OIcon name="caret-right" :size="12"/></button>
     <section class="ow-main"><slot/></section>
     <div v-if="!narrow&&rightVisible" class="ow-resizer ow-right-resizer" role="separator" tabindex="0" aria-label="调整详情宽度" aria-orientation="vertical" :aria-valuenow="layout.right" aria-valuemin="260" aria-valuemax="480" title="拖动调宽，双击复位" @pointerdown="startResize('right',$event)" @dblclick.prevent="reset('right')" @keydown="keyboard('right',$event)"></div>
     <aside v-show="rightVisible" class="ow-right" :style="{width:panelWidth('right')+'px'}" :role="narrow?'dialog':undefined" :aria-modal="narrow?'true':undefined" aria-label="节点详情">
       <div v-if="!selected" class="ow-detail-empty"><header>节点详情<button type="button" aria-label="收起详情" @click="close('right')"><OIcon name="close" :size="14"/></button></header><div><OIcon name="diamond" :size="28"/><h2>让情节逐渐清晰</h2><p>选择一个事件、便签或容器，<br>在这里编辑内容与故事关系。</p></div></div>
       <div ref="detailTarget" class="ow-detail-target"></div>
     </aside>
-    <button v-if="!narrow&&hasDetails&&!rightVisible" class="ow-rail ow-right-rail" type="button" aria-label="展开详情" @click="open('right')"><OIcon name="edit" :size="17"/><span>详情</span><OIcon name="caret-left" :size="12"/></button>
+    <button v-if="!reading&&!narrow&&hasDetails&&!rightVisible" class="ow-rail ow-right-rail" type="button" aria-label="展开详情" @click="open('right')"><OIcon name="edit" :size="17"/><span>详情</span><OIcon name="caret-left" :size="12"/></button>
   </div>
 </template>

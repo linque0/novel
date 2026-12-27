@@ -1,6 +1,8 @@
 /* 分层大纲画布的纯逻辑：层级路径、当前层、迷你卡递归布局、关系投影、统计与排版。
  * 零 Vue / 零 DOM，供 OutlineCanvas.vue 与 node 自测共用。 */
 
+import { displayOffsets } from './outline-display.js'
+
 export const SCOPE_METRICS = {
   cardW: 460,
   singleColW: 320,
@@ -24,6 +26,11 @@ export const SCOPE_METRICS = {
 }
 
 const M = SCOPE_METRICS
+const readingMetrics = Object.freeze({
+  ...M, cardW: 252, cardMinW: 206, collapsedH: 144,
+  headH: 92, progressH: 0, footH: 34, emptyOpenH: 164
+})
+export const scopeMetrics = (reading = false) => reading ? readingMetrics : M
 
 export function isContainer(n) {
   return n?.kind === 'container'
@@ -175,6 +182,7 @@ function miniContainerOpenHeight(nodes, node, expanded, width = cardWidth(node))
  * 返回 { items, height }，items[*].rect 为绝对世界坐标。
  */
 export function layoutMiniChildren(nodes, parent, parentRect, expanded, opts = {}) {
+  const M = scopeMetrics(opts.reading)
   const topOffset = opts.topOffset ?? M.headH + M.progressH + M.padY
   const pad = opts.pad ?? M.miniPad
   const bottomPad = opts.bottomPad ?? M.padY
@@ -230,7 +238,8 @@ export function layoutMiniChildren(nodes, parent, parentRect, expanded, opts = {
   return { items, height: Math.max(0, y - startY - M.miniGap + bottomPad - M.padY) }
 }
 
-export function shouldShowContainerContent(nodes, node, width, height, expanded = new Set()) {
+export function shouldShowContainerContent(nodes, node, width, height, expanded = new Set(), reading = false) {
+  const M = scopeMetrics(reading)
   if (!isContainer(node)) return false
   const kids = childrenOf(nodes, node.id)
   if (!kids.length) return false
@@ -246,9 +255,12 @@ export function shouldShowContainerContent(nodes, node, width, height, expanded 
   return availH >= Math.ceil(grid.height * 0.5)
 }
 
-export function containerCardSize(nodes, node, expanded, width) {
+export function containerCardSize(nodes, node, expanded, width, reading = false) {
+  const M = scopeMetrics(reading)
   const open = isContainer(node) && expanded.has(node.id)
-  const w = width ?? adaptiveContainerWidth(nodes, node, expanded)
+  const w = width ?? (reading && !open
+    ? Math.max(M.cardMinW, Number(node.collapsedW || node.w) || M.cardW)
+    : adaptiveContainerWidth(nodes, node, expanded))
   const kids = open ? childrenOf(nodes, node.id) : []
   /* 无手动高度时按内容自动贴合；空容器采用紧凑空态高度，不再硬留大片空白。 */
   let autoH = M.collapsedH
@@ -266,12 +278,14 @@ export function containerCardSize(nodes, node, expanded, width) {
     }
   }
   const minH = open ? (kids.length ? M.containerMinH : M.emptyOpenH) : M.collapsedH
-  const manualH = Number(node.h) > 0 ? Math.max(minH, Number(node.h)) : null
+  const savedH = reading && !open ? node.collapsedH || node.h : node.h
+  const manualH = Number(savedH) > 0 ? Math.max(minH, Number(savedH)) : null
   return { w, h: manualH ?? autoH }
 }
 
 /** 旧作品容器间距可能只有 320px：折叠态或显式宽度按既有逻辑；展开态未锁宽时按内容自适应。 */
-function layerWidths(nodes, layer, expanded) {
+function layerWidths(nodes, layer, expanded, reading) {
+  const M = scopeMetrics(reading)
   const out = new Map()
   const containers = layer.filter(isContainer).sort((a, b) => (Number(a.canvasX) || 0) - (Number(b.canvasX) || 0))
   for (let i = 0; i < containers.length; i++) {
@@ -280,11 +294,13 @@ function layerWidths(nodes, layer, expanded) {
       out.set(n.id, adaptiveContainerWidth(nodes, n, expanded))
       continue
     }
-    const base = Number(n.w) ? cardWidth(n) : M.cardW
+    const base = reading
+      ? Math.max(M.cardMinW, Number(!expanded.has(n.id) && n.collapsedW) || Number(n.w) || M.cardW)
+      : Number(n.w) ? cardWidth(n) : M.cardW
     const next = containers[i + 1]
     const avail = next ? (Number(next.canvasX) || 0) - (Number(n.canvasX) || 0) - 20 : Infinity
     /* 用户手动调宽后不再被邻居压缩；旧作品没有 manualW，继续自适应收窄避免重叠。 */
-    out.set(n.id, n.manualW
+    out.set(n.id, n.manualW || (reading && n.collapsedW)
       ? base
       : (Number.isFinite(avail) ? Math.max(M.cardMinW, Math.min(base, avail)) : base))
   }
@@ -297,7 +313,8 @@ function layerWidths(nodes, layer, expanded) {
 export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
   const layer = layerNodes(nodes, scopeId)
   const sizes = new Map()
-  const widths = layerWidths(nodes, layer, expanded)
+  const M = scopeMetrics(opts.reading)
+  const widths = layerWidths(nodes, layer, expanded, opts.reading)
   const mini = { items: [], byId: new Map() }
   for (const n of layer) {
     const drag = opts.sizeOf?.(n)
@@ -308,16 +325,26 @@ export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
           h: Math.max(M.collapsedH, Number(drag.h) || M.collapsedH)
         })
       } else {
-        sizes.set(n.id, containerCardSize(nodes, n, expanded, widths.get(n.id)))
+        sizes.set(n.id, containerCardSize(nodes, n, expanded, widths.get(n.id), opts.reading))
       }
     } else {
       sizes.set(n.id, null)
     }
+  }
+  const origin = n => opts.posOf?.(n) || { x:Number(n.canvasX)||0, y:Number(n.canvasY)||0 }
+  const offsets = opts.frozenOffsets || (opts.reading && expanded.size ? displayOffsets(layer.map(n => {
+    const size = sizes.get(n.id) || opts.leafSize?.(n) || {w:n.w||188,h:n.h||116}
+    const base = isContainer(n) ? containerCardSize(nodes,n,new Set(),undefined,true) : size
+    return {id:n.id,pin:n.pin,...origin(n),...size,baseW:base.w,baseH:base.h}
+  }),expanded) : new Map())
+  for (const n of layer) {
     if (!isContainer(n) || !expanded.has(n.id)) continue
     const card = sizes.get(n.id)
     /* 拖动中的临时坐标优先：容器本体与内部迷你卡必须使用同一实时位置。 */
-    const pos = opts.posOf?.(n) || { x: Number(n.canvasX) || 0, y: Number(n.canvasY) || 0 }
+    const raw = origin(n), d = offsets.get(n.id)
+    const pos = d ? {x:raw.x+d.dx, y:raw.y+d.dy} : raw
     const grid = layoutMiniChildren(nodes, n, { ...pos, ...card }, expanded, {
+      reading: opts.reading,
       topOffset: M.headH + M.progressH + M.padY,
       pad: M.miniPad,
       bottomPad: M.padY,
@@ -327,7 +354,7 @@ export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
     for (const item of grid.items) mini.byId.set(item.node.id, item)
   }
   const visibleIds = new Set([...layer.map((n) => n.id), ...mini.items.map((i) => i.node.id)])
-  return { scopeId, layer, sizes, mini, visibleIds }
+  return { scopeId, layer, sizes, mini, visibleIds, offsets }
 }
 
 function rangeArrow(a) {
@@ -499,4 +526,63 @@ export function packLayer(nodes, scopeId, sizeOf, opts = {}) {
     rowH = Math.max(rowH, s.h)
   }
   return { positions: out, width: Math.max(0, x - startX - gapX), height: Math.max(0, y + rowH - startY) }
+}
+
+// 只有覆盖全部直属情节的一条有向因果链，才可以写成线性的摘要。
+function causalChain(kids) {
+  const story = kids.filter(n => n.kind === 'event' || isContainer(n))
+  if (story.length < 2 || story.length > 5) return ''
+  const byId = new Map(story.map(n=>[n.id,n]))
+  const next = new Map(), incoming = new Set()
+  for (const n of story) {
+    for (const edge of n.rels || []) {
+      if (edge._out?.length || edge.fromJunction || edge.toJunction) return ''
+      if (edge.kind !== '因果' || !byId.has(edge.toId)) continue
+      if (edge.arrows && edge.arrows !== '->' ||
+          next.has(n.id) || incoming.has(edge.toId)) return ''
+      next.set(n.id,edge.toId)
+      incoming.add(edge.toId)
+    }
+  }
+  const starts = story.filter(n=>!incoming.has(n.id))
+  if (starts.length !== 1) return ''
+  const chain = []
+  for (let n = starts[0]; n && chain.length < story.length; n = byId.get(next.get(n.id))) {
+    if (!n.title?.trim()) return ''
+    chain.push(n.title.trim())
+  }
+  return chain.length === story.length ? chain.join(' → ') : ''
+}
+
+// 摘要按父级建索引。各个容器复用子树统计，避免每个容器都递归扫描全书。
+export function containerDigests(nodes) {
+  const children = new Map(), counts = new Map(), digests = new Map()
+  for (const node of nodes) {
+    if (!node.parentId) continue
+    if (!children.has(node.parentId)) children.set(node.parentId, [])
+    children.get(node.parentId).push(node)
+  }
+  function visit(node) {
+    if (counts.has(node.id)) return counts.get(node.id)
+    const total = { events:0, blocks:0, items:0 }
+    counts.set(node.id, null)
+    const kids = children.get(node.id) || []
+    kids.sort((a,b) => (a.sortOrder || 0) - (b.sortOrder || 0))
+    for (const child of kids) {
+      const nested = isContainer(child) ? visit(child) : null
+      total.events += (child.kind === 'event' ? 1 : 0) + (nested?.events || 0)
+      total.blocks += (isContainer(child) ? 1 : 0) + (nested?.blocks || 0)
+      total.items += 1 + (nested?.items || 0)
+    }
+    counts.set(node.id, total)
+    const { events, blocks, items } = total
+    const label = events ? events+' 个事件' : kids.length ? kids.length+' 个模块' : '空容器'
+    const detail = ['直属 '+kids.length+' 个模块','含嵌套共 '+items+' 个模块',events+' 个事件',blocks+' 个子容器'].join(' · ')
+    const summary = node.text?.split('\n').find(s=>s.trim())?.trim() || causalChain(kids) ||
+      kids.map(k=>k.title?.trim()).filter(Boolean).slice(0,3).join('、') || (kids.length?'查看内部情节':'进入后添加情节')
+    digests.set(node.id, {label, detail, summary})
+    return total
+  }
+  for (const node of nodes) if (isContainer(node)) visit(node)
+  return digests
 }

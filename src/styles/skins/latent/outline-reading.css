@@ -1,0 +1,399 @@
+/* 幻流大纲增强布局。只在画布工作区内覆盖旧稿，不改纸张、编辑器和全局导航偏好。 */
+#app .ow-workspace.ow-reading {
+  padding: 6px 16px 12px;
+}
+#app .ow-workspace.ow-focused {
+  padding: 0;
+}
+#app .ow-focused .ow-main {
+  border-radius: 0;
+  border: none;
+}
+#app .workbench-shell.outline-strict:has(.ow-focused) > .app-topbar-shell {
+  display: none;
+}
+#app .ow-focused .draft-cross-lanes {
+  display: none;
+}
+#app .oc-reading {
+  --or-ink: var(--canvas-control-ink, #faf6fa);
+  --or-surface: rgb(30 26 38 / 0.93);
+  --or-edge: rgb(232 218 242 / 0.2);
+  --or-hover: rgb(240 223 255 / 0.11);
+  --or-dim: color-mix(in srgb, var(--or-ink) 78%, transparent);
+  min-height: 0;
+  isolation: isolate;
+}
+#app .oc-reading .draft-canvas-head {
+  display: flex;
+  flex: 0 0 var(--or-top);
+  width: 100%;
+  min-height: 0;
+  height: var(--or-top);
+  align-items: center;
+  flex-wrap: nowrap;
+  justify-content: start;
+  gap: 5px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--or-edge);
+  color: var(--or-ink);
+}
+#app .oc-reading .oc-canvas {
+  margin: 0 0 var(--or-bottom);
+  min-height: 0;
+}
+#app .oc-reading .or-path {
+  display: flex;
+  gap: 9px;
+  min-width: 0;
+  align-items: center;
+  overflow: hidden;
+  white-space: nowrap;
+}
+#app .oc-reading .or-path strong {
+  font:
+    600 20px/1.45 'Noto Serif SC',
+    'Songti SC',
+    serif;
+  max-width: min(16em, 36%);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  margin-left: 4px;
+}
+#app .oc-reading .or-path .icon {
+  flex: none;
+  opacity: 0.7;
+}
+#app .oc-reading .or-path button {
+  padding: 4px 0;
+  background: none;
+  border: none;
+  display: block;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--or-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+#app .oc-reading .or-path button[aria-current],
+#app .oc-reading .or-path button:hover {
+  color: var(--or-ink);
+}
+#app .oc-reading .or-spacer {
+  flex: 1 0 0;
+}
+#app .oc-reading :is(.or-action, .or-exit, .oc-dock-row button) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  color: inherit;
+  border: none;
+  border-radius: 8px;
+  padding: 0;
+  cursor: pointer;
+  flex: none;
+  font:
+    13px/1.2 'Microsoft YaHei UI',
+    sans-serif;
+  white-space: nowrap;
+}
+#app .oc-reading .or-action {
+  width: 32px;
+  height: 32px;
+}
+#app .oc-reading .or-action.draft-scope-switch-btn {
+  width: 20px;
+}
+#app .oc-reading .or-action.draft-scope-switch-btn svg {
+  transform: rotate(90deg);
+}
+#app .oc-reading .or-action.or-text {
+  width: auto;
+  padding-inline: 10px;
+  border: 1px solid var(--or-edge);
+  background: rgb(255 255 255 / 0.045);
+}
+#app .oc-reading .or-mirror {
+  transform: scaleX(-1);
+}
+#app .oc-reading :is(.or-action, .or-exit, .oc-dock-row button):not(:disabled):hover {
+  background: var(--or-hover);
+}
+#app .oc-reading :is(.or-action, .oc-dock-row button):disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+#app .oc-reading :is(.or-action, .or-exit, .oc-dock-row button, .or-path button):focus-visible {
+  outline: 2px solid #ffdda8;
+  outline-offset: -2px;
+}
+#app .oc-reading :is(.or-sep, .oc-dock-row i) {
+  display: block;
+  flex: none;
+  width: 1px;
+  height: 17px;
+  background: var(--or-edge);
+  margin: 0 4px;
+}
+#app .oc-reading .or-exit {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  height: 34px;
+  padding: 0 12px;
+  z-index: 22;
+  background: var(--or-surface);
+  border: 1px solid var(--or-edge);
+  color: #fcf7ff;
+}
+#app .oc-reading .or-exit:not(:disabled):hover {
+  background: #49404e;
+}
+#app .oc-reading .oc-dock-row {
+  position: absolute;
+  inset: auto 0 0;
+  height: var(--or-bottom);
+  z-index: 12;
+  pointer-events: none;
+  color: #faf5fa;
+}
+#app .oc-dock-row :is(.oc-dock, .oc-dock-zoom) {
+  pointer-events: auto;
+  display: flex;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 1px solid var(--or-edge);
+  border-radius: 16px;
+  background: var(--or-surface);
+  box-shadow: 0 3px 14px #17122222;
+  overflow-x: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+#app .oc-dock-row .oc-dock button {
+  flex-direction: column;
+  gap: 4px;
+  height: 48px;
+  width: 52px;
+  font-size: 12px;
+  border-radius: 11px;
+}
+#app .oc-dock-row.is-compact .oc-dock button {
+  width: 42px;
+  height: 42px;
+  gap: 3px;
+  font-size: 11px;
+}
+#app .oc-dock-row .oc-dock button[aria-pressed='true'],
+#app .oc-dock-row .oc-dock button[aria-pressed='true']:hover {
+  background: #f7f4f6;
+  color: #302832;
+}
+#app .oc-dock-row .oc-dock-zoom {
+  right: 10px;
+  border-radius: 12px;
+  justify-content: space-between;
+  gap: 0;
+}
+#app .oc-dock-row .oc-dock-zoom button {
+  min-width: 24px;
+  height: 30px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+#app .oc-dock-row .oc-dock-zoom button:first-child {
+  font-size: 18px;
+}
+#app .oc-dock-row .oc-dock-zoom button:nth-child(2) {
+  min-width: 43px;
+}
+#app .oc-dock-row .oc-dock-legend {
+  position: absolute;
+  top: 50%;
+  left: 16px;
+  transform: translateY(-50%);
+  display: flex;
+  gap: 14px;
+  color: var(--or-dim);
+  font-size: 11px;
+}
+#app .oc-dock-legend span::before {
+  content: '';
+  display: inline-block;
+  width: 19px;
+  vertical-align: middle;
+  margin-right: 6px;
+  border-top: 2px solid #e3c6a1;
+}
+#app .oc-dock-legend span + span::before {
+  border-color: #9cd6c8;
+  border-top-style: dashed;
+}
+@container (max-width: 580px) {
+  #app .oc-reading .draft-canvas-head {
+    gap: 1px;
+    padding-inline: 5px;
+  }
+  #app .oc-reading .or-action {
+    width: 27px;
+  }
+  #app .oc-reading .or-path {
+    gap: 3px;
+  }
+  #app .oc-reading .or-path strong {
+    font-size: 16px;
+  }
+  #app .oc-reading .or-path button {
+    font-size: 12px;
+  }
+  #app .oc-reading .or-path:has(button + svg) strong,
+  #app .oc-reading .or-path:has(button + svg) strong + svg {
+    display: none;
+  }
+}
+#app .oc-reading .oc-node.oc-container {
+  border: 1px solid color-mix(in srgb, var(--bc) 58%, #f2ca8e);
+  background: color-mix(in srgb, var(--bc) 12%, #342c39);
+  border-radius: 13px;
+  color: #fff9f5;
+  box-shadow:
+    0 -4px 0 -2px #695645,
+    0 -8px 0 -4px #4d4043,
+    0 5px 14px #140f1a24;
+}
+#app .oc-reading .oc-container .oc-cmeta {
+  display: flex;
+  height: 27px;
+  min-height: 27px;
+  gap: 7px;
+  padding: 7px 82px 0 14px;
+  font-size: 11px;
+}
+#app .oc-reading .oc-container .oc-container-kind {
+  color: #f2cf98;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+#app .oc-reading .oc-container .oc-inline-toggle {
+  top: 6px;
+  right: 10px;
+  padding: 2px 7px;
+  color: #f2cf98;
+}
+#app .oc-reading .oc-container .oc-chead {
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  height: 29px;
+  min-height: 29px;
+  gap: 8px;
+}
+#app .oc-reading .oc-container .oc-ctitle {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 18px;
+  line-height: 26px;
+  color: #fff8ee;
+}
+#app .oc-reading .or-count {
+  font-size: 11px;
+  color: #ecc895;
+  white-space: nowrap;
+  flex: none;
+  cursor: help;
+}
+#app .oc-reading .oc-container .oc-csummary {
+  font:
+    13px/18px 'Microsoft YaHei UI',
+    sans-serif;
+  padding: 0 14px;
+  height: 36px;
+  margin: 0;
+  color: #e8dfe4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+#app .oc-reading .oc-container .oc-cfoot {
+  height: 34px;
+  padding: 0 11px;
+}
+#app .oc-reading .oc-container .oc-cfoot button {
+  color: #f3dfca;
+}
+#app .oc-reading .or-preview {
+  position: absolute;
+  inset: 0;
+  z-index: 36;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: var(--or-bottom);
+  background: #160d1c12;
+}
+#app .or-preview [role='dialog'] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--or-surface);
+  color: #faf6fb;
+  border: 1px solid var(--or-edge);
+  padding: 6px 9px 6px 15px;
+  border-radius: 14px;
+  box-shadow: 0 8px 26px #160b2230;
+  font-size: 13px;
+}
+#app .or-preview button {
+  border: 0;
+  border-radius: 9px;
+  cursor: pointer;
+  padding: 7px 12px;
+  color: inherit;
+  background: var(--or-hover);
+}
+#app .or-preview button.apply {
+  background: #f8f5fa;
+  color: #2a2531;
+}
+
+#app .oc-reading .or-marquee {
+  position: absolute;
+  z-index: 18;
+  pointer-events: none;
+  border: 1px solid #ffdfac;
+  background: #ffdfac1a;
+  border-radius: 7px;
+}
+#app .oc-reading .or-legacy-text {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  max-width: min(420px, 80%);
+  max-height: 60%;
+  overflow: auto;
+  z-index: 10;
+  background: var(--or-surface);
+  padding: 10px 12px;
+  color: #fff;
+  border-radius: 12px;
+  user-select: text;
+  white-space: pre-wrap;
+}
+#app .or-legacy-text summary {
+  cursor: pointer;
+}

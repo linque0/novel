@@ -21,7 +21,8 @@ import {
 import { CanvasRouteCache } from './canvas-route-cache.js'
 import { flattenRelations } from './canvas-relations.js'
 import {
-  SCOPE_METRICS,
+  scopeMetrics,
+  containerDigests,
   buildLayerLayout,
   containerCardSize,
   descendantsOf,
@@ -53,7 +54,11 @@ import OutlineNodeDrawer from './OutlineNodeDrawer.vue'
 import OutlineNodeDetail from './OutlineNodeDetail.vue'
 import Glyph from './OutlineGlyph.vue'
 
-import { OUTLINE_LAYOUT_KEY } from './outline-layout.js'
+import { OUTLINE_LAYOUT_KEY, outlineToolbarLayout, resizedCamera, focusShortcut } from './outline-layout.js'
+import { planTidy, settleDrag, marqueeSelection } from './outline-display.js'
+import { capabilities } from './outline-rollout.js'
+import OutlineDock from './OutlineDock.vue'
+import '../../../../styles/skins/latent/outline-reading.css'
 const outlineWorkspace=inject(OUTLINE_LAYOUT_KEY,null)
 const edgeColor=rel=>outlineWorkspace&&!rel.color?(rel.kind==='伏笔'?'#a2d8cd':'#d4d2e0'):modelEdgeColor(rel)
 const detailTarget=computed(()=>outlineWorkspace?.detailTarget.value || null)
@@ -63,6 +68,65 @@ const ui = useUiStore()
 /* 引力书舱用设计稿的放大卡片档位；原版沿用「详细 / 紧凑」原口径 */
 const cardDensity = computed(() => work.canvasPrefs.density === 'compact' ? 'compact' : outlineWorkspace ? 'draft' : 'paper')
 const canvasEl = ref(null)
+const reading = computed(() => !!outlineWorkspace && (outlineWorkspace.preview?.value ?? capabilities.reading))
+const metrics = computed(() => scopeMetrics(reading.value))
+const focused = computed(() => reading.value && outlineWorkspace.focused.value)
+const toolbarRoot = ref(null)
+const toolSize = reactive({width: 800, height: 680})
+const toolbar = computed(() => outlineToolbarLayout({...toolSize, focus: focused.value, capabilities}))
+const historyDisabled = computed(() => !work.work || work.aiApplying || !!outlineWorkspace?.activeDrawer.value ||
+  !!editText.value || wrapOpen.value || !!connecting.value || !!edgeEdit.value)
+const focusButton = ref(null)
+const exitButton = ref(null)
+let focusOrigin = null
+let toolObserver
+function toggleFocus() {
+  if (!reading.value || outlineWorkspace.activeDrawer.value || cancelGesture) return
+  if (!focused.value) focusOrigin = document.activeElement
+  outlineWorkspace.focused.value = !focused.value
+}
+function viewportSize() {
+  return {w:canvasEl.value?.clientWidth || 0,h:canvasEl.value?.clientHeight || 0}
+}
+watch(focused, async (focus) => {
+  const size = viewportSize()
+  const id = work.work?.id
+  const scope = scopeId.value
+  await nextTick()
+  if (id !== work.work?.id || scope !== scopeId.value || !canvasEl.value || !canvasActiveBound) return
+  const camera = resizedCamera({tx:tx.value, ty:ty.value, zoom:zoom.value},size,viewportSize())
+  tx.value = camera.tx
+  ty.value = camera.ty
+  const origin = focusOrigin?.isConnected && focusOrigin !== document.body ? focusOrigin : focusButton.value
+  ;(focus ? exitButton.value : origin)?.focus({preventScroll:true})
+  if (!focus) focusOrigin = null
+}, {flush:'sync'})
+function selectTool(kind) {
+  if (kind === 'multi') return toggleMulti()
+  if (kind !== 'select') return startPlacement(kind)
+  placement.cancel()
+  if (viewMulti.value) toggleMulti()
+}
+const moreActions = computed(() => [
+  ...(toolbar.value.compact ? [
+    {label:'整理', key:'tidy', disabled:scopeEmpty.value},
+    {label:'收起总览', key:'overview', disabled:bookEmpty.value}
+  ] : []),
+  {label:'搜索全部层级',key:'search'},
+  {label:'画布设置',key:'settings'},
+  {label:'文本大纲',key:'text'}
+])
+function runMoreAction(key) {
+  if (key === 'tidy') tidyAll()
+  if (key === 'overview') overview()
+  if (key === 'settings') updateSettings(true)
+  if (key === 'text') work.outlineView='text'
+  if (key === 'search') {
+    searchOpen.value=true
+    nextTick(()=>searchEl.value?.focus())
+  }
+}
+const trailButtons = computed(() => scopeCrumbsList.value.filter(c=>c.id).slice(toolbar.value.compact ? -1 : -2))
 const { zoom, tx, ty, innerStyle, onWheel, onPanStart, centerOn } = usePanZoom(canvasEl)
 const dotsVisible = computed(() => work.canvasPrefs.showDots !== false)
 const dotGridStyle = computed(() => {
@@ -203,7 +267,27 @@ const live = computed(() => work.liveOlnodes())
 const bookEmpty = computed(() => !live.value.length)
 const nodeIndex = computed(() => new Map(live.value.map(n=>[n.id,n])))
 const nodeById = (id) => nodeIndex.value.get(id)
-const posOf = (n) => dragPos.get(n.id) || (n.canvasX != null ? { x: n.canvasX, y: n.canvasY } : null)
+const tidyPreview = ref(null)
+const frozenOffsets = ref(null)
+// 对缺坐标的旧节点留一份稳定的显示位置。整理预览及其他卡片移动不触发全书重排。
+const initialPositions = ref(new Map())
+let positionOwner
+watch(() => [work.work?.id, reading.value, live.value.filter(n=>n.canvasX == null).map(n=>n.id)], ([owner, enabled, missing])=>{
+  const cached = owner === positionOwner ? initialPositions.value : new Map()
+  positionOwner = owner
+  if (!enabled || !missing.length) { initialPositions.value = new Map(); return }
+  const auto = missing.some(id=>!cached.has(id)) ? relayoutAll({nodes:live.value,density:cardDensity.value,force:false}) : null
+  initialPositions.value = new Map(missing.map(id=>[id,cached.get(id) || auto?.get(id)]))
+},{immediate:true})
+function rawPosition(n) {
+  return dragPos.get(n.id) || tidyPreview.value?.positions.get(n.id) ||
+    (n.canvasX != null ? {x:n.canvasX, y:n.canvasY ?? 0} : initialPositions.value?.get(n.id) || null)
+}
+function posOf(n) {
+  const raw = rawPosition(n)
+  const d = reading.value && layerLayout.value.offsets.get(n.id)
+  return raw && d ? {x:raw.x + d.dx, y:raw.y + d.dy} : raw
+}
 const sizeOf = (n) => dragSize.get(n.id) || effSize(n, cardDensity.value)
 const kidsOf = (n) => live.value.filter((k) => k.parentId === n.id)
 
@@ -224,8 +308,11 @@ const effectiveExpandedSet = computed(() => {
   return next
 })
 const layerLayout = computed(() => buildLayerLayout(live.value, scopeId.value, effectiveExpandedSet.value, {
+  reading:reading.value,
   sizeOf: (n) => dragSize.get(n.id),
-  posOf: (n) => posOf(n)
+  frozenOffsets: frozenOffsets.value,
+  leafSize: sizeOf,
+  posOf: rawPosition
 }))
 const visNodes = computed(() => layerLayout.value.layer)
 const miniItems = computed(() => layerLayout.value.mini.items)
@@ -249,7 +336,7 @@ function rectOf(n) {
   const p = posOf(n)
   if (!p) return null
   const size = n.kind === 'container'
-    ? (containerSizes.value.get(n.id) || dragSize.get(n.id) || containerCardSize(live.value, n, effectiveExpandedSet.value))
+    ? (containerSizes.value.get(n.id) || dragSize.get(n.id) || containerCardSize(live.value, n, effectiveExpandedSet.value, undefined, reading.value))
     : sizeOf(n)
   return { ...p, ...size }
 }
@@ -695,7 +782,9 @@ function showCardChrome(n) {
   if (cardDensity.value === 'roomy' || cardDensity.value === 'paper') return (rectOf(n)?.h || 0) >= 92
   return (rectOf(n)?.h || 0) >= 92
 }
+const digests = computed(() => reading.value ? containerDigests(live.value) : new Map())
 function containerSummary(n) {
+  if (reading.value) return digests.value.get(n.id)?.summary || ''
   const first = String(n.text || '').split('\n').find((x) => x.trim())
   if (first) return first.trim()
   const s = nodeStats(live.value, n.id)
@@ -717,14 +806,14 @@ const miniGroups = computed(() => {
       const cardNode = nodeById(clipId)
       const card = cardNode ? rectOf(cardNode) : null
       if (!card) continue
-      const top = SCOPE_METRICS.headH + SCOPE_METRICS.progressH + SCOPE_METRICS.padY
-      const bottom = SCOPE_METRICS.footH + SCOPE_METRICS.padY
+      const top = metrics.value.headH + metrics.value.progressH + metrics.value.padY
+      const bottom = metrics.value.footH + metrics.value.padY
       groups.set(clipId, {
         id: clipId,
         rect: {
-          x: card.x + SCOPE_METRICS.miniPad,
+          x: card.x + metrics.value.miniPad,
           y: card.y + top,
-          w: Math.max(80, card.w - SCOPE_METRICS.miniPad * 2),
+          w: Math.max(80, card.w - metrics.value.miniPad * 2),
           h: Math.max(0, card.h - top - bottom)
         },
         items: []
@@ -801,12 +890,12 @@ const renderMiniGroups = computed(() => {
     const card = cardNode ? rectOf(cardNode) : null
     let rect = entry.group.rect
     if (card) {
-      const top = SCOPE_METRICS.headH + SCOPE_METRICS.progressH + SCOPE_METRICS.padY
-      const bottom = SCOPE_METRICS.footH + SCOPE_METRICS.padY
+      const top = metrics.value.headH + metrics.value.progressH + metrics.value.padY
+      const bottom = metrics.value.footH + metrics.value.padY
       rect = {
-        x: card.x + SCOPE_METRICS.miniPad,
+        x: card.x + metrics.value.miniPad,
         y: card.y + top,
-        w: Math.max(80, card.w - SCOPE_METRICS.miniPad * 2),
+        w: Math.max(80, card.w - metrics.value.miniPad * 2),
         h: Math.max(0, card.h - top - bottom)
       }
     }
@@ -1155,10 +1244,44 @@ function fitLayer(readable = false) {
 function fitView() {
   fitLayer(false)
 }
+function cancelTidy() {
+  const preview = tidyPreview.value
+  tidyPreview.value = null
+  if (preview && preview.workId === work.work?.id && preview.scope === scopeId.value) {
+    tx.value = preview.tx
+    ty.value = preview.ty
+    zoom.value = preview.zoom
+  }
+}
+function commitTidy() {
+  const preview = tidyPreview.value
+  if (!preview || work.aiApplying || preview.scope !== scopeId.value || preview.workId !== work.work?.id) return cancelTidy()
+  if (preview.before !== tidySignature()) {
+    cancelTidy()
+    return window.$msg?.warning('大纲已变化，请重新预览整理')
+  }
+  tidyPreview.value = null
+  work.olnodePushUndo(true)
+  applyPositions(preview.positions)
+}
+function tidySignature() {
+  return JSON.stringify(visNodes.value.map(n => [n.id,n.parentId,n.pin,n.canvasX,n.canvasY,n.w,n.h,n.sortOrder]))
+}
 function tidyAll() {
+  if (tidyPreview.value || work.aiApplying || cancelGesture) return
   const width = Math.max(900, (canvasEl.value?.clientWidth || 1200) / Math.max(0.6, zoom.value) - 80)
+  if (reading.value) {
+    const positions = planTidy(live.value,scopeId.value,n=>containerSizes.value.get(n.id)||sizeOf(n),
+      width,viewMulti.value ? picked : new Set(),packLayer,rawPosition)
+    if (!positions.size) return window.$msg?.info('当前范围无需整理')
+    placement.cancel()
+    tidyPreview.value = {positions, workId:work.work.id, scope:scopeId.value, before:tidySignature(),
+      tx:tx.value,ty:ty.value,zoom:zoom.value}
+    nextTick(() => {if (tidyPreview.value) fitView()})
+    return
+  }
   const packed = packLayer(live.value, scopeId.value, (n) => (
-    n.kind === 'container' ? containerCardSize(live.value, n, expandedSet.value) : effSize(n, cardDensity.value)
+    n.kind === 'container' ? containerCardSize(live.value, n, expandedSet.value, undefined, reading.value) : effSize(n, cardDensity.value)
   ), { maxWidth: width })
   if (!packed.positions.size) return
   work.olnodePushUndo(true)
@@ -1349,13 +1472,14 @@ function toggleInline(id) {
   const n = nodeById(id)
   if (!n || n.kind !== 'container') return
   const nextOpen = !isExpanded(id)
+  if (reading.value) return setExpanded(id,nextOpen)
   const anchorId = topLevelAncestor(id) || id
   const anchor = nodeById(anchorId)
-  const before = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value) } : null
+  const before = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value, undefined, reading.value) } : null
   work.olnodeClearSize(id)
   setExpanded(id, nextOpen)
   nextTick(() => {
-    const after = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value) } : null
+    const after = anchor ? { ...posOf(anchor), ...containerCardSize(live.value, anchor, expandedSet.value, undefined, reading.value) } : null
     if (before && after) collisionShift(anchorId, before, after)
     nextTick(() => fitIfTinyDelta(after, before))
   })
@@ -1379,7 +1503,7 @@ function expandAllDeep() {
   if (!ids.length) return
   const list = new Set(work.canvasPrefs.expanded || [])
   for (const id of ids) {
-    work.olnodeClearSize(id)
+    if (!reading.value) work.olnodeClearSize(id)
     list.add(id)
   }
   work.canvasPrefs.expanded = [...list]
@@ -1391,7 +1515,7 @@ function collapseAllDeep() {
   if (!ids.size) return
   const list = new Set(work.canvasPrefs.expanded || [])
   for (const id of ids) {
-    work.olnodeClearSize(id)
+    if (!reading.value) work.olnodeClearSize(id)
     list.delete(id)
   }
   work.canvasPrefs.expanded = [...list]
@@ -1402,7 +1526,7 @@ function overview() {
   const list = new Set(work.canvasPrefs.expanded || [])
   for (const n of visNodes.value) {
     if (n.kind === 'container') {
-      work.olnodeClearSize(n.id)
+      if (!reading.value) work.olnodeClearSize(n.id)
       list.delete(n.id)
     }
   }
@@ -1427,15 +1551,27 @@ function onNodeDown(e, n) {
   closeFloaters()
   const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(n.id)] : [n]
   draggingId.value = n.id
-  const start = { mx: e.clientX, my: e.clientY, origins: group.map(g => ({ id: g.id, x: g.canvasX ?? 0, y: g.canvasY ?? 0 })) }
-  const finish=()=>{dragPos.clear();draggingId.value=null}
+  const start = { mx: e.clientX, my: e.clientY, origins: group.map(g => ({ id:g.id, ...(rawPosition(g) || {x:0,y:0}) })) }
+  const finish=()=>{dragPos.clear();draggingId.value=null;frozenOffsets.value=null}
   pointerGesture(e,ev=>{
+    if (reading.value && !frozenOffsets.value) frozenOffsets.value = layerLayout.value.offsets
     const dx=(ev.clientX-start.mx)/zoom.value,dy=(ev.clientY-start.my)/zoom.value
     for(const o of start.origins) dragPos.set(o.id,{x:snap(o.x+dx),y:snap(o.y+dy)})
   },(ev,moved)=>{
     if(moved) {
       work.olnodePushUndo(true)
       const undoLength=work.olUndo.length
+      const frozen = frozenOffsets.value?.get(n.id)
+      frozenOffsets.value = null
+      if (frozen && dragPos.has(n.id)) {
+        const final = layerLayout.value.offsets.get(n.id)
+        const raw = dragPos.get(n.id)
+        const target = settleDrag(raw, frozen, final)
+        for (const o of start.origins) {
+          const stored = dragPos.get(o.id)
+          if (stored) dragPos.set(o.id, {x:stored.x+target.x-raw.x,y:stored.y+target.y-raw.y})
+        }
+      }
       for(const o of start.origins) {const p=dragPos.get(o.id);if(p) work.olnodeSetCanvas(o.id,p.x,p.y)}
       if(n.kind!=='container') reparentAfterDrop(n,canvasPt(ev))
       // Reparent uses the normal store command; collapse its snapshot into this gesture.
@@ -1481,10 +1617,10 @@ function startResize(e, n, dir) {
   resizeSmooth.value = n.kind === 'container'
   const current = rectOf(n) || effSize(n, cardDensity.value)
   const base = { w: current.w, h: current.h }
-  const p0 = dragPos.get(n.id) || { x: n.canvasX ?? 0, y: n.canvasY ?? 0 }
-  const minW = n.kind === 'container' ? SCOPE_METRICS.cardMinW : 96
-  const maxW = n.kind === 'container' ? SCOPE_METRICS.cardMaxW : Infinity
-  const minH = n.kind === 'container' ? SCOPE_METRICS.collapsedH : 36
+  const p0 = rawPosition(n) || {x:0,y:0}
+  const minW = n.kind === 'container' ? metrics.value.cardMinW : 96
+  const maxW = n.kind === 'container' ? metrics.value.cardMaxW : Infinity
+  const minH = n.kind === 'container' ? metrics.value.collapsedH : 36
   const mx = e.clientX
   const my = e.clientY
   /* 拖拽方向决定可变轴：未拖的轴保持原值不落库（否则横拖会把高度钉死在当前值） */
@@ -1510,7 +1646,7 @@ function startResize(e, n, dir) {
     dragSize.set(n.id, { w, h })
     if (dir.includes('w') || dir.includes('n')) dragPos.set(n.id, { x: Math.round(x), y: Math.round(y) })
     if (n.kind === 'container' && kidsOf(n).length) {
-      resizePreviewExpanded.set(n.id, shouldShowContainerContent(live.value, n, w, h, expandedSet.value))
+      resizePreviewExpanded.set(n.id, shouldShowContainerContent(live.value, n, w, h, expandedSet.value, reading.value))
     }
   }
   const finish=()=>{dragSize.delete(n.id);dragPos.delete(n.id);resizePreviewExpanded.delete(n.id);resizing.value=false;resizeSmooth.value=false}
@@ -1520,10 +1656,12 @@ function startResize(e, n, dir) {
       work.olnodePushUndo(true)
       if(pos) work.olnodeSetCanvas(n.id,pos.x,pos.y)
       if(size) {
-        work.olnodeSetSize(n.id,canW?size.w:null,canH?size.h:null)
-        if(n.kind==='container' && kidsOf(n).length) {
-          setExpanded(n.id, shouldShowContainerContent(live.value, n, size.w, size.h, expandedSet.value))
-        }
+        const container = n.kind === 'container'
+        const show = container && kidsOf(n).length
+          ? shouldShowContainerContent(live.value, n, size.w, size.h, expandedSet.value, reading.value)
+          : expandedSet.value.has(n.id)
+        work.olnodeSetSize(n.id,canW?size.w:null,canH?size.h:null,{collapsed:reading.value && container && !show})
+        if(container && kidsOf(n).length) setExpanded(n.id,show)
       }
     }
     finish()
@@ -1574,7 +1712,45 @@ function onCanvasCtx(e) {
   const pt = canvasPt(e)
   blankCtx.value = { x: e.clientX, y: e.clientY, px: pt.x, py: pt.y }
 }
+const marquee = ref(null)
+function startCanvasGesture(event) {
+  if (!reading.value || !viewMulti.value || event.button!==0) return onPanStart(event)
+  if (event.target.closest?.('button, input, textarea, select, .oc-node, .oc-edge-hit, .oc-mini, .oc-junc')) return
+  event.preventDefault()
+  const start = canvasPt(event)
+  const previous = [...picked]
+  const layer = visNodes.value.flatMap(n => {
+    const r=rectOf(n)
+    return r ? [{id:n.id,...r}] : []
+  })
+  const select = ids => { picked.clear(); for (const id of ids) picked.add(id) }
+  pointerGesture(event,ev=>{
+    const result=marqueeSelection(layer,start,canvasPt(ev))
+    marquee.value=result.rect
+    select(event.shiftKey ? [...previous,...result.ids] : result.ids)
+  },(_,moved)=>{
+    marquee.value=null
+    if (!moved && !event.shiftKey) picked.clear()
+  },()=>{
+    marquee.value=null
+    select(previous)
+  })
+}
+
+function changeReadingPreview() {
+  if (!canPreview || !outlineWorkspace || cancelGesture || tidyPreview.value) return
+  placement.cancel()
+  updateSettings(false)
+  outlineWorkspace.focused.value=false
+  outlineWorkspace.preview.value=!reading.value
+}
+const canPreview = import.meta.env.DEV
+const embeddedText = computed(()=>{
+  const scope=scopeId.value && nodeById(scopeId.value)
+  return reading.value && Array.isArray(scope?.textboxes) ? scope.textboxes : []
+})
 function onWheelC(e) {
+  if (marquee.value) return
   blankCtx.value = null
   onWheel(e)
 }
@@ -1584,9 +1760,27 @@ function createAt(kind) {
   if (!st) return
   addNodeAt(kind, { x: st.px, y: st.py }, kind === 'note' ? { title: '新便签' } : {})
 }
+function applyCanvasHistory(direction) {
+  if (work.aiApplying) return
+  placement.cancel()
+  cancelGesture?.()
+  const changed = direction === 'undo' ? work.olnodeUndo() : work.olnodeRedo()
+  if (!changed) return
+  selectedEdgeKey.value = null
+  selectedJunctionKey.value = null
+  flowMode.value = 'idle'
+  closeFloaters()
+  if (drawerId.value && !nodeById(drawerId.value)) drawerId.value = null
+  for (const id of picked) if (!nodeById(id)) picked.delete(id)
+}
+
 /* Delete 键删除选中模块（输入态不劫持） */
 function onKey(e) {
-  if (e.defaultPrevented) return
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+  if (tidyPreview.value) {
+    if (e.key === 'Escape') {e.preventDefault();cancelTidy()}
+    return
+  }
   if (settingsOpen.value && e.key === 'Escape') {
     e.preventDefault()
     updateSettings(false)
@@ -1597,7 +1791,26 @@ function onKey(e) {
     updateScopeMenu(false)
     return
   }
+  if (wrapOpen.value || outlineWorkspace?.activeDrawer?.value || work.aiApplying ||
+      e.target?.closest?.('select,[role="textbox"],[role="dialog"],.n-modal,.oc-modal-backdrop') ||
+      document.querySelector('.oc-modal-backdrop,.n-modal,.n-dialog')) return
+  if (e.key.toLowerCase() === 'f' && reading.value && focusShortcut(e) &&
+      !settingsOpen.value && !scopeMenuOpen.value && !wrapOpen.value &&
+      !document.querySelector('.n-modal,.n-dropdown-menu,.oc-modal-backdrop')) {
+    e.preventDefault()
+    toggleFocus()
+    return
+  }
   if (e.key === 'Escape') {
+    if (focused.value && !cancelGesture && !placementDraft.value && !editText.value && !editTitle.value &&
+        !connecting.value && !ctxMenu.value && !edgeEdit.value && !searchOpen.value && !tagPop.value &&
+        !edgeCtx.value && !blankCtx.value && !juncCtx.value && !branchDropMenu.value && !groupDetailsOpen.value &&
+        !e.target?.closest?.('input,textarea,[contenteditable=true],[role=dialog]') &&
+        !document.querySelector('.n-modal,.n-dropdown-menu,.oc-modal-backdrop')) {
+      if (viewMulti.value) toggleMulti()
+      else toggleFocus()
+      return
+    }
     placement.cancel()
     cancelGesture?.()
     selectedEdgeKey.value=null;selectedJunctionKey.value=null;flowMode.value='idle'
@@ -1624,6 +1837,7 @@ function onKey(e) {
     return
   }
   if (t?.closest?.('.latent-canvas-settings, .oc-tag-pop, .oc-junc-tools, .oc-branch-drop') || (t && (t.matches?.('input, textarea, [contenteditable="true"]') || t.isContentEditable))) return
+  if (settingsOpen.value || scopeMenuOpen.value || e.altKey) return
   if (e.key === 'Delete' || e.key === 'Backspace') {
     if (editTitle.value || editText.value || edgeEdit.value || tagPop.value || connecting.value || citePick.value || branchDropMenu.value) return
     if (selectedJunction.value) { e.preventDefault(); removeSelectedJunction(); return }
@@ -1644,20 +1858,17 @@ function onKey(e) {
     const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
     const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
     work.olnodePushUndo()
-    work.olnodeSetCanvas(n.id, (n.canvasX ?? 0) + dx, (n.canvasY ?? 0) + dy)
+    const p = rawPosition(n) || {x:0,y:0}
+    work.olnodeSetCanvas(n.id,p.x+dx,p.y+dy)
     return
   }
   if (!(e.ctrlKey || e.metaKey)) return
-  cancelGesture?.()
   const k = e.key.toLowerCase()
-  if (k === 'z' && !e.shiftKey) {
-    e.preventDefault()
-    work.olnodeUndo()
-  } else if (k === 'y' || (k === 'z' && e.shiftKey)) {
-    e.preventDefault()
-    work.olnodeRedo()
-  }
-}function onNodeCtx(e, n) {
+  if (k !== 'z' && k !== 'y') return
+  e.preventDefault()
+  applyCanvasHistory(k === 'z' && !e.shiftKey ? 'undo' : 'redo')
+}
+function onNodeCtx(e, n) {
   e.preventDefault()
   work.selOlnodeId = n.id
   ctxMenu.value = { x: e.clientX, y: e.clientY, nodeId: n.id }
@@ -2008,13 +2219,15 @@ function pointerGesture(event,onMove,onEnd,onCancel=()=>{}) {
     moved=true;pending=ev
     if(!frame) frame=requestAnimationFrame(flush)
   }
-  const cleanup=()=>{window.removeEventListener('mousemove',move);window.removeEventListener('mouseup',up);cancelAnimationFrame(frame);frame=0;pending=null;cancelGesture=null}
+  const lost=()=>cancelGesture?.()
+  const cleanup=()=>{window.removeEventListener('blur',lost);window.removeEventListener('mousemove',move);window.removeEventListener('mouseup',up);cancelAnimationFrame(frame);frame=0;pending=null;cancelGesture=null}
   const up=ev=>{
     if(Math.hypot(ev.clientX-origin.x,ev.clientY-origin.y)>=4) {moved=true;pending=ev}
     if(pending) flush()
     cleanup();onEnd(ev,moved)
   }
   cancelGesture=()=>{cleanup();routeCache.entries=new Map(savedRoutes);onCancel()}
+  window.addEventListener('blur',lost)
   window.addEventListener('mousemove',move);window.addEventListener('mouseup',up)
 }
 function selectEdge(edge) {
@@ -2329,7 +2542,7 @@ function onWinDown(e) {
   if (searchOpen.value && !e.target.closest?.('.oc-search-wrap')) searchOpen.value = false
   if (tagPop.value && !e.target.closest?.('.oc-tag-pop,.oc-card-tags,.oc-card-tag-add,.draft-card-tags')) tagPop.value = null
   if (branchDropMenu.value && !e.target.closest?.('.oc-branch-drop')) branchDropMenu.value = null
-  if (e.target.closest?.('.ow-resizer,.ow-rail,.ow-mobile-controls,.draft-canvas-head,.creation,.draft-zoom,.latent-canvas-settings,.oc-tag-pop,.oc-junc-tools,.oc-branch-drop')) return
+  if (e.target.closest?.('.ow-resizer,.ow-rail,.ow-mobile-controls,.draft-canvas-head,.creation,.draft-zoom,.oc-dock-row,.or-exit,.latent-canvas-settings,.oc-tag-pop,.oc-junc-tools,.oc-branch-drop')) return
   if (!e.target.closest?.('.oc-edge-hit,.oc-elabel,.oc-route-handle,.oc-endpoint,.oc-endpoint-control,.oc-edge-tools,.oc-eedit,.oc-apt,.oc-junc,.oc-junc-label,.oc-junc-tools,.oc-branch-handle')) {
     selectedEdgeKey.value = null
     selectedJunctionKey.value = null
@@ -2612,7 +2825,7 @@ function shapePoly(n) {
 /* ---------- 新建与骨架模板 ---------- */
 function newNodeSize(node) {
   const size = node.kind === 'container'
-    ? { w: SCOPE_METRICS.cardW, h: SCOPE_METRICS.collapsedH }
+    ? { w: metrics.value.cardW, h: metrics.value.collapsedH }
     : effSize(node, cardDensity.value)
   return { w: size.w, h: Math.max(36, size.h) }
 }
@@ -2724,6 +2937,8 @@ watch(
 )
 /* 撤销/删除导致当前层容器失效时，回到根层，避免停在一个不存在的画布。 */
 watch(scopeId, (id) => {
+  tidyPreview.value = null
+  cancelGesture?.()
   if ((work.canvasPrefs.scopeId || null) !== id) {
     work.canvasPrefs.scopeId = id
     work.saveCanvasPrefs()
@@ -2754,12 +2969,24 @@ function unbindCanvasActive() {
   juncFlashTimer = 0
 }
 onMounted(() => {
+  if (outlineWorkspace) {
+    const update = () => {
+      if (!toolbarRoot.value?.clientWidth) return
+      toolSize.width = toolbarRoot.value.clientWidth
+      toolSize.height = toolbarRoot.value.clientHeight
+    }
+    update()
+    toolObserver = new ResizeObserver(update)
+    toolObserver.observe(toolbarRoot.value)
+  }
   bindCanvasActive()
   if (!ai.loaded) ai.loadSettings() // 保障入口置灰判定基于已装载的配置（幂等）
-  migrateSides()
-  ensurePlaced()
+  if (!reading.value) {
+    migrateSides()
+    ensurePlaced()
+  }
   // v0.4.2：容器内嵌 textboxes（上一实现）迁移为独立文本框子节点（可拖拽/连线/缩放）
-  const legacy = live.value.filter((x) => x.kind === 'container' && (Array.isArray(x.textboxes) && x.textboxes.length))
+  const legacy = reading.value ? [] : live.value.filter((x) => x.kind === 'container' && (Array.isArray(x.textboxes) && x.textboxes.length))
   if (legacy.length) {
     work.olnodePushUndo(true)
     for (const c of legacy) {
@@ -2785,12 +3012,14 @@ onActivated(() => {
   bindCanvasActive()
 })
 onDeactivated(() => {
+  cancelTidy()
   saveCamera()
   cancelGesture?.()
   clearMiniTransitions()
   unbindCanvasActive()
 })
 watch(() => work.work?.id, () => {
+  tidyPreview.value = null
   settingsOpen.value = false
   scopeMenuOpen.value = false
   searchOpen.value = false
@@ -2804,6 +3033,8 @@ watch(() => work.work?.id, () => {
   nextTick(() => { if (!restoreCamera(scopeId.value)) fitLayer(true) })
 })
 onBeforeUnmount(() => {
+  toolObserver?.disconnect()
+  cancelTidy()
   unbindCanvasActive()
   saveCamera()
   cancelGesture?.()
@@ -2813,10 +3044,43 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="om-wrap" :class="{ 'oc-compact': work.canvasPrefs.density === 'compact', 'oc-root-scope': !scopeId, 'oc-empty-scope': scopeEmpty, 'oc-background-visible': canvasOpacity < 100 }">
+  <div ref="toolbarRoot" class="om-wrap" :style="reading?{'--or-top':toolbar.headHeight+'px','--or-bottom':toolbar.bottomInset+'px'}:null" :class="{ 'oc-reading':reading, 'oc-compact': work.canvasPrefs.density === 'compact', 'oc-root-scope': !scopeId, 'oc-empty-scope': scopeEmpty, 'oc-background-visible': canvasOpacity < 100 }">
 
-    <div v-if="outlineWorkspace" class="draft-canvas-head">
-     <div class="draft-head-copy">
+    <div v-if="tidyPreview" class="or-preview" @mousedown.stop>
+      <div role="dialog" aria-label="整理预览">
+        <span>{{viewMulti && picked.size ? '整理所选' : '整理当前层'}} · {{tidyPreview.positions.size}} 项移动</span>
+        <button type="button" @click="cancelTidy">取消</button>
+        <button type="button" class="apply" @click="commitTidy">应用</button>
+      </div>
+    </div>
+    <div v-if="outlineWorkspace" v-show="!focused" class="draft-canvas-head" :inert="!!tidyPreview">
+     <template v-if="reading">
+       <button class="or-action or-structure" type="button" title="故事结构" aria-label="故事结构" :aria-expanded="outlineWorkspace.leftVisible.value" @click="outlineWorkspace.toggle('left')"><Glyph name="leftPanel"/></button>
+       <nav class="or-path" aria-label="大纲层级">
+         <strong :title="work.work?.title">{{work.work?.title}}</strong>
+         <Glyph name="chevron" :size="13"/>
+         <button type="button" @click="focusScope(null)" :aria-current="!scopeId?'page':null">全书情节</button>
+         <template v-for="c in trailButtons" :key="c.id">
+           <Glyph name="chevron" :size="12"/>
+           <button type="button" :aria-current="c.id===scopeId?'page':null" :title="c.title" @click="focusScope(c.id)">{{c.title}}</button>
+         </template>
+       </nav>
+       <button v-if="scopeMenuItems.length" ref="scopeSwitchBtn" type="button" class="or-action draft-scope-switch-btn" aria-haspopup="menu" :aria-expanded="scopeMenuOpen" aria-label="切换层级" :title="scopeCrumbsList.map(c=>c.title).join(' › ')" @click.stop="updateScopeMenu(!scopeMenuOpen)"><Glyph name="chevron" :size="13"/></button>
+       <div class="or-spacer"></div>
+       <button class="or-action" type="button" :disabled="historyDisabled||!work.olUndo.length" aria-label="撤销" title="撤销 Ctrl+Z" @click="applyCanvasHistory('undo')"><Glyph name="undo"/></button>
+       <button class="or-action" type="button" :disabled="historyDisabled||!work.olRedo.length" aria-label="重做" title="重做 Ctrl+Y" @click="applyCanvasHistory('redo')"><Glyph name="undo" class="or-mirror"/></button>
+       <i class="or-sep"></i>
+       <template v-if="!toolbar.compact">
+         <button type="button" class="or-action or-text" :disabled="scopeEmpty" @click="tidyAll"><Glyph name="tidy" :size="15"/>整理</button>
+         <button type="button" class="or-action or-text" :disabled="bookEmpty" @click="overview"><Glyph name="fold" :size="15"/>收起总览</button>
+       </template>
+       <NDropdown trigger="click" placement="bottom-end" :options="moreActions" @select="runMoreAction">
+         <button ref="settingsTrigger" class="or-action draft-settings-toggle" type="button" aria-label="更多" title="更多" aria-haspopup="menu"><Glyph name="more"/></button>
+       </NDropdown>
+       <button ref="focusButton" class="or-action" type="button" aria-label="专注模式" title="专注模式 F" @click="toggleFocus"><Glyph name="expand"/></button>
+       <button class="or-action" type="button" :disabled="bookEmpty" title="节点详情" aria-label="节点详情" :aria-expanded="outlineWorkspace.rightVisible.value" @click="outlineWorkspace.toggle('right')"><Glyph name="rightPanel"/></button>
+     </template>
+     <div v-else class="draft-head-copy">
      <div class="bookline">
        <span>{{work.work?.title}}</span>
        <Glyph name="chevron" :size="11"/>
@@ -2826,22 +3090,29 @@ onBeforeUnmount(() => {
          <button ref="scopeSwitchBtn" type="button" class="draft-scope-switch-btn" aria-haspopup="menu" :aria-expanded="scopeMenuOpen" @click.stop="updateScopeMenu(!scopeMenuOpen)">切换层级 <Glyph name="chevron" :size="10"/></button>
        </div>
      </div>
+     <h1>故事大纲</h1><p v-if="!bookEmpty" class="subtitle">{{draftTotals.total}} 个事件 · {{draftTotals.blocks}} 个容器 · {{draftTotals.done}} 个事件已完成</p>
+     </div>
+     <div v-if="!reading" class="draft-head-tools">
+       <button v-if="!scopeEmpty" type="button" class="btn light" @click="startPlacement('event')"><Glyph name="plus" :size="13"/>新建事件</button>
+       <button v-if="!scopeEmpty" type="button" class="btn" @click="tidyAll"><Glyph name="tidy" :size="13"/>整理</button>
+       <button v-if="!bookEmpty" type="button" class="btn" @click="overview"><Glyph name="expand" :size="13"/>总览</button>
+       <button ref="settingsTrigger" type="button" class="btn draft-settings-toggle" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="updateSettings(!settingsOpen)"><Glyph name="gear" :size="13"/>画布设置</button>
+       <div class="viewtoggle"><button type="button" class="on">画布</button><button type="button" @click="work.outlineView='text'">文本</button></div>
+     </div>
+    </div>
      <Teleport to=".app-root">
        <div v-if="scopeMenuOpen" ref="scopeMenuEl" class="draft-scope-menu" :style="scopeMenuPosition" role="menu" aria-label="大纲层级切换" @mousedown.stop>
          <button type="button" role="menuitem" class="draft-scope-item" :class="{ active: !scopeId }" @click="pickScopeFromMenu(null)"><span>全书情节</span><small>{{ rootLayerCount }} 项</small></button>
          <button v-for="item in scopeMenuItems" :key="item.id" type="button" role="menuitem" class="draft-scope-item" :class="{ active: item.id === scopeId }" :style="{ '--depth': item.depth }" @click="pickScopeFromMenu(item.id)"><span>{{ item.title }}</span><small>{{ item.count }} 项</small></button>
        </div>
      </Teleport>
-     <h1>故事大纲</h1><p v-if="!bookEmpty" class="subtitle">{{draftTotals.total}} 个事件 · {{draftTotals.blocks}} 个容器 · {{draftTotals.done}} 个事件已完成</p>
-     </div>
-     <div class="draft-head-tools">
-       <button v-if="!scopeEmpty" type="button" class="btn light" @click="startPlacement('event')"><Glyph name="plus" :size="13"/>新建事件</button>
-       <button v-if="!scopeEmpty" type="button" class="btn" @click="tidyAll"><Glyph name="tidy" :size="13"/>整理</button>
-       <button v-if="!bookEmpty" type="button" class="btn" @click="overview"><Glyph name="expand" :size="13"/>总览</button>
-       <button ref="settingsTrigger" type="button" class="btn draft-settings-toggle" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="updateSettings(!settingsOpen)"><Glyph name="gear" :size="13"/>画布设置</button>
        <Teleport to="body">
          <section v-if="settingsOpen" ref="settingsPanel" class="latent-canvas-settings" :style="settingsPosition" role="dialog" aria-label="画布设置" tabindex="-1">
            <header><h2>画布设置</h2><button type="button" class="latent-canvas-settings-close" aria-label="关闭画布设置" @click="updateSettings(false)"><Glyph name="close" :size="16"/></button></header>
+           <div v-if="canPreview && outlineWorkspace" class="latent-canvas-settings-row">
+             <span>紧凑大纲 · 开发预览</span>
+             <button type="button" class="latent-canvas-settings-switch" role="switch" aria-label="紧凑大纲" :aria-checked="reading" @click="changeReadingPreview"></button>
+           </div>
            <div class="latent-canvas-settings-row">
              <span>连线形状</span>
              <div class="latent-canvas-settings-segment" role="group" aria-label="连线形状">
@@ -2863,10 +3134,11 @@ onBeforeUnmount(() => {
            </div>
          </section>
        </Teleport>
-       <div class="viewtoggle"><button type="button" class="on">画布</button><button type="button" @click="work.outlineView='text'">文本</button></div>
-     </div>
-    </div>
-    <template v-if="outlineWorkspace">
+    <button v-if="focused" ref="exitButton" class="or-exit" type="button" title="退出专注 Esc" @click="toggleFocus"><Glyph name="expand" :size="15"/>退出专注</button>
+    <OutlineDock v-if="reading" :inert="!!tidyPreview" :layout="toolbar" :tools="ADD_TOOLS" :active="viewMulti?'multi':placementDraft?.kind||'select'"
+      :zoom="zoom" :empty="scopeEmpty" :chapters="anchorMenuOptions" :volumes="volumeMenuOptions"
+      @select="selectTool" @link="onModuleSelect" @zoom="zoom=$event" @fit="fitView"/>
+    <template v-else-if="outlineWorkspace">
      <div class="draft-create creation glass oc-module-tools"><button type="button" class="tool" :class="{chosen:!viewMulti&&!placementDraft}" aria-label="选择" title="退出放置或多选" @click="placement.cancel(); viewMulti&&toggleMulti()"><Glyph name="pointer"/><span>选择</span></button><i></i><template v-for="tool in ADD_TOOLS" :key="tool.kind"><NDropdown v-if="tool.kind==='anchor'||tool.kind==='volume'" trigger="click" :options="tool.kind==='anchor'?anchorMenuOptions:volumeMenuOptions" @select="onModuleSelect(tool.kind,$event)"><button type="button" class="tool" :title="'添加'+(tool.kind==='anchor'?'章节':tool.label)" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }"><Glyph :name="tool.kind==='anchor'?'anchor':'volume'"/><span>{{tool.kind==='anchor'?'章节':tool.label}}</span></button></NDropdown><button v-else type="button" class="tool" :title="'添加'+tool.label" :aria-pressed="placementDraft?.kind === tool.kind" :class="{ chosen: placementDraft?.kind === tool.kind, 'oc-placement-active': placementDraft?.kind === tool.kind }" @click="startPlacement(tool.kind)"><Glyph :name="tool.kind==='cite'?'link':tool.kind==='textbox'?'text':tool.kind"/><span>{{tool.label}}</span></button></template></div>
      <div class="draft-zoom zoom glass"><button type="button" class="btn" aria-label="缩小" @click="zoom=Math.max(.3,zoom-.15)">−</button><button type="button" class="draft-percent" title="恢复 100%" @click="zoom=1">{{Math.round(zoom*100)}}%</button><button type="button" class="btn" aria-label="放大" @click="zoom=Math.min(2.2,zoom+.15)">+</button><i></i><button type="button" class="btn" @click="fitView"><Glyph name="expand" :size="13"/>总览</button></div>
      <div v-if="!scopeEmpty" class="draft-legend legend"><span><i></i>情节推进</span><span><i class="dashed"></i>关联与伏笔</span></div>
@@ -2934,8 +3206,8 @@ onBeforeUnmount(() => {
           <div class="oc-settings-tip">画布透明度只影响底色与点阵，模块和连线保持不透明；线型与箭头方向在连线编辑浮层中按条设置。</div>
         </div>
       </NPopover>
-      <button class="om-btn" title="撤销 (Ctrl+Z)" @click="work.olnodeUndo()">↶</button>
-      <button class="om-btn" title="重做 (Ctrl+Y)" @click="work.olnodeRedo()">↷</button>
+      <button class="om-btn" title="撤销 (Ctrl+Z)" @click="applyCanvasHistory('undo')">↶</button>
+      <button class="om-btn" title="重做 (Ctrl+Y)" @click="applyCanvasHistory('redo')">↷</button>
       <div class="oc-zoom-controls"><button class="om-btn" title="缩小" @click="zoom = Math.max(0.3, zoom - 0.15)"><OIcon name="minus" :size="13" /></button>
       <button class="oc-zoom" title="恢复 100% 缩放" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
       <button class="om-btn" title="放大" @click="zoom = Math.min(2.2, zoom + 0.15)"><OIcon name="plus" :size="13" /></button>
@@ -2945,7 +3217,7 @@ onBeforeUnmount(() => {
     <div v-if="outlineWorkspace&&(scopedRelations.external.in.size||scopedRelations.external.out.size)" class="draft-cross-lanes" aria-label="跨层故事关系">
       <template v-for="[direction,label] in [['in','前接'],['out','后续']]" :key="direction"><button v-for="id in [...scopedRelations.external[direction]]" :key="direction+id" type="button" @click="revealNode(id)"><small>{{label}}</small><span>{{nodeById(id)?labelOf(nodeById(id)):'外部情节'}}</span><Glyph name="chevron" :size="11"/></button></template>
     </div>
-    <div ref="canvasEl" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="placement.onCanvasMouseDown" @mousedown="onPanStart" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
+    <div ref="canvasEl" :inert="!!tidyPreview" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="placement.onCanvasMouseDown" @mousedown="startCanvasGesture" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
       <div
         v-if="placementDraft"
         class="oc-placement-surface"
@@ -2960,7 +3232,12 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="!outlineWorkspace" class="oc-canvas-surface" :style="{ opacity: canvasOpacity / 100 }" aria-hidden="true"></div>
       <div v-else-if="dotsVisible" class="draft-canvas-dots" :style="dotGridStyle" aria-hidden="true"></div>
+      <details v-if="embeddedText.length" class="or-legacy-text" @mousedown.stop @wheel.stop @dblclick.stop>
+        <summary>原有文本框 · {{embeddedText.length}}</summary>
+        <p v-for="(note,i) in embeddedText" :key="i">{{note.text}}</p>
+      </details>
       <div class="om-inner" :style="innerStyle">
+        <div v-if="marquee" class="or-marquee" :style="{left:marquee.x+'px',top:marquee.y+'px',width:marquee.w+'px',height:marquee.h+'px'}"></div>
         <OutlinePlacementGhost
           v-if="placementGhost"
           :kind="placementGhost.node.kind"
@@ -3030,12 +3307,12 @@ onBeforeUnmount(() => {
         >
           <template v-if="n.kind === 'container'">
             <button class="oc-inline-toggle" type="button" :aria-expanded="isExpanded(n.id)" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @dblclick.stop @click.stop="toggleInline(n.id)">{{ isExpanded(n.id) ? '折叠 −' : '展开 ＋' }}</button>
-            <div class="oc-cmeta"><span class="oc-container-kind">容器</span>
+            <div class="oc-cmeta"><span class="oc-container-kind"><Glyph v-if="reading" name="layers" :size="14"/>容器</span>
               <span class="oc-cchapter">{{ n.chapter || '故事片段' }}</span>
-              <span v-if="containerProgress(n).blocks">{{ containerProgress(n).blocks }} 个子容器</span>
+              <span v-if="!reading && containerProgress(n).blocks">{{ containerProgress(n).blocks }} 个子容器</span>
             </div>
             <div class="oc-chead" @focusout="editText && editText.id === n.id && onEditFocusOut($event, n.id)">
-              <button class="oc-caret" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @dblclick.stop @click.stop="toggleInline(n.id)"><OIcon :name="isExpanded(n.id) ? 'caret-down' : 'caret-right'" :size="11" /></button>
+              <button v-if="!reading" class="oc-caret" :title="isExpanded(n.id) ? '折叠容器内容' : '展开容器内容'" @dblclick.stop @click.stop="toggleInline(n.id)"><OIcon :name="isExpanded(n.id) ? 'caret-down' : 'caret-right'" :size="11" /></button>
               <input
                 v-if="editText && editText.id === n.id"
                 v-model="editText.title"
@@ -3051,7 +3328,8 @@ onBeforeUnmount(() => {
                 @keydown.meta.enter.prevent="commitInline"
                 @keydown.esc.stop.prevent="cancelInline"
               />
-              <span v-else class="oc-ctitle">{{ n.title || '容器' }}</span>
+              <span v-else class="oc-ctitle" :title="n.title">{{ n.title || '容器' }}</span>
+              <span v-if="reading" class="or-count" :title="digests.get(n.id)?.detail">{{ digests.get(n.id)?.label }}</span>
             </div>
             <div v-if="editText && editText.id === n.id" class="oc-csummary oc-csummary-editing" @mousedown.stop @dblclick.stop @focusout="onEditFocusOut($event, n.id)">
               <textarea
@@ -3066,7 +3344,7 @@ onBeforeUnmount(() => {
               ></textarea>
             </div>
             <p v-else class="oc-csummary">{{ containerSummary(n) }}</p>
-            <div class="oc-cprogress">
+            <div v-if="!reading" class="oc-cprogress">
               <span class="oc-state-dot" :style="{ '--state-color': containerProgress(n).complete ? '#78977b' : containerProgress(n).done ? '#b29a65' : '#b8bfa9' }" />
               <span>{{ containerProgress(n).complete ? '已完成' : containerProgress(n).done ? '进行中' : '待展开' }}</span>
               <div class="bar"><i :style="{ width: containerProgress(n).pct + '%' }" /></div>
@@ -3308,7 +3586,7 @@ onBeforeUnmount(() => {
                     >+ 标签</button>
                   </div>
                   <span v-else-if="item.node.kind === 'container'" class="oc-mini-state">
-                    {{ `${containerProgress(item.node).done}/${containerProgress(item.node).total}` }}
+                    {{ reading ? digests.get(item.node.id)?.label : `${containerProgress(item.node).done}/${containerProgress(item.node).total}` }}
                   </span>
                 </div>
                 <template v-if="item.node.kind === 'container'">
@@ -3779,7 +4057,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="scopeEmpty && !placementDraft" class="oc-empty-state">
+      <div v-if="scopeEmpty && !placementDraft && !embeddedText.length" class="oc-empty-state">
         <div class="oc-empty-content" @mousedown.stop>
           <h2>{{ bookEmpty ? '从第一个事件开始' : '当前层还没有模块' }}</h2>
           <p>新建事件后，在画布上点击放置。</p>
