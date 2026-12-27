@@ -29,6 +29,9 @@ let started = false
 const lastSnapshotAt = new Map()
 const failedSnapshots = new Map()
 const lastSnapshotContent = new Map()
+// 无布局的旧历史没有传入 before。只记最近一本书由本窗实际提交过的节点，不从库里反推原稿。
+const lastOutlineRows = new Map()
+let lastOutlineWorkId = null
 /** 各章节本窗口上次落盘的正文内容：仅在正文较上次落盘变化时打 AI 摘要失效标记（方案 §四「仅变化章节重算」） */
 const flushedChapterContent = new Map()
 const flushHooks=new Set()
@@ -60,12 +63,20 @@ function schedule() {
 // 同书连续命令共用首次读取的基线。失败期间有新输入时也必须以这个版本重试。
 function mergePending(older, newer) {
   const item = mergeMemoryIntent(older, newer)
-  if (older?.table === 'olnodes') item.outlineBefore = older.outlineBefore
+  // null 表示首次编辑前没有这行，只有 undefined 表示未提供基线。
+  if (older?.table === 'olnodes' && older.outlineBefore !== undefined) item.outlineBefore = older.outlineBefore
   if (older?.boardChange && newer?.boardChange) {
     const { previous, expectedRevision } = older.boardChange
     item.boardChange = { ...newer.boardChange, previous, expectedRevision }
   }
   return item
+}
+
+function legacyOutlineBefore(row) {
+  // 若上一批失败，mergePending 会恢复更早的原稿；成功时应以在途帧为准。
+  const saving = flushing.get('olnodes:' + row.id)
+  if (saving && saving.row.workId === row.workId) return saving.outlineHistory === 'delete' ? null : saving.row
+  if (lastOutlineWorkId === row.workId) return lastOutlineRows.get(row.id)
 }
 
 // 同一版本只写一次。新一轮请求等待旧批次退出，但旧请求不代替新输入报成功。
@@ -101,9 +112,9 @@ async function flushBatch({ version, full, generation }) {
     }
     // 一次历史操作可能替换仍在排队的创建/改线。与同画布的待存节点一起提交，
     // 成功后才出队，失败沿用原重试逻辑；在途批次由 doFlush 串行化。
-    const historyWorks = new Set()
-    for (const it of flushing.values()) if (it.outlineHistory || it.boardChange) historyWorks.add(it.row.workId)
-    for (const workId of historyWorks) {
+    const outlineWorks = new Set()
+    for (const it of flushing.values()) if (it.table === 'olnodes' || it.boardChange) outlineWorks.add(it.row.workId)
+    for (const workId of outlineWorks) {
       if (generation !== discardVersion) break
       const layout = flushing.get('olboard:' + workId)
       const entries = [...flushing].filter(([, it]) => it.table === 'olnodes' && it.row.workId === workId)
@@ -112,13 +123,21 @@ async function flushBatch({ version, full, generation }) {
         flushing.delete('olboard:' + workId)
         written.push('olboard:' + workId)
       }
-      for (const [key] of entries) {
+      if (lastOutlineWorkId !== workId) {
+        lastOutlineRows.clear()
+        lastOutlineWorkId = workId
+      }
+      for (const [key, it] of entries) {
+        if (generation === discardVersion) {
+          lastOutlineRows.set(it.row.id, it.outlineHistory === 'delete' ? null : it.row)
+        }
         flushing.delete(key)
         written.push(key)
       }
-      // 单行通知仍供知识索引使用。另一窗口只凭批次通知回读整个事务。
-      for (const [, it] of entries) notifySource(it.table, it.row, true)
-      notifySource('olboard', { workId, id: workId })
+      // 单节点普通编辑沿用原通知。多行、布局和历史事务仅在批次末尾触发一次整版回读。
+      const batch = !!layout || entries.length > 1 || entries.some(([, it]) => it.outlineHistory)
+      for (const [, it] of entries) notifySource(it.table, it.row, batch)
+      if (batch) notifySource('olboard', { workId, id: workId })
     }
     for (const [key, it] of flushing) {
       if (generation !== discardVersion) break
@@ -244,10 +263,10 @@ export const autosave = {
   },
   restoreOutlineSnapshot(put, remove, change, before) {
     for (const row of put) this.mark('olnodes', row, {
-      outlineHistory: 'put', outlineBefore: before && (before.get(row.id) ?? null)
+      outlineHistory: 'put', outlineBefore: before ? before.get(row.id) ?? null : legacyOutlineBefore(row)
     })
     for (const row of remove) this.mark('olnodes', { ...row, deletedAt: Date.now() }, {
-      outlineHistory: 'delete', outlineBefore: before?.get(row.id)
+      outlineHistory: 'delete', outlineBefore: before?.get(row.id) ?? row
     })
     if (change) this.markOutlineBoard(change)
     void doFlush()
@@ -266,7 +285,13 @@ export const autosave = {
     if (!row || !row.id) return
     editVersion++
     const key = `${table}:${row.id}`
-    pending.set(key, mergePending(pending.get(key), { table, row, forceSnapshot: !!opts.forceSnapshot, ...opts }))
+    const prior = pending.get(key)
+    const item = { table, row, forceSnapshot: !!opts.forceSnapshot, ...opts }
+    if (table === 'olnodes' && prior?.outlineBefore === undefined && item.outlineBefore) {
+      // 历史与 AI 回滚可能传入活动节点，不能让后续原地修改改变已登记的连线等嵌套值。
+      item.outlineBefore = JSON.parse(JSON.stringify(item.outlineBefore))
+    }
+    pending.set(key, mergePending(prior, item))
     ui().autosave.pending = pending.size
     schedule()
   },
@@ -324,6 +349,7 @@ export const autosave = {
     editVersion++
     discardVersion++
     pending.clear()
+    lastOutlineRows.clear()
     failedSnapshots.clear()
     ui().autosave.notice = ''
     ui().autosave.error = null

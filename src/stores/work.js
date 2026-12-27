@@ -18,6 +18,7 @@ import { confirmTrash } from '../services/trash-guards.js'
 import { withTrashWrite, mergeTrashChanges, trashAction } from '../services/trash-sync.js'
 import { outlineSnapshot, stepOutlineHistory } from '../services/outline-history.js'
 import { planBoardChange, sameBoard, validateBoard } from '../services/outline-board.js'
+import { planDissolve } from '../services/outline-grouping.js'
 import { readOutlineBundle } from '../db/outline-board.js'
 import { isPopped } from '../services/panelwindows.js'
 import { autosave, installWordLogHook, registerFlushHook } from '../services/autosave'
@@ -289,12 +290,18 @@ export const useWorkStore = defineStore('work', {
       this.assets = b.assets
       this.links = b.links
       await this.migrateMubu(workId)
-      this.mubu = await db.mubu.where('workId').equals(workId).toArray()
-      this.bookmarks = await db.bookmarks.where('workId').equals(workId).toArray()
-      this.annotations = await db.annotations.where('workId').equals(workId).toArray()
-      await this.migrateOlnodes(workId)
+      if (this.work?.id !== workId) return
+      const [mubu, bookmarks, annotations] = await Promise.all(
+        [db.mubu, db.bookmarks, db.annotations].map(table => table.where('workId').equals(workId).toArray())
+      )
+      if (this.work?.id !== workId) return
+      await this.migrateOlnodes(workId, b)
+      if (this.work?.id !== workId) return
       const outline = await readOutlineBundle(workId)
       if (this.work?.id !== workId) return
+      this.mubu = mubu
+      this.bookmarks = bookmarks
+      this.annotations = annotations
       this.olnodes = outline.olnodes
       this.olBoard = outline.olBoard
       this.olBoardReadOnly = outline.olBoardReadOnly
@@ -1149,11 +1156,17 @@ export const useWorkStore = defineStore('work', {
      * - 全新作品：空画布，不预置任何结构（骨架模板见 OutlineCanvas 的「快速开始」）。
      * outlines 旧表保留不删（回滚安全）。
      */
-    async migrateOlnodes(workId) {
-      const hasLegacy = this.outlines.some((o) => !o.deletedAt && (o.content || '').trim())
+    async migrateOlnodes(workId, source = this) {
+      // 首次 await 前绑定该书的数据。切书后不能再通过 Store getter 读取另一书的卷章。
+      if (!workId || source.work?.id !== workId) return
+      const { outlines, volumes, chapters } = source
       const v1Flag = await db.appconfig.get('olnodes-mig:' + workId)
       const v2Flag = await db.appconfig.get('olnodes-mig2:' + workId)
       if (v2Flag) return
+      if ([outlines, volumes, chapters].some(list => list.some(row => row.workId !== workId))) {
+        throw new Error('旧大纲数据与作品不匹配，已停止迁移')
+      }
+      const hasLegacy = outlines.some((o) => !o.deletedAt && (o.content || '').trim())
       const rows = await db.olnodes.where('workId').equals(workId).toArray()
       const put = (row) => db.olnodes.put(JSON.parse(JSON.stringify(row)))
 
@@ -1168,15 +1181,15 @@ export const useWorkStore = defineStore('work', {
           await db.olnodes.add(JSON.parse(JSON.stringify(row)))
           return row
         }
-        const contentOf = (refId) => this.outlines.find((o) => o.refId === refId && !o.deletedAt)?.content || ''
+        const contentOf = (refId) => outlines.find((o) => o.refId === refId && !o.deletedAt)?.content || ''
         let order = 0
-        await mk({ kind: 'container', title: '总纲', text: contentOf(this.work?.id), sortOrder: order++ * 1000 })
+        await mk({ kind: 'container', title: '总纲', text: contentOf(workId), sortOrder: order++ * 1000 })
         const vg = await mk({ kind: 'container', title: '卷纲', sortOrder: order++ * 1000 })
-        for (const v of this.liveVolumes) {
+        for (const v of volumes.filter(v => !v.deletedAt).sort(byOrder)) {
           await mk({ kind: 'volume', refId: v.id, parentId: vg.id, title: v.title, text: contentOf(v.id), sortOrder: order++ * 1000 })
         }
         const cg = await mk({ kind: 'container', title: '章纲', sortOrder: order++ * 1000 })
-        for (const c of this.liveChapters) {
+        for (const { ch: c } of repo.collectExportChapters(volumes, chapters)) {
           await mk({ kind: 'anchor', refId: c.id, parentId: cg.id, title: c.title, text: contentOf(c.id), sortOrder: order++ * 1000 })
         }
         await mk({ kind: 'container', title: '故事线', sortOrder: order++ * 1000 })
@@ -1218,6 +1231,16 @@ export const useWorkStore = defineStore('work', {
       return outlinePlanByRef(this.olnodes, refId)
     },
 
+    // 旧画布与布局命令共用同一行基线。null 表示新行，必须在首次重排之前登记。
+    // 连线和分叉点会原地修改，不能让保存队列的旧值引用活动对象。
+    olnodeWrite(row, change) {
+      const mutate = typeof change === 'function'
+      const outlineBefore = change === null ? null : mutate ? JSON.parse(JSON.stringify(row)) : { ...row }
+      if (mutate) change()
+      else if (change !== null) Object.assign(row, change)
+      autosave.mark('olnodes', row, { outlineBefore })
+    },
+
     olnodeAdd(parentId, fields = {}, afterId = null) {
       this.olnodePushUndo(true)
       const siblings = this.olnodeChildren(parentId)
@@ -1235,21 +1258,19 @@ export const useWorkStore = defineStore('work', {
       if (afterId) {
         const i = siblings.findIndex((s) => s.id === afterId)
         row.sortOrder = i >= 0 ? siblings[i].sortOrder + 500 : siblings.length * 1000
-        this.olnodes.push(row)
-        this.olnodeNormalize(parentId)
       } else {
         row.sortOrder = siblings.reduce((m, s) => Math.max(m, s.sortOrder || 0), -1000) + 1000
-        this.olnodes.push(row)
       }
-      autosave.mark('olnodes', row)
+      this.olnodes.push(row)
+      this.olnodeWrite(row, null)
+      if (afterId) this.olnodeNormalize(parentId)
       return row
     },
 
     olnodeNormalize(parentId) {
       this.olnodeChildren(parentId).forEach((s, i) => {
         if (s.sortOrder !== i * 1000) {
-          s.sortOrder = i * 1000
-          autosave.mark('olnodes', s)
+          this.olnodeWrite(s, { sortOrder: i * 1000 })
         }
       })
     },
@@ -1257,52 +1278,71 @@ export const useWorkStore = defineStore('work', {
     olnodeSetTitle(id, title) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.title = title
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { title })
     },
 
     olnodeSetRich(id, text, html = undefined) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.text = text
-      if (html !== undefined) n.html = html
+      this.olnodeWrite(n, html === undefined ? { text } : { text, html })
       this.mubuRevision++
-      autosave.mark('olnodes', n)
     },
 
     // 仅提升直接子项。关系指向外框或外框有摘要时，沿用原 ID 作为便签，避免断线。
     olnodeDissolvePlan(id) {
       const nodes = this.liveOlnodes()
       const shell = nodes.find(n => n.id === id && n.kind === 'container')
-      if (!shell || this.aiApplying || shell.workId !== this.work?.id) return null
+      if (!shell || !this.work || this.work.deletedAt || shell.workId !== this.work.id ||
+          this.aiApplying || this.olBoardReadOnly || useUiStore().readMode || useUiStore().autosave?.restoring ||
+          isPopped(this, 'outline', '') || isPopped(this, 'outline', id)) return null
+      // 确认框也会读取数量。先线性遍历直属层级，避免旧稿父级成环时递归溢出。
+      const children = new Map()
+      for (const n of nodes) {
+        if (!children.has(n.parentId)) children.set(n.parentId, [])
+        children.get(n.parentId).push(n.id)
+      }
+      const seen = new Set([id])
+      for (const parent of seen) {
+        for (const child of children.get(parent) || []) {
+          if (seen.has(child)) return null
+          seen.add(child)
+        }
+      }
       const keepNote = !!(shell.text?.trim() || shell.html || shell.chapter || shell.refId || shell.rels?.length ||
         flattenRelations(nodes).some(({ rel }) => rel.toId === id || rel.toJunction?.ownerId === id || rel.fromJunction?.ownerId === id))
-      return { count: this.olnodeDescendants(id).length, keepNote }
+      return { count: seen.size - 1, keepNote }
     },
 
     olnodeDissolve(id) {
       const plan = this.olnodeDissolvePlan(id)
       if (!plan) return false
       const shell = this.olnodes.find(n => n.id === id)
+      // 内层布局要与直属子项同时提升。先改节点再清理失效归属会把整层布局删除。
+      if (this.olBoard || shell.outlineFrame) {
+        const change = planDissolve(this.olnodes, id, {
+          workId: this.work.id, board: this.olBoard, keepNote: plan.keepNote, now: now()
+        })
+        return !!change && this.olnodeApplyBoard(change.board, change.nodePatch, { preserveLayout: true })
+      }
+      // 无布局的旧封装沿用原排序和尺寸字段清理规则。
       const parent = shell.parentId || null
       const siblings = this.olnodeChildren(parent)
       const children = this.olnodeChildren(id)
       const index = siblings.indexOf(shell)
-      if (index < 0 || children.some(n => n.workId !== shell.workId)) return false
+      if (index < 0 || [...siblings, ...children].some(n =>
+        n.workId !== shell.workId || isPopped(this, 'outline', n.id))) return false
       this.olnodePushUndo(true)
       siblings.splice(index, 1, ...(plan.keepNote ? [shell] : []), ...children)
-      if (plan.keepNote) {
-        shell.kind = 'note'
-        for (const key of ['w','h','freeW','freeH','manualW','manualH','collapsedW','collapsedH','laneHeader','containerLayout','containerPreset']) delete shell[key]
-      } else shell.deletedAt = now()
-      autosave.mark('olnodes', shell)
+      this.olnodeWrite(shell, () => {
+        if (plan.keepNote) {
+          shell.kind = 'note'
+          for (const key of ['w','h','freeW','freeH','manualW','manualH','collapsedW','collapsedH','laneHeader','containerLayout','containerPreset']) delete shell[key]
+        } else shell.deletedAt = now()
+      })
       siblings.forEach((row, i) => {
         if ((row.parentId || null) === parent && row.sortOrder === i * 1000) return
-        row.parentId = parent
-        row.sortOrder = i * 1000
-        autosave.mark('olnodes', row)
+        this.olnodeWrite(row, { parentId: parent, sortOrder: i * 1000 })
       })
-      this.olnodeReconcileBoard()
       return true
     },
 
@@ -1311,8 +1351,7 @@ export const useWorkStore = defineStore('work', {
       const all = [this.olnodes.find((x) => x.id === id), ...this.olnodeDescendants(id)].filter(Boolean)
       const t = now()
       for (const n of all) {
-        n.deletedAt = t
-        autosave.mark('olnodes', n)
+        this.olnodeWrite(n, { deletedAt: t })
       }
       // A removed target can destroy a host owned by another node. Prune the
       // full dependency graph, including nested branches, within this undo.
@@ -1320,8 +1359,7 @@ export const useWorkStore = defineStore('work', {
       for (const row of cleaned.nodes) {
         const n = this.olnodes.find(x => x.id === row.id)
         if (!n.deletedAt && JSON.stringify(n.rels) !== JSON.stringify(row.rels)) {
-          n.rels = row.rels
-          autosave.mark('olnodes', n)
+          this.olnodeWrite(n, { rels: row.rels })
         }
       }
       this.olnodeReconcileBoard()
@@ -1337,16 +1375,13 @@ export const useWorkStore = defineStore('work', {
     olnodeToggleFold(id) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.fold = !n.fold
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { fold: !n.fold })
     },
 
     olnodeSetCanvas(id, x, y) {
       const n = this.olnodes.find((x2) => x2.id === id)
       if (!n) return
-      n.canvasX = Math.round(x)
-      n.canvasY = Math.round(y)
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { canvasX: Math.round(x), canvasY: Math.round(y) })
     },
 
     /** 骨架模板批量创建：调用方先 olnodePushUndo(true)，本动作不再逐条压栈；_parent 为 rows 序号（创建后回填父级） */
@@ -1362,14 +1397,13 @@ export const useWorkStore = defineStore('work', {
         }
         this.olnodes.push(row)
         created.push(row)
-        autosave.mark('olnodes', row)
       }
       for (let i = 0; i < rows.length; i++) {
         const pi = rows[i]?._parent
         if (pi != null && created[pi]) {
           created[i].parentId = created[pi].id
-          autosave.mark('olnodes', created[i])
         }
+        this.olnodeWrite(created[i], null)
       }
       return created
     },
@@ -1377,14 +1411,14 @@ export const useWorkStore = defineStore('work', {
     olnodeSetShape(id, shape) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.shape = shape
+      const patch = { shape }
       /* 换形状就换几何：没手动定过的边交回 effSize 按形状设计尺寸出盒（矩形以外的形状有各自的
        * 设计比例，钉死旧宽高会把纸面拉扁、正文内距也错位）；manualW/manualH 的边保留，不能静默丢掉作者拖过的尺寸。 */
       if (n.kind === 'event') {
-        if (!n.manualW) n.w = null
-        if (!n.manualH) n.h = null
+        if (!n.manualW) patch.w = null
+        if (!n.manualH) patch.h = null
       }
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, patch)
     },
 
     /** 自定义尺寸（v0.4.1 界面优化）：只写入被拖拽的轴；manualW/manualH 让分层布局尊重手动尺寸 */
@@ -1392,23 +1426,23 @@ export const useWorkStore = defineStore('work', {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
       const isFree = n.kind === 'container' && n.containerLayout !== 'compact'
+      const patch = {}
       if (isFree && opts.collapsed) {
-        if (w != null) n.collapsedW = Math.round(w)
-        if (h != null) n.collapsedH = Math.round(h)
-        autosave.mark('olnodes', n)
-        return
+        if (w != null) patch.collapsedW = Math.round(w)
+        if (h != null) patch.collapsedH = Math.round(h)
+        return this.olnodeWrite(n, patch)
       }
       if (w != null) {
-        n.w = Math.round(w)
-        n.manualW = true
-        if (isFree) n.freeW = n.w
+        patch.w = Math.round(w)
+        patch.manualW = true
+        if (isFree) patch.freeW = patch.w
       }
       if (h != null) {
-        n.h = Math.round(h)
-        n.manualH = true
-        if (isFree) n.freeH = n.h
+        patch.h = Math.round(h)
+        patch.manualH = true
+        if (isFree) patch.freeH = patch.h
       }
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, patch)
     },
 
     /** 清除容器/节点手动尺寸锁，使其恢复自适应展开或默认折叠尺寸 */
@@ -1416,49 +1450,47 @@ export const useWorkStore = defineStore('work', {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
       if (n.w == null && n.h == null && !n.manualW && !n.manualH) return
-      n.w = null
-      n.h = null
-      delete n.manualW
-      delete n.manualH
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, () => {
+        n.w = null
+        n.h = null
+        delete n.manualW
+        delete n.manualH
+      })
     },
 
     /** 容器内 PPT 式文本框（v0.4.2）：textboxes = [{ id, x, y, w, h, text, opacity }]，坐标相对容器正文区 */
     olnodeTextboxesSet(id, list) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.textboxes = JSON.parse(JSON.stringify(list))
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { textboxes: JSON.parse(JSON.stringify(list)) })
     },
 
     /** 容器颜色（v0.4.2 右键快捷栏）：color 为调色板色值，null 恢复按序自动配色 */
     olnodeSetColor(id, color) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.color = color || ''
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { color: color || '' })
     },
 
     /** 事件写作状态（设计稿分层画布）：done / writing / revise / planned；空值=未标记。 */
     olnodeSetStatus(id, status) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.status = ['done', 'writing', 'revise', 'planned'].includes(status) ? status : ''
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { status: ['done', 'writing', 'revise', 'planned'].includes(status) ? status : '' })
     },
 
     /** 容器章节标签（如「第 1—3 章」），只用于层级卡显示。 */
     olnodeSetChapter(id, chapter) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.chapter = String(chapter || '').trim()
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { chapter: String(chapter || '').trim() })
     },
 
     /** 容器视图模式：'free'（默认原尺寸自由画框）或 'compact'（可选迷你卡紧凑预览）。 */
     olnodeSetContainerLayout(id, layout, opts = {}) {
       const n = this.olnodes.find((x) => x.id === id && x.kind === 'container')
       if (!n) return
+      const outlineBefore = { ...n }
       const next = layout === 'compact' ? 'compact' : 'free'
       if (next === 'free') {
         n.containerLayout = 'free'
@@ -1490,7 +1522,7 @@ export const useWorkStore = defineStore('work', {
         delete n.manualW
         delete n.manualH
       }
-      autosave.mark('olnodes', n)
+      autosave.mark('olnodes', n, { outlineBefore })
     },
 
     /** 容器显示形态：'box'（常规容器）| 'lane-h'（横向泳道）| 'lane-v'（纵向分栏）；不强制改写自由/紧凑视图。 */
@@ -1498,11 +1530,11 @@ export const useWorkStore = defineStore('work', {
       const n = this.olnodes.find((x) => x.id === id && x.kind === 'container')
       if (!n) return
       const next = preset === 'lane-h' || preset === 'lane-v' ? preset : 'box'
-      n.containerPreset = next
-      if (next === 'lane-v') n.laneHeader = 'top'
-      else if (next === 'lane-h') n.laneHeader = 'left'
-      if (n.containerLayout !== 'compact') n.containerLayout = 'free'
-      autosave.mark('olnodes', n)
+      const patch = { containerPreset: next }
+      if (next === 'lane-v') patch.laneHeader = 'top'
+      else if (next === 'lane-h') patch.laneHeader = 'left'
+      if (n.containerLayout !== 'compact') patch.containerLayout = 'free'
+      this.olnodeWrite(n, patch)
     },
 
     /** 自由泳道标题栏方位：'left'（横向泳道）或 'top'（纵向分栏）。 */
@@ -1510,32 +1542,26 @@ export const useWorkStore = defineStore('work', {
       const n = this.olnodes.find((x) => x.id === id && x.kind === 'container')
       if (!n) return
       const next = pos === 'top' ? 'top' : 'left'
-      n.laneHeader = next
-      n.containerPreset = next === 'top' ? 'lane-v' : 'lane-h'
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { laneHeader: next, containerPreset: next === 'top' ? 'lane-v' : 'lane-h' })
     },
 
     olnodeSetRels(id, rels) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.rels = rels
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { rels })
     },
 
     olnodeSetPin(id, pin) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.pin = !!pin
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { pin: !!pin })
     },
 
     /** 引用卡设目标（8.8.2-G2）：refId 存 "kind:id"，标题随目标预填 */
     olnodeSetCite(id, target) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n || !target) return
-      n.refId = target.kind + ':' + target.id
-      n.title = target.title || ''
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { refId: target.kind + ':' + target.id, title: target.title || '' })
     },
 
     /** 画布偏好读写（appconfig 按作品隔离） */
@@ -1745,8 +1771,7 @@ export const useWorkStore = defineStore('work', {
     olnodeSetMtype(id, mtype) {
       const n = this.olnodes.find((x) => x.id === id)
       if (!n) return
-      n.mtype = String(mtype || '')
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { mtype: String(mtype || '') })
     },
 
     /** 大纲卡片自定义标签配色表（按作品隔离，未覆盖的标签自动按 tagColor(name) 散列配色） */
@@ -1801,8 +1826,7 @@ export const useWorkStore = defineStore('work', {
       )]
       if (JSON.stringify(n.tags || []) === JSON.stringify(next)) return
       this.olnodePushUndo()
-      n.tags = next
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, { tags: next })
     },
 
     /**
@@ -1895,19 +1919,19 @@ export const useWorkStore = defineStore('work', {
       if (this.olnodeDescendants(id).some((d) => d.id === targetParentId)) return false
       if (recordUndo) this.olnodePushUndo(true)
       const oldParent = n.parentId || null
-      n.parentId = targetParentId || null
+      const patch = { parentId: targetParentId || null }
       const sibs = this.olnodeChildren(targetParentId || null).filter((s) => s.id !== id)
       if (afterId) {
         const i = sibs.findIndex((s) => s.id === afterId)
-        n.sortOrder = i >= 0 ? sibs[i].sortOrder + 500 : sibs.length * 1000
+        patch.sortOrder = i >= 0 ? sibs[i].sortOrder + 500 : sibs.length * 1000
       } else if (beforeId) {
         const i = sibs.findIndex((s) => s.id === beforeId)
-        if (i > 0) n.sortOrder = ((sibs[i - 1].sortOrder || 0) + (sibs[i].sortOrder || 0)) / 2
-        else n.sortOrder = i === 0 ? (sibs[0].sortOrder || 0) - 1000 : sibs.length * 1000
+        if (i > 0) patch.sortOrder = ((sibs[i - 1].sortOrder || 0) + (sibs[i].sortOrder || 0)) / 2
+        else patch.sortOrder = i === 0 ? (sibs[0].sortOrder || 0) - 1000 : sibs.length * 1000
       } else {
-        n.sortOrder = sibs.reduce((m, s) => Math.max(m, s.sortOrder || 0), -1000) + 1000
+        patch.sortOrder = sibs.reduce((m, s) => Math.max(m, s.sortOrder || 0), -1000) + 1000
       }
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, patch)
       if (oldParent !== (targetParentId || null)) this.olnodeNormalize(oldParent)
       this.olnodeNormalize(targetParentId || null)
       this.olnodeReconcileBoard()
@@ -1958,14 +1982,12 @@ export const useWorkStore = defineStore('work', {
         updatedAt: now()
       }
       this.olnodes.push(row)
+      this.olnodeWrite(row, null)
       rows.forEach((n, i) => {
-        n.parentId = row.id
-        n.sortOrder = i * 1000
-        autosave.mark('olnodes', n)
+        this.olnodeWrite(n, { parentId: row.id, sortOrder: i * 1000 })
       })
       this.olnodeNormalize(parentId)
       this.olnodeNormalize(row.id)
-      autosave.mark('olnodes', row)
       this.olnodeReconcileBoard()
       return row
     },
@@ -1998,7 +2020,7 @@ export const useWorkStore = defineStore('work', {
       autosave.markOutlineBoard({ workId: this.work.id, previous, board, expectedRevision: previous.revision })
     },
 
-    olnodeApplyBoard(board, nodePatch = [], { recordUndo = true } = {}) {
+    olnodeApplyBoard(board, nodePatch = [], { recordUndo = true, preserveLayout = false } = {}) {
       if (!this.work || this.work.deletedAt || this.olBoardReadOnly || this.aiApplying ||
           useUiStore().readMode || useUiStore().autosave?.restoring || isPopped(this, 'outline', '') ||
           !Array.isArray(nodePatch)) return false
@@ -2007,6 +2029,14 @@ export const useWorkStore = defineStore('work', {
       let plan
       try {
         plan = planBoardChange({ workId, board: previous, nodes: this.olnodes }, { board, nodePatch })
+        // 节点与栏一起换层时，成员 ID 和手动轴可以完全不变。通用换层清理按旧栏
+        // 判定它失效，解散则必须用最终节点严格验证完整计划，失败时不允许部分提交。
+        if (preserveLayout && plan?.board && !sameBoard(plan.board, board)) {
+          const after = new Map(this.olnodes.map(n => [n.id, n]))
+          for (const row of plan.nodePatch) after.set(row.id, row)
+          const layout = validateBoard(board, workId, [...after.values()])
+          plan.board = { ...JSON.parse(JSON.stringify(layout)), revision: plan.board.revision }
+        }
       } catch { return false }
       if (!plan || plan.nodePatch.some(row => isPopped(this, 'outline', row.id))) return false
       if (recordUndo) this.olnodePushUndo(true, !!plan.board)
@@ -2069,8 +2099,7 @@ export const useWorkStore = defineStore('work', {
       this.olnodePushUndo(true)
       for (const draft of changes) {
         const n = this.olnodes.find(n => n.id === draft.id)
-        n.rels = draft.rels
-        autosave.mark('olnodes', n)
+        this.olnodeWrite(n, { rels: draft.rels })
       }
       return result
     },
@@ -2082,8 +2111,7 @@ export const useWorkStore = defineStore('work', {
     olnodeRelPatchAny(ownerId, relId, patch) {
       const e = flattenRelations(this.olnodes).find(e => e.owner.id === ownerId && e.rel.id === relId)
       if (!e) return
-      Object.assign(e.rel, patch)
-      autosave.mark('olnodes', e.owner)
+      this.olnodeWrite(e.owner, () => Object.assign(e.rel, patch))
       return e.rel
     },
     olnodeRelRemove(ownerId, relId) {
@@ -2101,8 +2129,7 @@ export const useWorkStore = defineStore('work', {
       this.olnodePushUndo(true)
       const tv = Number.isFinite(t) ? Math.max(0.04, Math.min(0.96, t)) : 0.5
       const j = { id: uid(), t: tv, label: String(opts?.label || '').trim().slice(0, 24), bornAt: Date.now() }
-      rel.junctions = [...(rel.junctions || []), j]
-      autosave.mark('olnodes', n)
+      this.olnodeWrite(n, () => { rel.junctions = [...(rel.junctions || []), j] })
       return j
     },
     olnodeJunctionPatch(ownerId, relId, junctionId, patch = {}) {

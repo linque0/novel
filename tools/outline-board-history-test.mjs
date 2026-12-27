@@ -6,6 +6,7 @@ import { babelParse } from '@vue/compiler-sfc'
 import { defineStore, createPinia } from 'pinia'
 import * as history from '../src/services/outline-history.js'
 import * as boardService from '../src/services/outline-board.js'
+import { rowHash } from '../src/services/project/text.js'
 import { relationTransaction, flattenRelations } from '../src/components/outline/canvas-relations.js'
 import { BACKUP_TABLES, MANIFEST, parseBackup } from '../src/db/backup-format.js'
 
@@ -160,6 +161,56 @@ test('另一窗口只改了节点富文本时，旧布局拖动不能覆盖新�
   assert.deepEqual(persisted(), before)
 })
 
+test('前项缺少基线时接纳首次明确原稿，后续修改不改变该原稿', async () => {
+  const { db, autosave } = await fixture()
+  const before = { ...node, rels: [{ id: 'edge', label: '原标签' }] }
+  db.olnodes.rows.set('n', copy(before))
+  autosave.mark('olnodes', { ...node, title: '改名' })
+  autosave.mark('olnodes', { ...node, title: '改名', canvasX: 9 }, { outlineHistory: 'put', outlineBefore: before })
+  before.rels[0].label = '稍后修改'
+  await autosave.flushStrict()
+  assert.equal((await db.olnodes.get('n')).canvasX, 9)
+  autosave.mark('olnodes', { ...node, title: '无原稿' })
+  await assert.rejects(autosave.flushStrict(), /节点已变化/)
+  assert.equal((await db.olnodes.get('n')).title, '改名')
+  db.olnodes.rows.delete('n')
+  await assert.rejects(autosave.flushStrict(), /节点已变化/)
+  assert.equal(db.olnodes.rows.has('n'), false, '不能把缺失基线当成新建，复活拆窗已删除的行')
+})
+
+test('旧编辑排队后拖动分栏，跨窗改稿不能被首写或重试覆盖', async () => {
+  const { work, db, autosave, persisted } = await fixture()
+  work.olnodeSetTitle('n', '本窗改名')
+  work.olnodeSetRich('n', '本窗编辑')
+  assert(work.olnodeApplyBoard(layout(), [{ id: 'n', canvasX: 10 }]))
+  db.olnodes.rows.get('n').html = '<b>拆窗新稿</b>'
+  const remote = persisted()
+  await assert.rejects(autosave.flushStrict(), /节点已变化/)
+  assert.deepEqual(persisted(), remote)
+  assert(autosave.hasPending('olboard', 'w'))
+  work.olnodeSetTitle('n', '继续改名')
+  await assert.rejects(autosave.flushStrict(), /节点已变化/)
+  assert.deepEqual(persisted(), remote)
+  db.olnodes.rows.set('n', copy(node))
+  await autosave.flushStrict()
+  assert.equal((await db.olnodes.get('n')).title, '继续改名')
+  assert.equal((await db.appconfig.get(key)).value.revision, 1)
+})
+
+test('普通编辑和无布局的撤销也不能覆盖未通知到的拆窗新稿', async () => {
+  for (const undo of [false, true]) {
+    const { work, db, autosave, persisted } = await fixture()
+    work.olnodePushUndo(true)
+    work.olnodeSetTitle('n', '本窗改名')
+    if (undo) await autosave.flushStrict()
+    db.olnodes.rows.get('n').html = '<b>拆窗新稿</b>'
+    const remote = persisted()
+    if (undo) assert(work.olnodeUndo())
+    await assert.rejects(autosave.flushStrict(), /节点已变化/)
+    assert.deepEqual(persisted(), remote)
+  }
+})
+
 test('旧编辑仍在队列时拖动可一起落盘，之后可以连续撤销', async () => {
   const { work, db, autosave } = await fixture()
   work.olnodePushUndo(true)
@@ -173,6 +224,43 @@ test('旧编辑仍在队列时拖动可一起落盘，之后可以连续撤销',
   assert(work.olnodeUndo())
   await autosave.flushStrict()
   assert.equal((await db.olnodes.get('n')).title, node.title)
+})
+
+test('在途普通编辑叠加分栏拖动，成功接续新基线，失败用原稿重试', async () => {
+  for (const fail of [false, true]) {
+    const { work, db, autosave } = await fixture()
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers()
+    db.before = async () => {
+      entered.resolve()
+      await resume.promise
+      if (fail) throw Error('首次写失败')
+    }
+    work.olnodeSetTitle('n', '第一版')
+    const saving = autosave.flushAll()
+    await entered.promise
+    work.olnodeSetTitle('n', '第二版')
+    assert(work.olnodeApplyBoard(layout(), [{ id: 'n', canvasX: 33 }]))
+    resume.resolve()
+    assert.equal(!!(await saving).failed, fail)
+    db.before = noop
+    assert.equal((await db.olnodes.get('n')).title, fail ? node.title : '第一版')
+    await autosave.flushStrict()
+    assert.equal((await db.olnodes.get('n')).title, '第二版')
+    assert.equal((await db.olnodes.get('n')).canvasX, 33)
+  }
+})
+
+test('旧画布新建后再拖动，首次不存在的基线不能被第二次入队替换', async () => {
+  const { work, db, autosave, persisted } = await fixture()
+  const added = work.olnodeAdd(null, { title: '新节点' })
+  assert(work.olnodeApplyBoard(layout(), [{ id: added.id, canvasX: 22 }]))
+  db.olnodes.rows.set(added.id, { ...node, id: added.id, title: '另一窗口' })
+  const remote = persisted()
+  await assert.rejects(autosave.flushStrict(), /节点已变化/)
+  assert.deepEqual(persisted(), remote)
+  db.olnodes.rows.delete(added.id)
+  await autosave.flushStrict()
+  assert.equal((await db.olnodes.get(added.id)).canvasX, 22)
 })
 
 test('普通容器编组和解散经过真实 Store 后归属与嵌套 saved 不丢失', async () => {
@@ -344,6 +432,51 @@ test('跨窗口只回读已提交的整版，保留本窗待存修改，不接�
   await autosave.flushStrict()
 })
 
+test('普通节点通知整版回读，作废主窗旧撤销重做，保留索引通知和本窗草稿', async () => {
+  const { work, db, autosave } = await fixture()
+  let refreshed = 0
+  const { handleAiEvent } = isolate('services/ai/runtime', ['handleAiEvent'], {
+    useWorkStore: () => work, autosave, cancelMemoryJobs: noop, isMain: () => false,
+    useAiStore: () => ({ refreshKnowledge: () => refreshed++ }),
+    readAiSourceRow: () => assert.fail('普通节点不能单行合并')
+  })
+  const panel = await fixture()
+  panel.db.olnodes.rows = db.olnodes.rows
+  const sent = []
+  panel.window.native = { appBroadcast: msg => sent.push(msg) }
+  work.olnodePushUndo(true)
+  work.olRedo.push(JSON.stringify([{ ...node, title: '旧重做' }]))
+  work.selOlnodeId = 'removed'
+  work.olnodes.push({ ...node, id: 'removed' })
+  panel.work.olnodeSetRich('n', '拆窗新稿', '<b>拆窗新稿</b>')
+  await panel.autosave.flushStrict()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].data.table, 'olnodes')
+  assert(!sent[0].data.outlineSnapshot)
+  const notify = overrides => handleAiEvent({ ...sent[0], data: { ...sent[0].data, ...overrides } })
+  db.appconfig.rows.set(key, { key, value: { ...layout(), revision: 3 } })
+  await notify({ origin: autosave.origin })
+  await notify({ workId: 'other' })
+  await notify({ outlineSnapshot: true })
+  assert.equal(work.olUndo.length, 1)
+  assert.equal(work.olRedo.length, 1)
+  assert.equal(work.olnodes[0].html, node.html)
+  await notify()
+  assert.equal(refreshed, 3)
+  assert.equal(work.olnodes.length, 1)
+  assert.equal(work.olnodes[0].html, '<b>拆窗新稿</b>')
+  assert.equal(work.olBoard.revision, 3)
+  assert.equal(work.selOlnodeId, null)
+  assert.equal(work.olUndoAt, 0)
+  assert.equal(work.olnodeUndo(), false)
+  assert.equal(work.olnodeRedo(), false)
+  work.olnodeSetTitle('n', '本窗待存')
+  await notify({ id: 'other-node' })
+  assert.equal(work.olnodes[0].title, '本窗待存')
+  await autosave.flushStrict()
+  assert.equal((await db.olnodes.get('n')).html, '<b>拆窗新稿</b>')
+})
+
 test('跨窗事件只携带作品和节点 ID，纯布局同样通知，接收端按整批回读', async () => {
   const f = await fixture()
   const sent = []
@@ -381,6 +514,113 @@ test('AI 提案审计失败后恢复历史与原布局，新增节点只软删�
   assert.deepEqual((await db.appconfig.get(key)).value, before[0])
   assert((await db.olnodes.get('uid')).deletedAt)
 })
+
+async function aiOutline(beforeAudit = noop) {
+  const f = await fixture()
+  const { db, work, autosave } = f
+  const anchor = { ...node, kind: 'container' }
+  const sibling = { ...node, id: 'sibling', parentId: anchor.id }
+  work.olnodes = copy([anchor, sibling])
+  for (const row of work.olnodes) db.olnodes.rows.set(row.id, copy(row))
+  const audits = new Map()
+  db.airuns = { get: async id => structuredClone(audits.get(id)) }
+  const { applyProposal, undoApplication } = isolate('services/ai/application', ['applyProposal', 'undoApplication'], {
+    ...f, entityHash: rowHash, clone: copy, aiRows: async () => [...audits.values()],
+    leaseJob: async () => true, updateJob: noop, nextTick: async () => {},
+    async putAiRow(table, row) {
+      assert.equal(table, 'airuns')
+      await beforeAudit(row, f)
+      audits.set(row.id, copy(row))
+    }
+  }, true)
+  const card = { id: 'p', kind: 'plan', task: 'outline', anchorId: anchor.id, workId: 'w',
+    sourceHash: rowHash(anchor), nodes: [{ title: '提案', points: '正文' }] }
+  f.addBand = async () => {
+    const board = layout()
+    board.bands[0].scopeId = board.areas[0].scopeId = anchor.id
+    board.members = { sibling: copy(member), uid: copy(member) }
+    assert(work.olnodeApplyBoard(board))
+    await autosave.flushStrict()
+  }
+  return Object.assign(f, { audits, apply: () => applyProposal(work, card), undo: () => undoApplication(work, card.auditId) })
+}
+
+async function checkAiRemoval({ work, db, autosave }) {
+  assert((await db.olnodes.get('uid')).deletedAt)
+  assert.deepEqual(copy(work.olBoard.members), { sibling: member })
+  // 直接核对原始记录，避免回读时过滤过期成员掩盖漏写。
+  assert.deepEqual((await db.appconfig.get(key)).value, copy(work.olBoard))
+  assert.equal(work.olBoard.revision, 2)
+  const next = copy(work.olBoard)
+  next.bands[0].title = '保留的线索'
+  assert(work.olnodeApplyBoard(next), '撤销后仍可编辑分栏')
+  await autosave.flushStrict()
+  assert.equal((await db.appconfig.get(key)).value.bands[0].title, '保留的线索')
+}
+
+test('AI 创建节点后作者加分栏，撤销只释放该节点，布局仍可编辑', async () => {
+  const f = await aiOutline()
+  const { auditId } = await f.apply()
+  await f.addBand()
+  await f.undo()
+  assert.equal(f.audits.get(auditId).status, 'undone')
+  await checkAiRemoval(f)
+})
+
+test('AI 写审计期间新增分栏，审计失败回滚同批释放提案成员', async () => {
+  const f = await aiOutline(async (_, ctx) => {
+    await ctx.addBand()
+    throw Error('审计失败')
+  })
+  await assert.rejects(f.apply(), /审计失败/)
+  assert.equal(f.audits.size, 0)
+  await checkAiRemoval(f)
+})
+
+test('AI 撤销前未保存的分栏写入失败，不开始撤销', async () => {
+  const f = await aiOutline()
+  const { auditId } = await f.apply()
+  await f.addBand()
+  assert(f.work.olnodeApplyBoard({ ...copy(f.work.olBoard), extra: 50 }))
+  f.db.before = table => { if (table === 'appconfig') throw Error('分栏未保存') }
+  await assert.rejects(f.undo(), /分栏未保存/)
+  assert.equal(f.audits.get(auditId).status, 'applied')
+  assert.equal(f.work.olnodes.find(row => row.id === 'uid').deletedAt, null)
+  assert(f.work.olBoard.members.uid)
+})
+
+test('AI 回滚写布局失败时保留整批待存并报告保存错误', async () => {
+  const f = await aiOutline(async (_, ctx) => {
+    await ctx.addBand()
+    ctx.db.before = table => { if (table === 'appconfig') throw Error('回滚保存失败') }
+    throw Error('审计失败')
+  })
+  await assert.rejects(f.apply(), /回滚保存失败/)
+  assert.equal(f.audits.size, 0)
+  assert.equal((await f.db.olnodes.get('uid')).deletedAt, null)
+  assert((await f.db.appconfig.get(key)).value.members.uid)
+  f.db.before = noop
+  await f.autosave.flushStrict()
+  await checkAiRemoval(f)
+})
+
+for (const failedTable of ['olnodes', 'appconfig']) {
+  test('AI 撤销写入 ' + failedTable + ' 失败，审计保持 applied，节点与分栏整批重试', async () => {
+    const f = await aiOutline()
+    const { auditId } = await f.apply()
+    await f.addBand()
+    const before = f.persisted()
+    f.db.before = table => { if (table === failedTable) throw Error('撤销保存失败') }
+    await assert.rejects(f.undo(), /撤销保存失败/)
+    assert.equal(f.audits.get(auditId).status, 'applied')
+    assert.deepEqual(f.persisted(), before)
+    assert(f.autosave.hasPending('olnodes', 'uid'))
+    assert(f.autosave.hasPending('olboard', 'w'))
+    f.db.before = noop
+    await f.autosave.flushStrict()
+    await checkAiRemoval(f)
+  })
+}
 
 test('千节点连续布局命令只保留 60 条，历史不递归包含其他快照', async t => {
   const { work, autosave } = await fixture()

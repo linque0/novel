@@ -98,13 +98,12 @@ export async function handleAiEvent({ kind, data }) {
   }
   if (kind !== "ai-source-changed" || !data?.workId) return;
   const work = useWorkStore();
-  if (
-    work.work?.id === data.workId &&
-    data.table &&
-    !data.outlineSnapshot &&
-    data.origin !== autosave.origin &&
-    !autosave.hasPending(data.table, data.id)
-  ) {
+  const remote = work.work?.id === data.workId && data.table &&
+    !data.outlineSnapshot && data.origin !== autosave.origin;
+  if (remote && data.table === 'olnodes') {
+    // 单行合并会留下可覆盖拆窗新稿的旧历史。批次内的行只更新索引，等 olboard 再回读。
+    await work.olnodeReloadSnapshot(data.workId);
+  } else if (remote && !autosave.hasPending(data.table, data.id)) {
     const row = await readAiSourceRow(data.workId, data.table, data.id);
     if (work.work?.id !== data.workId || autosave.hasPending(data.table, data.id)) return;
     const current = data.table==='works'?work.work:work[data.table]?.find((r) => r.id === data.id);

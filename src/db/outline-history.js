@@ -1,7 +1,7 @@
 import { db, now } from './database'
 import { prepareBoardWrite } from './outline-board.js'
 
-// 一个撤销批次里的父子关系、连线和物理删除不能分开落盘。
+// 普通编辑、分栏和撤销共用同一读写事务，比较原稿与落盘之间不能插入另一窗口的写入。
 export function saveSnapshot(items, boardChange) {
   const time = now()
   const changes = items.map(({ row, outlineHistory }) => ({
@@ -19,7 +19,8 @@ export function saveSnapshot(items, boardChange) {
     changes.forEach(({ id, workId, value }, index) => {
       if (!workId || (existing[index] && existing[index].workId !== workId)) throw new Error('大纲节点归属已变化')
       const before = items[index].outlineBefore
-      if (before !== undefined && content(before) !== content(existing[index])) {
+      // 只有明确的 null 才表示新建。缺少基线时写入空位也可能复活另一窗口刚删除的行。
+      if (before === undefined || content(before) !== content(existing[index])) {
         throw new Error('大纲节点已变化，请保留草稿并重新打开作品')
       }
       if (value) put.push(value)

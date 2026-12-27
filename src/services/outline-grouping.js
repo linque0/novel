@@ -192,8 +192,9 @@ function releaseMembers({ board, layout }, shell, children, keepNote, x, y) {
   board.areas = board.areas.map(a => a.scopeId === shell.id ? { ...a, scopeId } : a)
   for (const n of children) {
     const m = board.members[n.id]
-    const saved = m?.saved
-    const restored = saved ? localMember(saved, scopeId, layout) : emptyMember()
+    // 只消费当前层的 saved。随成员保留未识别的扩展字段和更外层的 saved。
+    const { saved, ...fields } = m ?? {}
+    const restored = { ...fields, ...(saved ? localMember(saved, scopeId, layout) : emptyMember()) }
     if (!saved && outer?.areaId) restored.areaId = outer.areaId
     if (m) {
       const inside = localMember(m, shell.id, layout)

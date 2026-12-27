@@ -106,6 +106,30 @@ function createOriginal(work, original) {
   if (original.type === '人物' || original.type === 'character') return work.addCharacter(original.name)
   return work.mubuAddInCurrentSet(original.name + (original.description ? '\n' + original.description : ''))
 }
+
+function restoreApplicationChanges(work, changes, { rollback = false } = {}) {
+  let outlineChanged = false
+  for (const change of changes) {
+    const rows = work[change.table]
+    const index = rows.findIndex(r => r.id === change.id)
+    const current = rows[index]
+    if (rollback && (!current || entityHash(current) !== change.afterHash)) continue
+    const row = change.before ? clone(change.before) : { ...current, deletedAt: Date.now() }
+    rows[index] = row
+    if (change.table === 'olnodes') {
+      outlineChanged = true
+      autosave.mark('olnodes', row, { outlineHistory: 'put', outlineBefore: current })
+    } else {
+      autosave.mark(change.table, row)
+    }
+    if (!rollback && change.table === 'chapters' && work.selChapterId === row.id && window.__ns?.editor && !window.__ns.editor.isDestroyed)
+      window.__ns.editor.commands.setContent(row.content || '')
+  }
+  // 作者可能在提案应用后才添加分栏。按全部节点的最终状态清理归属，与节点一起入队。
+  if (outlineChanged) work.olnodeReconcileBoard()
+  return outlineChanged
+}
+
 export async function applyProposal(work, card, options = {}) {
   if (card.kind === 'workflow') return applyWorkflow(work, card, options)
   const action = options.action || 'apply'
@@ -348,17 +372,11 @@ export async function applyProposal(work, card, options = {}) {
           if (!prior || (row.id === card.anchorId && entityHash(prior) !== entityHash(row)))
             changes.push({ table, id: row.id, before: prior || null, afterHash: entityHash(row) })
         }
-    for (const change of changes) {
-      const index = work[change.table].findIndex((r) => r.id === change.id),
-        current = work[change.table][index]
-      if (index < 0 || entityHash(current) !== change.afterHash) continue
-      const row = change.before ? clone(change.before) : { ...current, deletedAt: Date.now() }
-      work[change.table][index] = row
-      autosave.mark(change.table, row)
-    }
+    const outlineChanged = restoreApplicationChanges(work, changes, { rollback: true })
     work.olUndo = undoBefore
     work.olRedo = redoBefore
-    await autosave.flushAll()
+    if (outlineChanged) await autosave.flushStrict()
+    else await autosave.flushAll()
     throw e
   } finally {
     work.aiApplying = false
@@ -373,7 +391,7 @@ export async function undoApplication(work, auditId) {
     owner = uid(),
     leaseId = 'apply:' + workId
   if (!workId) throw new Error('请先打开作品')
-  await autosave.flushAll()
+  await autosave.flushStrict()
   if (!(await leaseJob({ id: leaseId, workId, type: 'application-lock', owner }))) throw new Error('另一窗口正在应用或撤销提案，请稍候')
   try {
     const audit = await db.airuns.get(auditId)
@@ -395,15 +413,8 @@ export async function undoApplication(work, auditId) {
       if (isPopped(work, type, ['outline', 'lore'].includes(type) ? '' : row.id)) throw new Error('目标被其他窗口锁定')
     }
     if (work.work?.id !== workId) throw new Error('作品已切换')
-    for (const change of audit.changes) {
-      const i = work[change.table].findIndex((r) => r.id === change.id)
-      const row = change.before ? clone(change.before) : { ...work[change.table][i], deletedAt: Date.now() }
-      work[change.table][i] = row
-      autosave.mark(change.table, row)
-      if (change.table === 'chapters' && work.selChapterId === row.id && window.__ns?.editor && !window.__ns.editor.isDestroyed)
-        window.__ns.editor.commands.setContent(row.content || '')
-    }
-    await autosave.flushAll()
+    restoreApplicationChanges(work, audit.changes)
+    await autosave.flushStrict()
     await putAiRow('airuns', { ...audit, status: 'undone' })
   } finally {
     await updateJob(leaseId, owner, { owner: null, leaseUntil: 0, status: 'completed' })
