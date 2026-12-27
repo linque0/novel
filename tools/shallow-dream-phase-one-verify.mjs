@@ -1,6 +1,87 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+for (const failedStage of ['review', 'revision', 'recheck']) {
+  test('a saved candidate resumes at ' + failedStage + ' without repeating earlier calls', async () => {
+    const { runWriteReviewRepair } = await import('../src/services/ai/write-review-repair.js')
+    const input = { style: { bannedCliches: ['静止'] } }
+    const calls = []
+    let saved, phase, fail = true
+    const options = {
+      onPhase: name => { phase = name },
+      onCheckpoint: async state => { saved = JSON.parse(JSON.stringify(state)) },
+    }
+    const request = async () => {
+      calls.push(phase)
+      if (phase === 'drafting') return '时间静止。'
+      assert.equal(saved.pendingStage, phase)
+      if (fail && phase === failedStage) throw new Error('模拟超时')
+      if (phase === 'revision') return '{"edits":[{"quote":"静止","replacement":"流逝"}]}'
+      return '{"hard":[],"soft":[]}'
+    }
+    await assert.rejects(runWriteReviewRepair(input, request, options), /模拟超时/)
+    assert.equal(saved.draft, '时间静止。')
+    assert.equal(saved.candidate, failedStage === 'recheck' ? '时间流逝。' : saved.draft)
+    assert.equal(saved.pendingStage, failedStage)
+    fail = false
+    const result = await runWriteReviewRepair(input, request, { ...options, resume: saved })
+    assert.deepEqual(calls, ['drafting', 'review', 'revision', 'recheck'].flatMap(name => name === failedStage ? [name, name] : [name]))
+    assert.equal(result.draft, '时间静止。')
+    assert.equal(result.candidate, '时间流逝。')
+    assert.ok(!result.pendingStage)
+    assert.deepEqual(result.residual, [])
+  })
+}
+
+test('bad review JSON, invalid repairs and cancellation retain the last completed stage', async () => {
+  const { runWriteReviewRepair } = await import('../src/services/ai/write-review-repair.js')
+  let saved
+  const input = { style: { bannedCliches: ['静止'] } }
+  const onCheckpoint = async state => { saved = structuredClone(state) }
+  await assert.rejects(runWriteReviewRepair(input, async stage => stage === 'drafting' ? '静止。' : 'oops', { onCheckpoint }), /结构化/)
+  assert.equal(saved.pendingStage, 'review')
+  await assert.rejects(runWriteReviewRepair(input, async stage => stage === 'review' ? '{"hard":[],"soft":[]}' : '{}',
+    { onCheckpoint, resume: saved }), /局部修改/)
+  assert.equal(saved.pendingStage, 'revision')
+  const ctrl = new AbortController()
+  await assert.rejects(runWriteReviewRepair(input, async () => {
+    ctrl.abort()
+    return '{"edits":[{"quote":"静止","replacement":"流逝"}]}'
+  }, { signal: ctrl.signal, onCheckpoint, resume: saved }), { name: 'AbortError' })
+  assert.equal(saved.candidate, '静止。')
+  assert.equal(saved.pendingStage, 'revision')
+})
+
+test('inline checkpoints are isolated by book, survive reload and reject stale updates and deletion', async t => {
+  const { db } = await import('../src/db/database.js')
+  const { pendingShallowDrafts, saveShallowCheckpoint } = await import('../src/db/writing-repo.js')
+  const rows = new Map()
+  t.mock.method(db, 'transaction', async (mode, table, fn) => fn())
+  t.mock.method(db.airuns, 'put', async row => rows.set(row.id, structuredClone(row)))
+  t.mock.method(db.airuns, 'get', async id => structuredClone(rows.get(id)))
+  t.mock.method(db.airuns, 'delete', async id => rows.delete(id))
+  t.mock.method(db.airuns, 'where', index => {
+    assert.equal(index, '[workId+type]')
+    return { equals: ([workId, type]) => ({
+      sortBy: async () => structuredClone([...rows.values()].filter(row => row.workId === workId && row.type === type)),
+    }) }
+  })
+  const draft = { card:{ id:'c', workId:'book', text:'初稿' }, error:'请求失败', applying:false }
+  await saveShallowCheckpoint(draft)
+  assert.deepEqual(await pendingShallowDrafts('other'), [])
+  const [saved] = await pendingShallowDrafts('book')
+  assert.equal(saved.draft.error, '')
+  draft.card.text = '修订稿'
+  await saveShallowCheckpoint(draft)
+  await assert.rejects(saveShallowCheckpoint(saved.draft), /另一窗口/)
+  await assert.rejects(saveShallowCheckpoint(saved.draft, { remove:true }), /另一窗口/)
+  const [latest] = await pendingShallowDrafts('book')
+  assert.equal(latest.draft.card.text, '修订稿')
+  await saveShallowCheckpoint(latest.draft, { remove:true })
+  await assert.rejects(saveShallowCheckpoint(draft), /另一窗口/)
+  assert.deepEqual(await pendingShallowDrafts('book'), [])
+})
+
 test('writer receives a stable prefix; review is isolated and repair is bounded', async () => {
   const { writingMessages, runWriteReviewRepair } = await import('../src/services/ai/write-review-repair.js')
   const { hashContent } = await import('../src/services/project/text.js')

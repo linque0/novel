@@ -8,6 +8,7 @@ import { chapterHash } from '../services/project/text.js'
 import { generateShallowWriting } from '../services/ai/shallow-writing.js'
 import { shallowRun, stopShallowRun } from '../services/ai/shallow-run-state.js'
 import { buildProsePatch } from '../services/ai/prose-patch.js'
+import { saveShallowCheckpoint } from '../db/writing-repo.js'
 
 export const SHALLOW_OPERATIONS = ['智能续写', '润色改写', '扩写细节', '换种说法']
 
@@ -43,19 +44,48 @@ export const useShallowDraftStore = defineStore('shallow-draft', {
       ui.focusMode = false
       ui.aiDrawerOpen = true
     },
+    restore(saved) {
+      if (this.current || shallowRun.value || saved.card.workId !== useWorkStore().work?.id) return
+      this.byWork[saved.card.workId] = saved
+    },
     async generate() {
       const work = useWorkStore(), ai = useAiStore(), draft = this.current
-      if (!draft || this.progress || draft.applying || draft.card) return
+      if (!draft || shallowRun.value || draft.applying || (draft.card && !draft.card.shallowReview?.pendingStage)) return
       draft.error = ''
       try {
         if (work.selChapterId !== draft.anchor.chapterId) throw new Error('请回到选区所在章节')
         validateWritingAnchor(window.__ns?.editor, draft.anchor, { allowProtected: true })
-        const { card, material } = await generateShallowWriting(work, ai, draft.anchor, draft)
-        draft.card = card
-        draft.material = material
-      } catch (e) { draft.error = e.name === 'AbortError' ? '本轮已停止，可重新开始。' : e.message }
+        const { card, material } = await generateShallowWriting(work, ai, draft.anchor, {
+          ...draft, resumeCard:draft.card,
+        }, async checkpoint => {
+          Object.assign(draft, checkpoint)
+          try {
+            await saveShallowCheckpoint(draft)
+          } catch (e) {
+            throw new Error('本次稿件未能暂存，请先复制稿件。' + e.message)
+          }
+        })
+        draft.applying = true
+        try {
+          if (draft.checkpointVersion) await saveShallowCheckpoint(draft, { remove:true })
+          draft.card = card
+          draft.material = material
+        } finally { draft.applying = false }
+      } catch (e) {
+        draft.error = e.name === 'AbortError' ? (draft.card ? '已停止，保留上一步稿件。' : '本轮已停止，可重新开始。') : e.message
+      }
     },
     stop() { stopShallowRun() },
+    async discard() {
+      const draft = this.current
+      if (!draft || this.progress || draft.applying) return
+      draft.applying = true
+      try {
+        if (draft.checkpointVersion) await saveShallowCheckpoint(draft, { remove:true })
+        if (this.current === draft) delete this.byWork[draft.card.workId]
+      } catch (e) { draft.error = e.message }
+      finally { draft.applying = false }
+    },
     close() {
       if (this.progress || this.current?.applying) return
       delete this.byWork[useWorkStore().work?.id]
@@ -73,7 +103,7 @@ export const useShallowDraftStore = defineStore('shallow-draft', {
     },
     async accept(text) {
       const draft = this.current
-      if (!draft?.card || draft.applying || draft.card.status === 'applied') return
+      if (!draft?.card?.complete || this.progress || draft.applying || draft.card.status === 'applied') return
       draft.error = this.patchReason(text)
       if (draft.error) return
       draft.applying = true

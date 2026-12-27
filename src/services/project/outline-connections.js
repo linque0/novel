@@ -1,3 +1,9 @@
+// 正文速记只能编辑计划轨，已写内容纲绑定了历史正文证据。
+export function outlinePlanByRef(rows, refId) {
+  const plans = rows.filter(n => n.refId === refId && !n.deletedAt && n.outlineNature !== 'written')
+  return plans.find(n => n.kind === 'anchor' || n.kind === 'volume') || plans[0] || null
+}
+
 // Preserve connection endpoints: a junction belongs to a connection, not its owner node.
 export function outlineConnections(rows) {
   const nodes=new Map(rows.map(r=>[r.id,r])), entries=[], issues=[]

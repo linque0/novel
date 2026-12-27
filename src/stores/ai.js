@@ -28,6 +28,8 @@ import {
   switchCandidate,
 } from "../services/ai/candidates";
 import { freezeContext } from "../services/ai/novel-context";
+import { prepareDiscussion } from "../services/ai/shallow-reference.js";
+import { isPopped } from "../services/panelwindows";
 import { copy, defaultPreset } from "../services/ai/presets";
 import * as presetRepo from "../db/preset-repo";
 import { useWorkStore } from "./work";
@@ -222,8 +224,7 @@ export const useAiStore = defineStore("ai", {
     },
     presets: [],
     selectedPresetId: "novel-default",
-    pendingPrompt: "",
-    pendingRefs: {},
+    pendingDiscussion: { workId: null, text: "" },
     /* ---------- 设置（appconfig ai.* 持久化；多供应商预设） ---------- */
     providers: [], // 供应商预设数组：{ id, name, apiFormat, baseURL, enabled, models[{name,enabled}], activeModel, modelCfg, params }
     activeProviderId: "", // 当前使用中的预设 id（点列表项切换；生成参数随之切换）
@@ -870,8 +871,7 @@ export const useAiStore = defineStore("ai", {
       this.cancel();
       this.workId = workId;
       this.chat = sessions.get(workId)?.chat || [];
-      this.pendingPrompt = "";
-      this.pendingRefs = {};
+      this.pendingDiscussion = { workId, text: "" };
       this.selectedPresetId = "novel-default";
       this.loadPresets().catch((e) => {
         this.error = this.errorFrom(e);
@@ -951,10 +951,55 @@ export const useAiStore = defineStore("ai", {
       await this.loadPresets();
       window.native?.appBroadcast?.({ kind: "ai-presets-changed" });
     },
-    prepare(text, contextRefs = {}) {
-      this.pendingPrompt = text;
-      this.pendingRefs = contextRefs;
-      useUiStore().aiDrawerOpen = true;
+    prepare(text, contextRefs) {
+      const ui = useUiStore(), work = useWorkStore();
+      if (!ui.experimentalAiEnabled || !work.work) return;
+      this.switchWork(work.work.id);
+      const draft = prepareDiscussion(work, text, contextRefs);
+      if (draft.target && window.native?.appBroadcast) {
+        // 独立资料窗没有停靠列。灵感窗在浅眠未拆出时仍使用自己的讨论弹窗。
+        const panel = new URLSearchParams(location.search).get("panel")?.split(":")[0];
+        if (isPopped(work, "ai", "") || ["chapter", "outline", "lore", "characters"].includes(panel))
+          return this.handoffDiscussion(draft);
+      }
+      this.pendingDiscussion = draft;
+      ui.aiDrawerOpen = true;
+    },
+    async handoffDiscussion(draft) {
+      const { workId, text, target } = draft;
+      if (!target || !useUiStore().experimentalAiEnabled || workId !== useWorkStore().work?.id) return;
+      // 只交接输入和定位信息。接收方用自己的作品快照解析内容、版本和失效状态。
+      try {
+        const result = await window.native.appBroadcast({
+          kind: "ai-discussion-prepare", data: { workId, text, target: { ...target } },
+        });
+        if (result?.ok) {
+          if (this.pendingDiscussion === draft && draft.text === text) this.pendingDiscussion = { workId, text: "" };
+          return;
+        }
+      } catch { /* 窗口可能刚刚关闭 */ }
+      window.$msg?.warning("浅眠窗口未收到引用，请重新选择。");
+    },
+    async sendDiscussion(discussion) {
+      const draft = this.pendingDiscussion, text = draft.text.trim();
+      if (!useUiStore().experimentalAiEnabled || !text || !this.ready || this.busy ||
+          discussion.error || discussion.workId !== draft.workId || useWorkStore().work?.id !== draft.workId) return false;
+      // 拆窗已接到新引用时，旧预览不能配上新输入提交。跟随编辑器时仍由输入区解析选段。
+      const { target } = draft, { reference } = discussion;
+      if (target === null && reference) return false;
+      if (target && (target.key !== reference?.key || target.id !== reference.id ||
+          target.chapterId !== discussion.chapterId || target.selection !== reference.selection)) return false;
+      const sent = this.send(text, { discussion });
+      this.pendingDiscussion = { workId: draft.workId, text: "" };
+      const empty = this.pendingDiscussion;
+      let ok = false;
+      try {
+        ok = await sent;
+        return ok;
+      } finally {
+        // 未发出去时保留原输入，但不能覆盖作者已准备的下一条或带入另一部作品。
+        if (!ok && this.pendingDiscussion === empty && !empty.text) this.pendingDiscussion = draft;
+      }
     },
     cancel() {
       stopShallowRun();
@@ -1503,6 +1548,7 @@ export const useAiStore = defineStore("ai", {
     continueMessage(msg) {
       return this.send("", {
         generationType: "continue",
+        discussion: msg.source.discussion,
         scope: msg.source.scope,
         contextRefs: {
           ...msg.source.refs,
@@ -1523,6 +1569,7 @@ export const useAiStore = defineStore("ai", {
         question?.rawContent || question?.content || "重新生成上一条回复",
         {
           generationType: "swipe",
+          discussion: msg.source.discussion,
           scope: msg.source.scope,
           contextRefs: {
             ...msg.source.refs,

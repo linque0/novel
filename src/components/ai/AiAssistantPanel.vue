@@ -28,14 +28,20 @@ import { useCreativeWorkflowStore } from '../../stores/creative-workflow.js'
 import WritingWorkspace from './WritingWorkspace.vue'
 import AssistantTaskParameters from './AssistantTaskParameters.vue'
 import ShallowDraftPanel from './ShallowDraftPanel.vue'
+import ShallowReference from './ShallowReference.vue'
+import SettingsWorkspace from '../skins/latent/settings/SettingsWorkspace.vue'
+import { useShallowDiscussion } from '../../composables/useShallowDiscussion.js'
 import { useShallowDraftStore } from '../../stores/shallow-draft.js'
 
 const ai=useAiStore(),work=useWorkStore(),ui=useUiStore(),writing=useWritingStore(),task=useAssistantTaskStore()
 const creative=useCreativeWorkflowStore(),stageSettingsOpen=ref(false)
 const shallow=useShallowDraftStore()
+const showDraft=ref(!!shallow.current)
+watch(()=>shallow.current,current=>{showDraft.value=!!current})
 const nsPlugin=__NS_PLUGIN__
 const writingPhases={assembling:'正在整理本轮资料…',drafting:'正在按本轮文风起草…',review:'正在核查设定与人物一致性…',revision:'正在定向修正硬冲突…',recheck:'正在复核修订稿…'}
-const question=ref(ai.pendingPrompt||''),refs=ref({...ai.pendingRefs}),knowledgeOpen=ref(false),evaluationOpen=ref(false),draftPreview=ref(null),chatPane=ref(null),composer=ref(null),uiError=ref(''),newContent=ref(false),nearEnd=ref(true),panelWidth=ref(400),root=ref(null),modelOpen=ref(false),presetOpen=ref(false)
+const { draft:question, discussion, selection }=useShallowDiscussion()
+const modelSettings=ref(false),knowledgeOpen=ref(false),evaluationOpen=ref(false),draftPreview=ref(null),chatPane=ref(null),composer=ref(null),uiError=ref(''),newContent=ref(false),nearEnd=ref(true),panelWidth=ref(400),root=ref(null),modelOpen=ref(false),presetOpen=ref(false)
 const session=computed(()=>writing.active)
 const palettes={
   original:{bg:'#f8f6ef',raised:'#fffdf8',ink:'#34332e',muted:'#625f56',line:'#e2ded2',accent:'#896e4e',selected:'#f0eadc'},
@@ -51,9 +57,9 @@ const taskOptions=computed(()=>[{label:'作品讨论',value:'discussion'},{label
 const taskType=computed(()=>task.mode==='discussion'?'discussion':task.mode==='writing'?session.value?.operation||'chapter.continue':task.type)
 const taskLabel=computed(()=>task.mode==='discussion'?'作品讨论':TASK_PROFILES[taskType.value]?.label||'创作任务')
 const text=computed({get:()=>task.mode==='writing'?session.value?.requirement||'':task.mode==='task'?task.requirement:question.value,set:value=>{if(task.mode==='writing'&&session.value){session.value.requirement=value;writing.changed(session.value)}else if(task.mode==='task')task.requirement=value;else question.value=value}})
-const contextLabel=computed(()=>task.mode==='writing'&&session.value?session.value.chapterTitle+' · '+session.value.anchor.label:task.mode==='task'?(work.chapters.find(c=>c.id===task.chapterId)?.title||'作品资料'):(work.chapters.find(c=>c.id===(refs.value.chapterId||work.selChapterId))?.title||work.work?.title||''))
+const contextLabel=computed(()=>task.mode==='writing'&&session.value?session.value.chapterTitle+' · '+session.value.anchor.label:task.mode==='task'?(work.chapters.find(c=>c.id===task.chapterId)?.title||'作品资料'):work.work?.title||'')
 const sendLabel=computed(()=>task.mode==='discussion'?'发送讨论':task.mode==='task'?'生成待确认结果':session.value?.operation==='chapter.rewrite'?'生成选段改写':session.value?.directions.length?'按所选方向续写':'生成剧情方向')
-const canSend=computed(()=>{if(ai.busy||!ai.ready)return false;if(task.mode==='discussion')return !!question.value.trim();if(task.mode==='task')return !!task.type;const s=session.value;if(!s||s.running)return false;if(s.operation==='chapter.rewrite'||!s.directions.length)return true;const d=s.directions.find(d=>d.id===s.selectedId);return !!(d?.complete&&d.draft.title.trim()&&d.draft.development.trim())})
+const canSend=computed(()=>{if(ai.busy||!ai.ready)return false;if(task.mode==='discussion')return !!question.value.trim()&&!discussion.value.error;if(task.mode==='task')return !!task.type;const s=session.value;if(!s||s.running)return false;if(s.operation==='chapter.rewrite'||!s.directions.length)return true;const d=s.directions.find(d=>d.id===s.selectedId);return !!(d?.complete&&d.draft.title.trim()&&d.draft.development.trim())})
 const directionOwner=computed(()=>directionMessageId(ai.chat,session.value))
 const recovered=computed(()=>showRecoveredWriting(ai.chat,session.value))
 const recoveredCandidates=computed(()=>session.value?.candidates.filter(c=>!ai.chat.some(m=>m.workId===session.value.workId&&m.cards?.some(card=>card.id===c.id)))||[])
@@ -63,8 +69,14 @@ const canonical=card=>!!session.value?.candidates.some(c=>c.id===card.id)
 const call=fn=>Promise.resolve().then(fn).catch(e=>{uiError.value=e.message})
 async function openAgentWorkbench(){await autosave.flushAll();if(new URLSearchParams(location.search).has('panel')){const r=await window.native?.panelOpen?.({type:'agent',workId:work.work.id,entityId:''});if(!r?.ok)throw new Error('正文编辑权已在其他窗口，请先关闭正文窗口')}else ui.workbenchMode='agent';task.openParameters=false}
 
-watch(()=>ai.pendingPrompt,v=>{if(v){question.value=v;refs.value={...ai.pendingRefs};task.mode='discussion'}})
-watch(()=>work.work?.id,id=>{question.value='';refs.value={};if(task.workId!==id)task.reset(id);if(id)writing.load(id).then(()=>writing.reconcile()).catch(e=>{uiError.value=e.message})},{immediate:true})
+watch(()=>work.work?.id,id=>{modelSettings.value=false;if(task.workId!==id)task.reset(id);if(id)writing.load(id).then(()=>writing.reconcile()).catch(e=>{uiError.value=e.message})},{immediate:true})
+watch(()=>ai.pendingDiscussion,pending=>{
+  if(!pending.text&&!pending.target)return
+  showDraft.value=false
+  writing.visible=false
+  task.mode='discussion';task.openParameters=false
+  nextTick(()=>composer.value?.focus())
+},{immediate:true})
 watch(()=>[writing.visible,session.value?.id],([visible])=>{if(visible&&session.value){task.mode='writing';task.openParameters=false;nextTick(()=>composer.value?.focus())}else if(task.mode==='writing')task.mode='discussion'})
 watch(()=>task.focusRevision,()=>nextTick(()=>composer.value?.focus()))
 
@@ -78,16 +90,9 @@ let observer
 onMounted(async()=>{observer=new ResizeObserver(entries=>{panelWidth.value=entries[0].contentRect.width});if(root.value)observer.observe(root.value);if(work.work)ai.switchWork(work.work.id);if(!ai.loaded)await ai.loadSettings();await ai.loadPresets();if(writing.visible&&session.value)task.mode='writing'})
 onBeforeUnmount(()=>observer?.disconnect())
 
-async function discuss(){
-  const value=question.value.trim();if(!value||ai.busy||!ai.ready)return
-  const contextRefs={...refs.value},editor=window.__ns?.editor
-  if(!contextRefs.chapterId)contextRefs.chapterId=work.selChapterId
-  if(!contextRefs.selection&&editor&&!editor.isDestroyed&&work.selChapterId===contextRefs.chapterId){const s=editor.state.selection;if(!s.empty)contextRefs.selection=editor.state.doc.textBetween(s.from,s.to,'\n')}
-  question.value='';refs.value={};ai.pendingPrompt='';ai.pendingRefs={};await ai.send(value,{contextRefs})
-}
 async function submit(){
   if(!canSend.value)return;task.openParameters=false;uiError.value='';nearEnd.value=true
-  if(task.mode==='discussion')await discuss()
+  if(task.mode==='discussion')await ai.sendDiscussion(discussion.value)
   else if(task.mode==='task')await task.start()
   else if(session.value?.operation==='chapter.rewrite'||session.value?.directions.length)await writing.startDraft()
   else await writing.startDirections()
@@ -102,7 +107,7 @@ function onMenusKeydown(event){
 function onKeyDown(event){if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229){event.preventDefault();call(submit)}}
 async function openPanel(spec,label){if(!window.native?.panelOpen){window.$msg?.info(`${label}窗口仅桌面版可用，网页版暂不支持`);return}try{const r=await window.native.panelOpen(spec);if(!r?.ok)window.$msg?.error(`${label}窗口打开失败（${r?.reason||'未知原因'}）。若刚更新过主进程代码，重启应用后再试。`)}catch(e){window.$msg?.error(`${label}窗口打开失败：${e?.message||e}`)}}
 function presets(){task.openParameters=false;openPanel({type:'ai-presets',workId:work.work?.id||'__global__',entityId:work.selChapterId||''},'预设编辑')}
-function settings(){openPanel({type:'settings',workId:work.work?.id||'__global__',entityId:'ai'},'模型设置')}
+function settings(){modelOpen.value=false;modelSettings.value=ui.experimentalAiEnabled}
 function draft(msg,event){const body=event.currentTarget.closest('.chat-message')?.querySelector('.chat-body'),selection=window.getSelection();const selected=selection&&body?.contains(selection.anchorNode)&&body?.contains(selection.focusNode)?selection.toString():'';draftPreview.value={msg,index:msg.activeCandidate||0,text:selected||plainChat(msg.content),selected:!!selected}}
 function acceptDraft(){try{const p=draftPreview.value;if((p.msg.activeCandidate||0)!==p.index)throw new Error('候选已切换，请重新预览');ai.draftFromMessage(p.msg,p.text,{visibleSelection:p.selected});draftPreview.value=null}catch(e){window.$msg?.warning(e.message)}}
 async function dismiss(msg,id){try{await ai.dismissCard(msg,id)}catch(e){window.$msg?.warning(e.message)}}
@@ -112,13 +117,20 @@ function continueDraft(card){task.mode='writing';call(()=>writing.startDraft({pa
 </script>
 
 <template>
-  <NConfigProvider :theme="theme" :theme-overrides="themeOverrides" class="ai-panel agent-panel" :style="variables">
-    <ShallowDraftPanel v-if="shallow.current && !nsPlugin" />
-    <div v-show="!shallow.current" ref="root" class="agent-layout" @keydown="onMenusKeydown" :class="{'agent-narrow':panelWidth<350}">
+  <NConfigProvider v-if="ui.experimentalAiEnabled" :theme="theme" :theme-overrides="themeOverrides" class="ai-panel agent-panel" :style="variables">
+    <SettingsWorkspace v-if="modelSettings" dream-mode="浅眠" @close="modelSettings=false" />
+    <NButton v-if="showDraft && !ai.ready" size="small" text @click="settings">模型设置</NButton>
+    <ShallowDraftPanel v-if="shallow.current && !nsPlugin" v-show="showDraft" />
+    <div v-show="!showDraft" ref="root" class="agent-layout" @keydown="onMenusKeydown" :class="{'agent-narrow':panelWidth<350}">
+      <NButton v-if="shallow.current" size="small" @click="showDraft=true">回到正文创作</NButton>
       <div ref="chatPane" class="chat-scroll agent-conversation" role="log" aria-label="与恍然梦的对话" @scroll="onScroll">
         <div v-if="!ai.chat.length&&!recovered" class="agent-empty"><span class="agent-empty-mark" aria-hidden="true">✧</span><h3>让故事，向前一步。</h3><p>聊聊作品，或从下方选择创作任务。</p></div>
         <article v-for="msg in ai.chat" :key="msg.id||msg.ts" class="chat-message" :class="msg.role" :data-message-id="msg.id">
           <div v-if="msg.role==='assistant'" class="message-head"><span class="agent-avatar" aria-hidden="true">✧</span><span>恍然梦</span><span v-if="msg.source?.taskRequest" class="agent-message-kind">{{TASK_PROFILES[msg.source.taskRequest.type]?.label}}</span><span v-if="msg.streaming" class="agent-generating">生成中</span></div>
+          <details v-if="msg.role==='user' && msg.source?.discussion?.reference" class="scope">
+            <summary>{{msg.source.discussion.reference.type}} · {{msg.source.discussion.reference.name}}</summary>
+            {{msg.source.discussion.reference.source}} · 版本 {{msg.source.discussion.reference.hash}}
+          </details>
           <div v-if="msg.displayText??msg.content" class="message-text chat-body" v-html="renderChat(msg.displayText??msg.content)"></div>
           <WritingWorkspace v-if="msg.id===directionOwner&&session?.directions.length" :session="session" />
           <div v-if="msg.role==='assistant'&&msg.candidates?.length>1" class="candidate-controls"><NButton size="tiny" quaternary :disabled="ai.busy||msg.activeCandidate===0" @click="ai.selectCandidate(msg,msg.activeCandidate-1)">‹</NButton><span>候选 {{(msg.activeCandidate||0)+1}} / {{msg.candidates.length}}</span><NButton size="tiny" quaternary :disabled="ai.busy||msg.activeCandidate>=msg.candidates.length-1" @click="ai.selectCandidate(msg,msg.activeCandidate+1)">›</NButton></div>
@@ -141,10 +153,11 @@ function continueDraft(card){task.mode='writing';call(()=>writing.startDraft({pa
       <div class="agent-compose-area">
         <button v-if="newContent" class="agent-new-content" @click="jumpToEnd">有新内容 ↓</button>
         <p v-for="error in errors" :key="error" class="agent-error" role="alert">{{error}}</p>
-        <p v-if="!ai.ready" class="agent-setup">配置模型后即可开始。<NButton size="tiny" text @click="settings">模型设置 ↗</NButton></p>
+        <p v-if="!ai.ready" class="agent-setup">配置模型后即可开始。<NButton size="tiny" text @click="settings">模型设置</NButton></p>
         <details v-if="session?.recoveryNotice" class="agent-recovery"><summary>本窗口修改已另存</summary>{{session.recoveryNotice}}</details>
         <div class="agent-composer compose">
-          <div class="agent-context-row"><button class="agent-task-chip" :title="taskLabel+' · '+contextLabel" @click="task.openParameters=!task.openParameters">{{taskLabel}} <OIcon name="caret-down" :size="11" /></button><span v-if="contextLabel" class="agent-context" :title="contextLabel">{{contextLabel}}</span><span v-if="refs.selection||task.selection||task.mode==='writing'&&session?.anchor.selection" class="agent-context-selection">含选段</span></div>
+          <div class="agent-context-row"><button class="agent-task-chip" :title="taskLabel+' · '+contextLabel" @click="task.openParameters=!task.openParameters">{{taskLabel}} <OIcon name="caret-down" :size="11" /></button><span v-if="contextLabel" class="agent-context" :title="contextLabel">{{contextLabel}}</span><span v-if="task.mode==='task'&&task.selection||task.mode==='writing'&&session?.anchor.selection" class="agent-context-selection">含选段</span></div>
+          <ShallowReference v-if="task.mode==='discussion'" :discussion="discussion" :selection="selection" />
           <NInput ref="composer" v-model:value="text" class="agent-prompt" type="textarea" :autosize="{minRows:2,maxRows:8}" :disabled="task.mode==='task'&&ai.busy" :placeholder="task.mode==='discussion'?'描述你的想法…':'本次目标、视角、篇幅与需要保留的内容…'" aria-label="发送给恍然梦的内容" @keydown="onKeyDown" />
           <div class="agent-composer-controls">
             <NPopover v-model:show="task.openParameters" trigger="click" placement="top-start" :show-arrow="false" :to="false" style="width:min(330px,calc(100vw - 44px));max-height:65vh;overflow:auto" class="agent-function-popover">

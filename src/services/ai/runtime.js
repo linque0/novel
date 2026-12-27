@@ -7,7 +7,7 @@ import { useAiStore } from "../../stores/ai";
 import { useUiStore } from "../../stores/ui";
 import { useWorkStore } from "../../stores/work";
 import { autosave } from "../autosave";
-import { db } from "../../db/database";
+import { readAiSourceRow } from "../../db/ai-repo.js";
 import { installProjectionPipeline, queueProjection } from '../project/pipeline.js';
 import { canExecuteCreativeHere } from './workbench-view.js';
 
@@ -100,7 +100,8 @@ export async function handleAiEvent({ kind, data }) {
     data.origin !== autosave.origin &&
     !autosave.hasPending(data.table, data.id)
   ) {
-    const row = await db.table(data.table).get(data.id);
+    const row = await readAiSourceRow(data.workId, data.table, data.id);
+    if (work.work?.id !== data.workId || autosave.hasPending(data.table, data.id)) return;
     const current = data.table==='works'?work.work:work[data.table]?.find((r) => r.id === data.id);
     if (current && row) Object.assign(current, row);
     else if (row && Array.isArray(work[data.table])) work[data.table].push(row);

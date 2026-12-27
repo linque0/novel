@@ -4,14 +4,14 @@
 import { projectBook, orderedChapters } from '../project/normalize.js'
 import { chapterHash, rowHash, hashContent } from '../project/text.js'
 import { taskProfile, normalizeTaskRequest } from './task-profiles.js'
+import { layoutWrittenOutline, validateOutlineGraph } from './outline-layout.js'
 
 export const TASK_OUTPUT_TOOLS = ['submit_chapter_plan','submit_review','submit_recheck','submit_plot_directions','submit_chapter','submit_outline_plan','submit_written_outline','submit_lore','submit_characters','submit_inspiration','submit_memory','submit_draft','submit_proposal']
 const str = (v, max = 20000) => { if (typeof v !== 'string' || v.length > max) throw new Error('文本字段格式或长度无效'); return v.trim() }
 const list = (v, max = 30) => { if (!Array.isArray(v) || v.length > max) throw new Error('列表格式或数量无效'); return v }
 const object = v => { if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('提案应为对象'); return v }
 const aliasesOf = c => [c.name, ...String(c.aliases || '').split(/[、，,/\s]+/)].filter(Boolean)
-export function taskEvidence(refs, work, frozen, required = false) {
-  const docs = projectBook(work).docs
+export function taskEvidence(refs, work, frozen, required = false, docs = projectBook(work).docs) {
   const result = list(refs || [], 100).map(ref => {
     const type = ref.sourceType === 'lore' ? 'mubu' : ref.sourceType === 'outline' ? 'olnode' : ref.sourceType
     const doc = docs.find(d => d.sourceType === type && d.sourceId === ref.sourceId && (!ref.docId || d.id === ref.docId))
@@ -29,9 +29,11 @@ export function taskEvidence(refs, work, frozen, required = false) {
 }
 export function workflowProposal(data, work, frozen, runId, messageId) {
   object(data)
-  if (JSON.stringify(data).length>200000) throw new Error('提案超过大小上限')
   const task = frozen.taskRequest, p = taskProfile(task.type)
-  const evidence = taskEvidence(data.evidence, work, frozen, p.extraction)
+  const graph = task.type === 'outline.summarize' && data.graph
+  if (JSON.stringify(data).length > (graph ? 2000000 : 200000)) throw new Error('提案超过大小上限')
+  const docs = projectBook(work).docs
+  const evidence = taskEvidence(data.evidence, work, frozen, p.extraction, docs)
   const warnings = list(data.warnings || [], 20).map(v => str(v, 2000))
   const review = str(data.review || '未提供语义核查，请作者检查。', 6000)
   let payload
@@ -39,17 +41,18 @@ export function workflowProposal(data, work, frozen, runId, messageId) {
     let total = 0
     const node = (n,depth = 0) => {
       object(n)
-      if (++total > 100 || depth > 5) throw new Error('大纲层级或数量超限')
+      if (++total > (graph ? 1000 : 100) || depth > 5) throw new Error('大纲层级或数量超限')
       const title = str(n.title, 300); if (!title) throw new Error('大纲标题为空')
       const chapterId = n.chapterId || null
       if (chapterId && !frozen.allowedIds.includes(chapterId)) throw new Error('大纲关联章节越界')
       if (p.extraction && !chapterId && !(n.children?.length)) throw new Error('已写内容纲叶节点须关联来源章节')
-      const refs = taskEvidence(n.evidence,work,frozen,p.extraction)
+      const refs = taskEvidence(n.evidence,work,frozen,p.extraction,docs)
       if (p.extraction && chapterId && !refs.some(r => r.sourceType === 'chapter' && r.sourceId === chapterId)) throw new Error('纲点证据未对应关联章节')
       return { title, points: str(n.points || ''), chapterId, evidence: refs, children: list(n.children || []).map(c => node(c,depth + 1)) }
     }
-    const nodes = list(data.nodes); if (!nodes.length) throw new Error('大纲节点为空')
+    const nodes = list(data.nodes,graph ? 1000 : 30); if (!nodes.length) throw new Error('大纲节点为空')
     payload = { nodes: nodes.map(n => node(n)), nature: p.extraction ? 'written' : 'plan' }
+    if (graph) payload.graph = validateOutlineGraph(graph,payload.nodes,task.chapterIds)
   } else if (p.module === 'lore') {
     const entries = list(data.entries)
     if (!entries.length) throw new Error('设定提案为空')
@@ -100,7 +103,7 @@ export function workflowProposal(data, work, frozen, runId, messageId) {
       return { id:r.id || null, from:r.from, to:r.to, label:str(r.label,200), chapterId, knownBy:str(r.knownBy || '',1000), evidence:taskEvidence(r.evidence,work,frozen,p.extraction) }
     })
     const states = list(data.states || [],50).map(s => {
-      if (!refs.has(s.character) || !frozen.allowedIds.includes(s.chapterId) || !['伤势','能力','情感','立场','关系'].includes(s.dimension)) throw new Error('人物状态的身份、章节或维度无效')
+      if (!refs.has(s.character) || !frozen.allowedIds.includes(s.chapterId) || !['伤势','能力','情感','立场','关系','物品','知情'].includes(s.dimension)) throw new Error('人物状态的身份、章节或维度无效')
       if (task.type === 'character.design') throw new Error('人物设计不能登记尚未发生的阶段状态')
       if (task.type === 'character.revise' && s.character !== task.targetId) throw new Error('状态须属于选定人物')
       const change=str(s.change,2000),evidence=taskEvidence(s.evidence,work,frozen,true)
@@ -153,7 +156,9 @@ export function workflowChanges(card, work, {includeLinks = false} = {}) {
   const create = extra => ({id:crypto.randomUUID(),workId:card.workId,createdAt:time,updatedAt:time,deletedAt:null,...extra})
   const sort = (table,parentId) => Math.max(-1000,...work[table].filter(r => !r.deletedAt && (r.parentId || null) === parentId).map(r => r.sortOrder || 0)) + 1000
   const data = checked.payload
-  if (p.module === 'outline') {
+  if (data.graph) {
+    for (const row of layoutWrittenOutline(work,data,create,task.targetId)) add('olnodes',row)
+  } else if (p.module === 'outline') {
     const walk = (nodes,parentId) => nodes.forEach((n,i) => {
       const row = create({parentId,refId:n.chapterId,kind:'event',title:n.title,text:n.points,html:null,fold:false,sortOrder:sort('olnodes',parentId)+i*1000,canvasX:null,canvasY:null,w:null,h:null,shape:'process',pin:false,rels:[],outlineNature:data.nature,evidence:n.evidence,sourceChapterVersions:n.evidence.filter(e=>e.sourceType==='chapter').map(e=>({id:e.sourceId,hash:e.sourceHash})),progress:data.nature==='written'?'completed':'planned'})
       add('olnodes',row);walk(n.children,row.id)

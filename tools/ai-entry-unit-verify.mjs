@@ -6,6 +6,12 @@ const ui={workbenchMode:'writing',aiDrawerOpen:false,focusMode:true,readMode:tru
 const work={work:{id:'w'},selChapterId:'c'}
 let flushes=0,focused=0
 await dream({ui,work,flush:async()=>flushes++})
+await light({ui,work,flush:async()=>flushes++})
+assert.equal(ui.workbenchMode,'writing')
+assert.equal(ui.aiDrawerOpen,false)
+assert.equal(flushes,0)
+ui.experimentalAiEnabled=true
+await dream({ui,work,flush:async()=>flushes++})
 assert.equal(ui.workbenchMode,'agent');assert.equal(ui.aiDrawerOpen,false);assert.equal(work.selChapterId,'c');assert.equal(ui.focusMode,false)
 await light({ui,work,flush:async()=>flushes++})
 assert.equal(ui.workbenchMode,'writing');assert.equal(ui.aiDrawerOpen,true)

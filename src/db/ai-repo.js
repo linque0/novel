@@ -11,6 +11,12 @@ const json = (value) => JSON.parse(JSON.stringify(value))
 export async function aiRows(table, workId) {
   return db.table(table).where('workId').equals(workId).toArray()
 }
+// 跨窗变更只携带主键。回读时复核行的归属，不能把另一作品的同名条目并入当前快照。
+export async function readAiSourceRow(workId, table, id) {
+  if (!workId || !id || !SOURCE_TABLES.includes(table)) return
+  const row = await db.table(table).get(id)
+  if ((table === 'works' ? row?.id : row?.workId) === workId) return row
+}
 export const kbRows = (workId) => aiRows('aikb', workId)
 export const kbMeta = (workId) => aiRows('aikbmeta', workId)
 export const decisions = (workId) => aiRows('aidecisions', workId)
@@ -26,7 +32,8 @@ export async function replaceChapterKnowledge(workId, chapterId, cards, meta, ex
       const run = await db.airuns.get(meta.runId)
       if (!run || run.owner !== meta.owner || run.status !== 'running' || run.leaseUntil < now()) throw new Error('知识库任务租约已失效')
     }
-    await db.aikb.where('[workId+chapterId]').equals([workId, chapterId]).delete()
+    // 后台重建只替换提取结果，作者另行核准的状态由来源哈希和撤销记录管理。
+    await db.aikb.where('[workId+chapterId]').equals([workId, chapterId]).filter(row => !row.taskMemory).delete()
     if (cards.length) await db.aikb.bulkPut(json(cards))
     await db.aikbmeta.put(json(meta))
   })

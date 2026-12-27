@@ -8,6 +8,7 @@ import { useWorkStore } from '../../stores/work'
 import { useAiStore } from '../../stores/ai'
 import { useWritingStore } from '../../stores/writing.js'
 import { taskApplyActions } from '../../services/ai/task-profiles.js'
+import { pendingStageLabels } from '../../services/ai/write-review-repair.js'
 import EvidenceList from './EvidenceList.vue'
 import { useCreativeWorkflowStore } from '../../stores/creative-workflow.js'
 const props = defineProps({ card: { type: Object, required: true },workflowControls:{type:Boolean,default:false} }),
@@ -24,6 +25,8 @@ const emit=defineEmits(['change','continue-draft','continue-saved'])
 const preview=ref(false),useFrozenDirection=ref(false)
 const draftText=computed({get:()=>props.card.editText??props.card.text,set:v=>{props.card.editText=v;emit('change')}})
 const anchor=computed(()=>props.card.source?.taskRequest?.writingAnchor)
+const pending = computed(() => pendingStageLabels[props.card.shallowReview?.pendingStage])
+const writing = useWritingStore()
 const applied = computed(() => props.card.status === 'applied'),
   canApply = computed(() => props.card.complete && !applied.value && props.card.status!=='rejected' && !busy.value && !ai.busy)
 const allowed = action => !props.card.taskType || taskApplyActions(props.card.taskType,props.card.original,anchor.value).includes(action)
@@ -87,9 +90,9 @@ function more(key){if(key==='copy')copyText();if(key==='memory')extractMemory()}
     <p v-if="card.summary" class="draft-summary">{{ card.summary }}</p>
     <p class="target">
       {{ card.anchorLabel || '未关联章节' }} · {{ draftText.length }} 字 ·
-      {{ applied ? '已保存' : card.complete ? '完整草稿' : '尚未完整，先继续生成' }}
+      {{ pending ? '待' + pending : applied ? '已保存' : card.complete ? '完整草稿' : '尚未完整，先继续生成' }}
     </p>
-    <template v-if="anchor"><p>{{ anchor.label }}</p><label>编辑待采纳正文<NInput v-model:value="draftText" type="textarea" :disabled="applied||busy" :autosize="{minRows:5,maxRows:18}" /></label><NButton size="tiny" @click="preview=!preview">{{preview?'关闭预览':'对照与接入预览'}}</NButton><div v-if="preview" class="writing-preview"><small>前文（预览，不改正文）</small><pre>{{anchor.left}}</pre><template v-if="card.original"><small>原选段</small><pre>{{card.original}}</pre></template><small>待采纳内容</small><pre class="preview-new">{{draftText}}</pre><small>后文</small><pre>{{anchor.right}}</pre></div><details v-if="card.source?.taskRequest?.selectedDirection"><summary>本候选采用的剧情方向</summary><p>{{card.source.taskRequest.selectedDirection.title}} · v{{card.source.taskRequest.selectedDirection.revision+1}}</p><pre>{{card.source.taskRequest.selectedDirection.development}}</pre><label><input v-model="useFrozenDirection" type="checkbox" />即使方向卡已修改，仍采用本候选绑定的这一版方向</label></details></template>
+    <template v-if="anchor"><p>{{ anchor.label }}</p><label>编辑待采纳正文<NInput v-model:value="draftText" type="textarea" :disabled="applied || busy || !!pending" :autosize="{minRows:5,maxRows:18}" /></label><NButton size="tiny" @click="preview=!preview">{{preview?'关闭预览':'对照与接入预览'}}</NButton><div v-if="preview" class="writing-preview"><small>前文（预览，不改正文）</small><pre>{{anchor.left}}</pre><template v-if="card.original"><small>原选段</small><pre>{{card.original}}</pre></template><small>待采纳内容</small><pre class="preview-new">{{draftText}}</pre><small>后文</small><pre>{{anchor.right}}</pre></div><details v-if="card.source?.taskRequest?.selectedDirection"><summary>本候选采用的剧情方向</summary><p>{{card.source.taskRequest.selectedDirection.title}} · v{{card.source.taskRequest.selectedDirection.revision+1}}</p><pre>{{card.source.taskRequest.selectedDirection.development}}</pre><label><input v-model="useFrozenDirection" type="checkbox" />即使方向卡已修改，仍采用本候选绑定的这一版方向</label></details></template>
     <details v-else>
       <summary>展开正文</summary>
       <pre>{{ card.text }}</pre>
@@ -97,16 +100,17 @@ function more(key){if(key==='copy')copyText();if(key==='memory')extractMemory()}
     <EvidenceList :evidence="card.evidence || []" />
     <p v-for="(w,i) in card.warnings || []" :key="i">{{ w }}</p>
     <details v-if="card.review"><summary>核查说明</summary><pre>{{ card.review }}</pre></details>
-    <details v-if="card.shallowReview" :open="!!card.shallowReview.residual.length">
-      <summary>{{ card.shallowReview.residual.length ? '有待判断的问题' : '核查通过' }} · 核查与自动修正</summary>
-      <p v-for="(issue,i) in card.shallowReview.residual" :key="i">{{ issue.reason }} · {{ issue.quote }}</p>
+    <details v-if="card.shallowReview" :open="!!pending || !!card.shallowReview.residual.length">
+      <summary>{{ pending ? '待' + pending : card.shallowReview.residual.length ? '有待判断的问题' : '核查通过' }} · 核查与自动修正</summary>
+      <NButton v-if="pending && workflowControls" size="small" :disabled="busy || ai.busy || !ai.ready || ai.privacy || writing.active?.running" @click="writing.startDraft({retry:card})">重试{{ pending }}</NButton>
+      <p v-for="(issue,i) in card.shallowReview.residual" :key="i">{{ pending ? '初稿问题 · ' : '' }}{{ issue.reason }} · {{ issue.quote }}</p>
       <p v-for="(note,i) in card.shallowReview.soft" :key="'note-'+i">{{ note }}</p>
       <details v-if="card.shallowReview.hard.length">
         <summary>查看初稿对照</summary>
         <pre>{{ card.shallowReview.draft }}</pre>
         <p v-for="(issue,i) in card.shallowReview.hard" :key="i">{{ issue.reason }} · {{ issue.quote }}</p>
-        <NButton size="tiny" :disabled="applied||busy" @click="draftText=card.shallowReview.draft">选用初稿</NButton>
-        <NButton size="tiny" :disabled="applied||busy" @click="draftText=card.text">恢复最终候选</NButton>
+        <NButton v-if="!pending" size="tiny" :disabled="applied||busy" @click="draftText=card.shallowReview.draft">选用初稿</NButton>
+        <NButton v-if="!pending" size="tiny" :disabled="applied||busy" @click="draftText=card.text">恢复最终候选</NButton>
       </details>
     </details>
     <div class="actions">
@@ -116,7 +120,7 @@ function more(key){if(key==='copy')copyText();if(key==='memory')extractMemory()}
       ><NButton v-if="allowed('replace')" type="primary" size="small" :disabled="!canApply || !card.original" @click="open('replace')">替换选段</NButton
       ><NButton v-if="allowed('newchapter')" size="tiny" :disabled="!canApply" @click="open('newchapter')">保存为新章节</NButton
       ><NButton v-if="card.auditId && applied" size="small" quaternary :disabled="busy||ai.busy" @click="undo">撤销应用</NButton>
-      <NButton v-if="workflowControls&&anchor&&card.taskType==='chapter.continue'&&!applied" size="tiny" :disabled="busy||ai.busy||!draftText.trim()" @click="emit('continue-draft',card)">接着写草稿</NButton>
+      <NButton v-if="workflowControls&&anchor&&card.taskType==='chapter.continue'&&!applied&&!pending" size="tiny" :disabled="busy||ai.busy||!draftText.trim()" @click="emit('continue-draft',card)">接着写草稿</NButton>
       <NButton v-if="workflowControls&&anchor&&applied" size="tiny" :disabled="busy||ai.busy" @click="emit('continue-saved',card)">采纳后再续写</NButton>
       <NDropdown trigger="click" :options="moreActions" @select="more"><NButton size="small" quaternary aria-label="正文候选更多操作">•••</NButton></NDropdown>
     </div>

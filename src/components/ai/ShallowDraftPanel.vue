@@ -6,6 +6,8 @@ import { useShallowDraftStore, SHALLOW_OPERATIONS } from '../../stores/shallow-d
 import { loreConstraintAdapter, characterConstraintAdapter, shallowOutline } from '../../services/ai/shallow-constraints.js'
 import { ordered } from '../../services/ai/knowledge.js'
 import { proseEdits } from '../../services/ai/prose-diff.js'
+import { pendingStageLabels } from '../../services/ai/write-review-repair.js'
+import { pendingShallowDrafts } from '../../db/writing-repo.js'
 import ShallowStyleProfile from './ShallowStyleProfile.vue'
 
 const emit = defineEmits(['close'])
@@ -14,6 +16,8 @@ const styleOpen = ref(false), root = ref(null), display = ref('diff'), version =
 const draft = computed(() => shallow.current)
 const card = computed(() => draft.value?.card)
 const progress = computed(() => shallow.progress)
+const pending = computed(() => pendingStageLabels[card.value?.shallowReview?.pendingStage])
+const savedDrafts = ref([])
 const busy = computed(() => !!progress.value || !!draft.value?.applying)
 const phases = {
   assembling: '正在整理本轮资料…', drafting: '正在按本轮文风起草…', review: '正在核查设定与人物一致性…',
@@ -42,7 +46,7 @@ const initial = computed(() => version.value === 'initial')
 const raw = computed(() => initial.value ? card.value?.shallowReview.draft || '' : card.value?.text || '')
 const candidate = computed(() => edited.value)
 const reason = computed(() => {
-  if (!card.value) return ''
+  if (!card.value || pending.value) return ''
   void shallow.editorRevision
   return shallow.patchReason(candidate.value)
 })
@@ -58,13 +62,17 @@ const segments = computed(() => {
   if (from < original.length) result.push({ tag:'span', value:original.slice(from) })
   return result
 })
-const issues = computed(() => initial.value ? card.value?.shallowReview.hard : card.value?.shallowReview.residual)
+const issues = computed(() => {
+  const review = card.value?.shallowReview
+  if (initial.value) return review?.hard
+  return review?.pendingStage === 'recheck' ? [] : review?.residual
+})
 const labels = {
   LORE_VIOLATION:'设定冲突', CHARACTER_OOC:'人物偏离', STATE_INVENTORY_MISMATCH:'状态或物品冲突',
   EPISTEMIC_LEAK:'知情或剧透冲突', STYLE_SEVERE_DRIFT:'文风硬冲突',
 }
 watch(() => card.value?.id, () => { version.value = 'final'; display.value = 'diff'; edited.value = raw.value })
-watch(raw, text => { edited.value = text })
+watch(raw, text => { edited.value = text }, { immediate:true })
 watch(() => draft.value?.anchor, async anchor => {
   if (!anchor) return
   await nextTick()
@@ -78,6 +86,27 @@ onMounted(() => window.addEventListener('writing-document-changed', onChanged))
 onBeforeUnmount(() => window.removeEventListener('writing-document-changed', onChanged))
 
 const error = ref('')
+watch([() => work.work?.id, draft], async ([workId, current], _, onCleanup) => {
+  savedDrafts.value = []
+  error.value = ''
+  if (!workId || current) return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const rows = await pendingShallowDrafts(workId)
+    if (!stale) savedDrafts.value = rows
+  } catch (e) { if (!stale) error.value = e.message }
+}, { immediate:true })
+function retry() {
+  version.value = 'final'
+  shallow.generate()
+}
+async function copyCandidate() {
+  try {
+    await navigator.clipboard.writeText(candidate.value)
+    window.$msg?.success('已复制稿件')
+  } catch (e) { error.value = e.message }
+}
 function start(operation) {
   error.value = ''
   try { shallow.open(operation) }
@@ -109,6 +138,15 @@ function close() { shallow.close(); emit('close') }
     <div v-if="!draft" class="shallow-actions">
       <button v-for="operation in SHALLOW_OPERATIONS" :key="operation" type="button" :disabled="ai.busy" @click="start(operation)">{{ operation }}</button>
     </div>
+    <details v-if="!draft && savedDrafts.length" open>
+      <summary>待审稿件（{{ savedDrafts.length }}）</summary>
+      <p v-for="row in savedDrafts" :key="row.id">
+        <button type="button" :disabled="busy" @click="shallow.restore(row.draft)">
+          {{ work.chapters.find(ch => ch.id === row.draft.card.anchorId)?.title || '原章节' }} · 待{{ pendingStageLabels[row.draft.card.shallowReview.pendingStage] }}
+          · {{ row.draft.card.text.slice(0, 24) }}
+        </button>
+      </p>
+    </details>
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-if="draft">
       <details class="shallow-material">
@@ -158,14 +196,17 @@ function close() { shallow.close(); emit('close') }
       <div v-if="progress" class="shallow-progress" role="status" :data-phase="progress.phase">
         <progress :value="stageIndex[progress.phase]" max="3" aria-label="起草、核查、修订进度"></progress>
         <span>{{ phases[progress.phase] }}<template v-if="progress.count">（{{ progress.count }} 处）</template></span>
+        <button v-if="card" type="button" @click="shallow.stop()">停止</button>
       </div>
       <p v-if="draft.error" role="alert">{{ draft.error }}</p>
 
       <article v-if="card" class="shallow-candidate" data-testid="shallow-candidate">
         <div class="shallow-actions">
-          <strong>{{ card.status === 'applied' ? '已采纳' : issues?.length ? '有待判断的问题' : '核查通过' }}</strong>
-          <button v-if="card.shallowReview.hard.length" type="button" :aria-pressed="initial" :disabled="busy || card.status === 'applied'"
-            @click="version = initial ? 'final' : 'initial'">{{ initial ? '返回最终候选' : '查看初稿对照' }}</button>
+          <strong>{{ pending ? '待' + pending : card.status === 'applied' ? '已采纳' : issues?.length ? '有待判断的问题' : '核查通过' }}</strong>
+          <button v-if="pending && !progress" type="button" :disabled="busy || ai.busy || ai.privacy || !ai.ready" @click="retry">重试{{ pending }}</button>
+          <button v-if="pending" type="button" @click="copyCandidate">复制稿件</button>
+          <button v-if="card.shallowReview.hard.length && card.shallowReview.pendingStage !== 'revision'" type="button" :aria-pressed="initial" :disabled="busy || card.status === 'applied'"
+            @click="version = initial ? 'final' : 'initial'">{{ initial ? '返回候选' : '查看初稿对照' }}</button>
         </div>
         <details v-if="card.shallowReview.hard.length || card.shallowReview.soft.length" :open="!!issues?.length">
           <summary>核查与自动修正</summary>
@@ -173,12 +214,12 @@ function close() { shallow.close(); emit('close') }
           <ul v-if="issues?.length" class="shallow-issues">
             <li v-for="(issue, index) in issues" :key="index">{{ labels[issue.type] }} · {{ issue.reason }}<q>{{ issue.quote }}</q></li>
           </ul>
-          <p v-else-if="card.shallowReview.repaired">已完成一轮定向修正与复核。</p>
+          <p v-else-if="card.shallowReview.repaired && !pending">已完成一轮定向修正与复核。</p>
           <ul v-if="card.shallowReview.soft.length"><li v-for="note in card.shallowReview.soft" :key="note">{{ note }}</li></ul>
         </details>
         <div class="shallow-actions" aria-label="候选显示方式">
           <button v-for="option in [['diff','逐字对照'],['preview','纯净预览'],['edit','手动调整']]" :key="option[0]" type="button"
-            :aria-pressed="display === option[0]" @click="display = option[0]">{{ option[1] }}</button>
+            :disabled="!!pending && option[0] === 'edit'" :aria-pressed="display === option[0]" @click="display = option[0]">{{ option[1] }}</button>
         </div>
         <pre v-if="display === 'diff'" aria-label="逐字改动"><component v-for="(part,i) in segments" :key="i" :is="part.tag">{{ part.value }}</component></pre>
         <pre v-else-if="display === 'preview'">{{ candidate }}</pre>
@@ -187,8 +228,12 @@ function close() { shallow.close(); emit('close') }
         <p v-if="reason" role="status">{{ reason }}</p>
         <div class="shallow-actions">
           <button v-if="card.status === 'applied'" type="button" :disabled="busy" @click="shallow.undo()">撤销采纳</button>
-          <button v-else type="button" data-testid="shallow-accept" :disabled="busy || !!reason" @click="shallow.accept(candidate)">{{ initial ? '采纳初稿' : '采纳候选' }}</button>
-          <button type="button" :disabled="busy" @click="shallow.close()">结束本轮</button>
+          <button v-else-if="!pending" type="button" data-testid="shallow-accept" :disabled="busy || !!reason" @click="shallow.accept(candidate)">{{ initial ? '采纳初稿' : '采纳候选' }}</button>
+          <details v-if="pending">
+            <summary>丢弃待审稿</summary>
+            <button type="button" :disabled="busy" @click="shallow.discard()">确认丢弃本轮稿件</button>
+          </details>
+          <button v-else type="button" :disabled="busy" @click="shallow.close()">结束本轮</button>
         </div>
       </article>
     </template>

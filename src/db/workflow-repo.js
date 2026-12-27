@@ -5,9 +5,23 @@
 import { db } from './database.js'
 import { assertCandidateDependencies } from '../services/ai/workflow-core.js'
 import { freezeDraft } from '../services/ai/review-cycle.js'
+import { rowHash } from '../services/project/text.js'
 
 const copy=value=>JSON.parse(JSON.stringify(value))
 const saves=new Map()
+export async function loadOutlineRuns(workId) {
+  const rows = await db.airuns.where('[workId+type]').equals([workId,'outline-route']).sortBy('updatedAt')
+  return rows.reverse()
+}
+
+export async function assertRouteReceipt(receipt) {
+  const audit = await db.airuns.get(receipt.auditId)
+  const chapter = await db.chapters.get(receipt.chapterId)
+  if (audit?.status !== 'applied' || !chapter || !audit.changes.some(change =>
+    change.table === 'chapters' && change.id === chapter.id && change.afterHash === rowHash(chapter))) {
+    throw new Error('上一章已撤销或改动，请根据最新正文重新规划。')
+  }
+}
 export const CREATIVE_WINDOW_ORIGIN=crypto.randomUUID()
 /** 读取作品下的创作任务记录，按最近更新时间倒序返回。 */
 export async function loadCreativeWorkflows(workId) {
@@ -30,7 +44,7 @@ export function saveCreativeWorkflow(run) {
     run.version=snapshot.version
     return snapshot.version
   })
-  window.native?.appBroadcast?.({kind:'creative-workflow-changed',data:{workId:run.workId,runId:run.id,origin:CREATIVE_WINDOW_ORIGIN}})
+  if (run.type !== 'outline-route') window.native?.appBroadcast?.({kind:'creative-workflow-changed',data:{workId:run.workId,runId:run.id,origin:CREATIVE_WINDOW_ORIGIN}})
   return version
   });saves.set(run.id,task);return task
 }

@@ -2,7 +2,7 @@
  * novel-context.js — 对话/任务上下文冻结（freezeContext）与分级槽位装配（assembleSlots）。
  * 在异步请求前锁定章节边界、版本指纹及材料预算，防止跨作品污染或剧透越界。
  */
-import { knowledgeSnapshot, ordered } from './knowledge'
+import { knowledgeSnapshot, ordered, replayForeshadows } from './knowledge'
 import { kbQuery } from './retrieval'
 import { getChapterSummary } from './summarize'
 import { plainChapter, chapterHash, entityHash, withoutQuotes } from './contracts'
@@ -14,6 +14,7 @@ import { stateAt } from './state.js'
 import { normalizeTaskRequest, taskProfile, taskPrompt } from './task-profiles.js'
 import { buildRetrievalRequest } from './retrieval-policy.js'
 import { materialBudget } from './material-budget.js'
+import { asksForWholeBook, freezeDiscussion, hasSelection, referenceMaterial } from './shallow-reference.js'
 import { loreConstraintAdapter, characterConstraintAdapter, shallowOutline } from './shallow-constraints.js'
 import { authorSamples } from './style-metrics.js'
 import { openStyleProfileRepository, styleSnapshot } from './style-profile.js'
@@ -31,6 +32,12 @@ export async function assembleShallowContext(work, anchor, options = {}, signal)
     lockedLore = [], excludedLore = [], lockedCharacters = [], excludedCharacters = [], povId = '', linkIds = [], useStyle = true, vectorLookup } = options
   const chapters = ordered(work), order = chapters.map(ch => ch.id), index = order.indexOf(anchor.chapterId)
   const outline = shallowOutline(work, anchor.chapterId, order)
+  const route = options.routePlan
+  if (route) {
+    if (route.chapterId !== anchor.chapterId) throw new Error('大纲路线与落笔章节不一致。')
+    outline.current = route.must_hit
+    outline.forbidden = [...new Map([...route.do_not_spoil, ...outline.forbidden].map(n => [n.id,n])).values()]
+  }
   const left = (anchor.left + (parentText ? '\n' + parentText : '')).slice(-2400)
   const query = [left.slice(-2000), instruction, ...outline.current.map(node => node.title + '\n' + (node.text || ''))].join('\n')
   const links = [...linkIds, ...Array.from(query.matchAll(/data-dl-target=["']mubu:([^"']+)/g), match => match[1])]
@@ -57,13 +64,18 @@ export async function assembleShallowContext(work, anchor, options = {}, signal)
     .slice(-8).map(card => ({ summary: String(card.body.summary || card.title).slice(0, 260),
       knownBy: work.characters.filter(char => Array.isArray(card.body.knownBy) && card.body.knownBy.some(x => x === char.id || x === char.name)).map(char => char.id) }))
   const characters = characterConstraintAdapter(work, { ...scope, states, previous:facts })
+  const activeHints = route && replayForeshadows(memory.cards)
+    .filter(hint => hint.status === 'active' && hint.setChapterId !== anchor.chapterId)
+    .map(({id,title,content}) => ({id,title,content}))
   return {
     instruction, operation, anchor: { ...anchor, left },
     style: useStyle ? style : null, styleRevision: stored.updatedAt, tagMeta: JSON.stringify(work.mubuTagMeta || {}), exemplars,
     core: lore.core, related: [...lore.related, ...lore.supplemental],
     characters: { active: characters.dynamic, relations: characters.contacts, perspective: characters.perspective },
     characterProfiles: characters.static, history: history.filter(row => row.summary),
-    outline: { current: outline.current, forbidden: outline.forbidden }, locked: { lore:lockedLore, characters:lockedCharacters },
+    outline: { current: outline.current, forbidden: outline.forbidden, open_foreshadows:route?.open_foreshadows,
+      confirmedOpenHints:activeHints, links:route?.links },
+    locked: { lore:lockedLore, characters:lockedCharacters },
     material: { style: useStyle && (sources.length > 0 || Object.values(style.profile).some(Boolean)), exemplarCount:exemplars.length,
       core: lore.core.map(row => row.id), related: lore.related.map(row => row.id), supplemental:lore.supplemental.map(row => row.id),
       active: characters.dynamic.map(row => row.id) },
@@ -73,15 +85,22 @@ export async function assembleShallowContext(work, anchor, options = {}, signal)
 /** Freeze the source range before any credential or network await. */
 export function freezeContext(work, request = {}, question = '') {
   const taskRequest = normalizeTaskRequest(request.taskRequest, work)
-  const refs = request.contextRefs || {}
-  const chapterId = taskRequest ? taskRequest.chapterId : refs.chapterId || request.chapterId || work.selectedChapterId || null
+  const wholeBook = taskRequest
+    ? !taskRequest.type.startsWith('chapter.') && taskRequest.type !== 'memory.extract'
+    : request.scope === 'book' || asksForWholeBook(question)
+  const pending = !taskRequest && request.discussion ? freezeDiscussion(work, request.discussion, wholeBook) : null
+  const refs = pending?.refs || request.contextRefs || {}
+  const chapterId = pending ? pending.discussion.chapterId
+    : taskRequest ? taskRequest.chapterId : refs.chapterId || request.chapterId || work.selectedChapterId || null
   const chapters = ordered(work)
   const chapter = chapters.find((c) => c.id === chapterId)
   if (chapterId && !chapter) throw new Error('关联章节不存在，请重新选择')
-  const wholeBook = taskRequest ? !taskRequest.type.startsWith('chapter.') && taskRequest.type !== 'memory.extract' : request.scope === 'book' || /全书|全作品|全部章节/.test(question)
   const cutoff = chapter && !wholeBook ? chapters.findIndex((c) => c.id === chapter.id) : chapters.length - 1
   const selection = String(taskRequest?.selection || refs.selection || '')
-  if (selection && (!chapter || !plainChapter(chapter).includes(selection))) throw new Error('选段不属于关联章节')
+  if (selection) {
+    const valid = chapter && (pending ? hasSelection(chapter, selection) : plainChapter(chapter).includes(selection))
+    if (!valid) throw new Error('选段不属于关联章节')
+  }
   return {
     workId: work.work.id,
     bookRevision:sourceManifest(work).hash,
@@ -97,7 +116,8 @@ export function freezeContext(work, request = {}, question = '') {
     taskRequest,
     writingBoundary:taskRequest?.type==='chapter.story'||taskRequest?.storyDocumentId?{chapterId:taskRequest.chapterId,end:0}:taskRequest?.writingAnchor?{chapterId:taskRequest.chapterId,end:taskRequest.writingAnchor.cutoff}:null,
     refs: copy(refs),
-    sourceVersions: [],
+    discussion: pending?.discussion,
+    sourceVersions: pending?.sourceVersions || [],
     anchorLength: chapter ? plainChapter(chapter).length : 0,
   }
 }
@@ -126,6 +146,13 @@ export async function assembleSlots(work, frozen, adaptation = {}, privacy = fal
     return accepted
   }
   if(frozen.taskRequest)record('task-input',taskPrompt(frozen.taskRequest),true)
+  const explicit = frozen.discussion?.reference
+  if (explicit) {
+    // 不依赖预设是否启用了某个可选槽位。预算不足时整轮停止，不能悄悄丢掉作者确认的引用。
+    slots.discussionReference = referenceMaterial(explicit, privacy)
+    record('discussion-reference', slots.discussionReference, true, [...frozen.sourceVersions])
+    report.push('本轮引用 · ' + explicit.type + ' · ' + explicit.name + '（' + explicit.source + '）')
+  }
   const stageSkill=retrievalOptions.opts?.stageSnapshot?.skill?.text
   if(stageSkill)record('stage-writing-rules','【阶段写作规则（低于作品事实/作者要求；不授予工具权限）】\n'+stageSkill,true)
   const add = (key, label, items) => {
@@ -159,7 +186,7 @@ export async function assembleSlots(work, frozen, adaptation = {}, privacy = fal
       title: frozen.chapterTitle,
       sourceHash: frozen.sourceHash,
       scope: frozen.scope,
-      selection: privacy ? undefined : frozen.selection,
+      selection: privacy || frozen.discussion ? undefined : frozen.selection,
       insertion: frozen.taskRequest?.writingAnchor?.label || '生成时关联章节末尾',
       nature: frozen.taskRequest?.type==='chapter.story'||frozen.taskRequest?.storyDocumentId?'当前分支工作稿；正式底稿仅用于来源版本校验':'已保存正文',
       ...(privacy ? { privacy: '正文与选段已屏蔽' } : {}),
@@ -170,14 +197,16 @@ export async function assembleSlots(work, frozen, adaptation = {}, privacy = fal
   const chars = work.characters.filter((c) => !c.deletedAt)
   const anchor=frozen.taskRequest?.writingAnchor
   const currentDraft=frozen.taskRequest?.story?.text ?? (frozen.taskRequest?.storyDocumentId ? (frozen.taskRequest.revisedDraft?.text??frozen.taskRequest.draftSource?.text??'') : null)
-  const namesContext=question+' '+(privacy?'':currentDraft??(frozen.selection || (anchor?anchor.left:plainChapter(chapter).slice(-2400))))
+  const sourceText = privacy ? '' : frozen.discussion ? explicit?.text || ''
+    : currentDraft ?? (frozen.selection || (anchor ? anchor.left : plainChapter(chapter).slice(-2400)))
+  const namesContext = question + ' ' + sourceText
   const relevant=chars.filter((c)=>frozen.refs.characterId===c.id || [c.name,...String(c.aliases||'').split(/[、，,/\s]+/)].filter(Boolean).some((n)=>namesContext.includes(n)))
   const states=!extraction&&relevant.length?await stateAt(work,{entityIds:relevant.map((c)=>c.id),asOfChapterId:frozen.asOfChapterId,privacy,writingBoundary:frozen.writingBoundary}):[]
   const constraints=constraintPack(session,{chapterId:frozen.chapterId,outlineId:frozen.refs.outlineId,states,budget:Math.max(0,remaining),query:retrievalRequest.query})
   record('constraints',constraints.text,true,constraints.sourceVersions)
   for(const v of constraints.sourceVersions)if(!frozen.sourceVersions.some((x)=>x.table===v.table&&x.id===v.id))frozen.sourceVersions.push(v)
   report.push(...constraints.unresolved)
-  const reference = privacy ? '' : currentDraft!==null ? currentDraft : frozen.selection || (anchor?anchor.left:plainChapter(chapter).slice(-Math.min(2400, Math.max(200, remaining))))
+  const reference = privacy || frozen.discussion ? '' : currentDraft!==null ? currentDraft : frozen.selection || (anchor?anchor.left:plainChapter(chapter).slice(-Math.min(2400, Math.max(200, remaining))))
   if(anchor)report.push('必要原选段、位置前文、后文衔接约束和所选方向作为任务约束保留；当前章位置之后不参与事实记忆回放')
   if (reference) add('writingReference', '写作参照／关联正文片段', [reference])
   add('workBrief', '作品概况／作者登记', [
@@ -205,7 +234,7 @@ export async function assembleSlots(work, frozen, adaptation = {}, privacy = fal
   add(
     'characterFacts',
     '人物资料／作者档案（不等同正文事实）',
-    (relevant.length ? relevant : chars.slice(0, 8)).map((c) => ({
+    (relevant.length || frozen.discussion ? relevant : chars.slice(0, 8)).filter(c => !explicit || c.id !== frozen.refs.characterId).map((c) => ({
       id: c.id,
       name: c.name,
       aliases: c.aliases,
@@ -222,7 +251,8 @@ export async function assembleSlots(work, frozen, adaptation = {}, privacy = fal
     '设定资料／作者登记',
     lore
       .filter((c) => c.id === frozen.refs.loreId || ((c.text || '').split('\n')[0] && question.includes((c.text || '').split('\n')[0])))
-      .concat(lore.slice(0, 6))
+      .concat(frozen.discussion ? [] : lore.slice(0, 6))
+      .filter(c => !explicit || c.id !== frozen.refs.loreId)
       .filter((c, i, all) => all.findIndex((x) => x.id === c.id) === i)
       .map((c) => ({ id: c.id, text: privacy ? (c.text || '').split('\n')[0].slice(0, 60) : c.text })),
   )
@@ -240,7 +270,7 @@ export async function assembleSlots(work, frozen, adaptation = {}, privacy = fal
   add(
     'outlinePlan',
     '大纲计划／尚未发生',
-    extraction ? [] : [...plan.values()].filter(n=>n.outlineNature!=='written').map((n) => ({ id: n.id, parentId: n.parentId, title: n.title, ...(privacy ? {} : { text: n.text }) })),
+    extraction ? [] : [...plan.values()].filter(n=>n.outlineNature!=='written' && (!explicit || n.id !== frozen.refs.outlineId)).map((n) => ({ id: n.id, parentId: n.parentId, title: n.title, ...(privacy ? {} : { text: n.text }) })),
   )
   const previous = []
   const previousCount = extraction ? 0 : Math.max(0, Math.min(20, Number(adaptation.historyChapters ?? 3)))
@@ -263,7 +293,7 @@ export async function assembleSlots(work, frozen, adaptation = {}, privacy = fal
   const stateText=JSON.stringify(states.map(({history,authorProfile,...s})=>s))
   if(states.length&&record('character-states','\n【截至位置的人物正文状态】\n'+stateText,false,states.flatMap(s=>s.sourceVersions||[])))slots.characterFacts+='\n【截至位置的人物正文状态】\n'+stateText
   report.push(
-    `附带正文参照 ${reference.length} 字、前情摘要 ${previous.length} 章、有效事实 ${knowledge.cards.length} 张；其余材料按槽位与预算过滤`,
+    `附带正文参照 ${explicit?.table === 'chapters' ? explicit.text.length : reference.length} 字、前情摘要 ${previous.length} 章、有效事实 ${knowledge.cards.length} 张；其余材料按槽位与预算过滤`,
   )
   slots.charDescription = '恍然梦是作者的小说写作助手。'
   slots.charPersonality = '尊重作者，依据作品材料讨论。'

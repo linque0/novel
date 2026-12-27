@@ -45,16 +45,22 @@ export async function shallowStageRequest(ai, phaseNames) {
   return { stages, request, vectorLookup }
 }
 
-export async function generateShallowWriting(work, ai, anchor, options = {}) {
+export async function generateShallowWriting(work, ai, anchor, options = {}, onCheckpoint) {
   if (ai.busy) throw new Error('请等待当前任务结束')
   if (!ai.ready) throw new Error('请先配置可用的模型')
   if (ai.privacy) throw new Error('隐私模式已开启，浅眠正文任务需要发送原文材料')
-  const { snapshot, bookRevision } = freezeShallowWritingContext(work, anchor)
+  const { snapshot, bookRevision, anchor: frozenAnchor } = freezeShallowWritingContext(work, anchor)
+  const workId = snapshot.work.id
+  const previous = options.resumeCard
+  if (previous && (!previous.shallowReview?.pendingStage || !previous.shallowResume ||
+      previous.workId !== workId || previous.anchorId !== anchor.chapterId || previous.source.bookRevision !== bookRevision ||
+      JSON.stringify(previous.source.taskRequest.writingAnchor) !== JSON.stringify(frozenAnchor))) {
+    throw new Error('作品资料或写作位置已变化，已保留原稿，请重新定位后生成。')
+  }
   const frozenOptions = JSON.parse(JSON.stringify(Object.fromEntries(
-    ['instruction','operation','parentText','lockedLore','excludedLore','lockedCharacters','excludedCharacters','povId','linkIds','useStyle','taskRequest']
+    ['instruction','operation','parentText','lockedLore','excludedLore','lockedCharacters','excludedCharacters','povId','linkIds','useStyle','taskRequest','routePlan']
       .map(key => [key, options[key]]),
   )))
-  const workId = snapshot.work.id
   const checkCurrent = () => {
     if (work.work?.id !== workId || ai.privacy) throw new Error('作品或隐私设置已切换，任务已停止')
   }
@@ -63,22 +69,40 @@ export async function generateShallowWriting(work, ai, anchor, options = {}) {
     checkCurrent()
     if (sourceManifest(await readSourceSnapshot(workId)).hash !== bookRevision) throw new Error('正文或作品资料已变化，请重新从编辑器启动')
     checkAbort(signal)
-    const { stages, request, vectorLookup } = await shallowStageRequest(ai, ['drafting', 'review', 'revision'])
+    if (previous) await assertShallowSources(previous)
+    const phases = previous ? ['review'] : ['drafting', 'review']
+    if (previous?.shallowReview.pendingStage !== 'recheck') phases.push('revision')
+    const { stages, request, vectorLookup } = await shallowStageRequest(ai, phases)
     checkAbort(signal)
-    const input = await assembleShallowContext(snapshot, anchor, { ...frozenOptions, vectorLookup }, signal)
-    checkCurrent()
-    const review = await runWriteReviewRepair(input, request, { signal, stages, onPhase: report })
-    checkCurrent()
+    const input = previous?.shallowResume.input ?? await assembleShallowContext(snapshot, frozenAnchor, { ...frozenOptions, vectorLookup }, signal)
+    const parentText = previous?.shallowResume.parentText ?? frozenOptions.parentText ?? ''
+    const resume = previous && { ...previous.shallowReview, draft:previous.shallowReview.draft.slice(parentText.length) }
     const op = anchor.mode === 'replace' ? 'chapter.rewrite' : 'chapter.continue'
-    const text = (frozenOptions.parentText || '') + review.candidate
-    const card = {
-      id: crypto.randomUUID(), kind: 'draft', task: anchor.mode === 'replace' ? 'rewrite' : 'plot', taskType: op,
-      workId, anchorId: anchor.chapterId, sourceHash: anchor.sourceHash, original: anchor.selection, text, opening: text, editText: text,
-      complete: true, status: 'proposed', shallowReview: review,
-      source: { bookRevision, shallowStyleRevision: input.styleRevision, shallowTagMeta: input.tagMeta,
-        taskRequest: { ...frozenOptions.taskRequest, type: op, writingAnchor: anchor } },
+    const id = previous?.id ?? crypto.randomUUID()
+    const source = previous?.source ?? { bookRevision, shallowStyleRevision: input.styleRevision, shallowTagMeta: input.tagMeta,
+      taskRequest: { ...frozenOptions.taskRequest, type: op, writingAnchor: frozenAnchor } }
+    // 只保存重试审修所用的写作材料。模型配置与凭据在重试时重新读取。
+    const { instruction, operation, core, related, characters, outline, material } = input
+    const reviewInput = { instruction, operation, core, related, characters, outline, material,
+      anchor:{ left:input.anchor.left, right:input.anchor.right },
+      style:{ metrics:{ pov:input.style?.metrics?.pov }, bannedCliches:input.style?.bannedCliches } }
+    function result(review) {
+      const text = parentText + review.candidate
+      const card = {
+        id, kind: 'draft', task: anchor.mode === 'replace' ? 'rewrite' : 'plot', taskType: op,
+        workId, anchorId: anchor.chapterId, sourceHash: anchor.sourceHash, original: anchor.selection, text, opening: text, editText: text,
+        complete: !review.pendingStage, status: 'proposed', source,
+        shallowReview: { ...review, draft:parentText + review.draft },
+      }
+      if (review.pendingStage) card.shallowResume = { parentText, input:reviewInput }
+      return { card, material }
     }
-    return { card, material: input.material }
+    const review = await runWriteReviewRepair(input, (...args) => {
+      checkCurrent()
+      return request(...args)
+    }, { signal, stages, resume, onPhase:report, onCheckpoint: state => onCheckpoint?.(result(state)) })
+    checkCurrent()
+    return result(review)
   })
 }
 

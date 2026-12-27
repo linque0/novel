@@ -44,7 +44,7 @@ export const useAssistantTaskStore=defineStore('assistant-task',{
       const taskRequest={type:this.type,workId:work.work.id,chapterId:this.chapterId,targetId:this.module==='chapters'?this.chapterId:this.targetId||null,chapterIds:extraction?this.type==='memory.extract'?[this.chapterId]:this.chapterIds:[],selection:this.module==='chapters'?this.selection:''}
       ai.prepare('',{})
       const ok=await ai.send(this.requirement||this.selected.label,{taskRequest})
-      if(ok){this.openParameters=false;ai.pendingPrompt='';ai.pendingRefs={}}
+      if(ok)this.openParameters=false
       else this.error=ai.error?.message||'生成未完成，请检查模型与任务范围'
       return ok
     },

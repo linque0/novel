@@ -28,7 +28,7 @@ export const TASK_PROFILES = Object.freeze({
   'character.extract': profile('characters', '捕捉正文人物', 'submit_characters', '完整读取指定正文，聚合人物身份和别名，重名须消歧；未知属性保持未知，每项人物和关系提供证据；阶段状态写入 states，不得将一时伤势或立场覆盖长期设定；同场出现不等于关系。', true),
   'character.revise': profile('characters', '更新人物资料', 'submit_characters', '只更新选定人物；稳定设定和阶段状态分开，状态须标明章节证据，不静默覆盖作者设定。'),
   'character.relations': profile('characters', '提取人物关系', 'submit_characters', '从指定正文提取有方向的关系，注明关系类型、生效章节和知情范围；不能将共现视为关系，新人物与关系联合提案。', true),
-  'character.states': profile('characters', '提取人物阶段状态', 'submit_characters', '完整读取指定正文，仅提出登记人物的阶段状态 states，区分伤势、能力、情感、立场和关系，逐项记录发生章节与原文证据；不改人物卡或人物关系图。', true),
+  'character.states': profile('characters', '提取人物阶段状态', 'submit_characters', '完整读取指定正文，仅提出登记人物的阶段状态 states，区分伤势、能力、情感、立场、关系、物品和知情，逐项记录发生章节与原文证据。', true),
   'snippet.generate': profile('snippets', '扩展灵感', 'submit_inspiration', '提出多个可选创意，区分书内事实与新创意；关联建议只作为参考，不修改正式剧情。'),
   'memory.extract': profile('chapters', '提取章节记忆', 'submit_memory', '完整读取目标章节，提取摘要、事件、伏笔和人物阶段状态；每条事实引用正文，摘要只总结已写内容，不混入计划。', true),
 })

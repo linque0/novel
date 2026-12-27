@@ -4,13 +4,16 @@
   保留可用基础对话、流式输出与模型选择，为浅眠五阶段能力预留清晰可扩展视觉插槽。
 -->
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAiStore } from '../../../../stores/ai'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
 import { renderChat, plainChat } from '../../../../services/ai/chat-text'
 import OIcon from '../../../OIcon.vue'
 import ShallowDraftPanel from '../../../ai/ShallowDraftPanel.vue'
+import ShallowReference from '../../../ai/ShallowReference.vue'
+import SettingsWorkspace from '../settings/SettingsWorkspace.vue'
+import { useShallowDiscussion } from '../../../../composables/useShallowDiscussion.js'
 import StageSettings from '../../../ai/StageSettings.vue'
 import { NModal } from 'naive-ui'
 import { useShallowDraftStore } from '../../../../stores/shallow-draft.js'
@@ -24,21 +27,20 @@ const ai = useAiStore()
 const work = useWorkStore()
 const ui = useUiStore()
 const shallow = useShallowDraftStore()
-const writingOpen = ref(false), stageSettings = ref(false)
-const writingVisible = computed(() => writingOpen.value || !!shallow.current)
+const openProduction = inject('openOutlineProduction', null)
+const writingOpen = ref(!!shallow.current && !ai.pendingDiscussion.target)
+const stageSettings = ref(false), modelSettings = ref(false)
+watch(() => shallow.current, current => { writingOpen.value = !!current })
 
 const rootEl = ref(null)
 const stageEl = ref(null)
 const inputEl = ref(null)
-const draft = ref(ai.pendingPrompt || '')
-const pendingRefs = ref({ ...(ai.pendingRefs || {}) })
+const { draft, discussion, selection } = useShallowDiscussion()
 const uiError = ref('')
 const modelMenuOpen = ref(false)
 const nearBottom = ref(true)
 const hasUnread = ref(false)
 const copiedId = ref('')
-const selectionLen = ref(0)
-const selectionSnippet = ref('')
 
 const MODULE_META = {
   chapters: { label: '正文', icon: 'manuscript' },
@@ -81,26 +83,8 @@ const sessionTokenLabel = computed(() => {
   if (!n) return ''
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k tok` : `${n} tok`
 })
-const canSend = computed(() => !!draft.value.trim() && ai.ready && !ai.busy)
+const canSend = computed(() => !!draft.value.trim() && ai.ready && !ai.busy && !discussion.value.error)
 const visibleError = computed(() => uiError.value || ai.error?.message || '')
-
-function syncSelection() {
-  const ed = window.__ns?.editor
-  if (!ed || ed.isDestroyed || work.tab !== 'chapters') {
-    selectionLen.value = 0
-    selectionSnippet.value = ''
-    return
-  }
-  const s = ed.state?.selection
-  if (!s || s.empty) {
-    selectionLen.value = 0
-    selectionSnippet.value = ''
-    return
-  }
-  const text = ed.state.doc.textBetween(s.from, s.to, '\n').trim()
-  selectionLen.value = text.length
-  selectionSnippet.value = text
-}
 
 function autoResizeInput() {
   const el = inputEl.value
@@ -125,10 +109,10 @@ function scrollToBottom(smooth = false) {
   hasUnread.value = false
 }
 
-watch(() => ai.pendingPrompt, (val) => {
-  if (!val) return
-  draft.value = val
-  pendingRefs.value = { ...(ai.pendingRefs || {}) }
+watch(() => ai.pendingDiscussion, (pending) => {
+  if (!pending.text && !pending.target) return
+  writingOpen.value = false
+  uiError.value = ''
   nextTick(() => {
     autoResizeInput()
     inputEl.value?.focus()
@@ -137,6 +121,7 @@ watch(() => ai.pendingPrompt, (val) => {
 
 watch(() => work.work?.id, (id) => {
   uiError.value = ''
+  modelSettings.value = stageSettings.value = modelMenuOpen.value = false
   if (id) ai.switchWork(id)
 }, { immediate: true })
 
@@ -170,21 +155,11 @@ function applyStarter(chip) {
 
 async function submit() {
   if (!canSend.value) return
-  const text = draft.value.trim()
   uiError.value = ''
   modelMenuOpen.value = false
-  syncSelection()
-  const contextRefs = { ...pendingRefs.value }
-  if (!contextRefs.chapterId && work.selChapterId) contextRefs.chapterId = work.selChapterId
-  if (!contextRefs.selection && selectionSnippet.value) contextRefs.selection = selectionSnippet.value
-  draft.value = ''
-  pendingRefs.value = {}
-  ai.pendingPrompt = ''
-  ai.pendingRefs = {}
   nearBottom.value = true
-  nextTick(autoResizeInput)
   try {
-    await ai.send(text, { contextRefs })
+    await ai.sendDiscussion(discussion.value)
   } catch (e) {
     uiError.value = e?.message || String(e)
   }
@@ -249,30 +224,13 @@ async function chooseModel(name) {
   }
 }
 
-async function openModelSettings() {
+function openModelSettings() {
   modelMenuOpen.value = false
-  if (window.native?.panelOpen) {
-    try {
-      const r = await window.native.panelOpen({
-        type: 'settings',
-        workId: work.work?.id || '__global__',
-        entityId: 'ai'
-      })
-      if (r?.ok) return
-    } catch {
-      /* 回退到主窗口设置抽屉 */
-    }
-  }
-  ui.settingsTab = 'ai'
-  ui.settingsOpen = true
+  modelSettings.value = ui.experimentalAiEnabled
 }
 
-let selTimer = null
 onMounted(async () => {
   document.addEventListener('pointerdown', onGlobalPointerDown, true)
-  document.addEventListener('selectionchange', syncSelection)
-  selTimer = setInterval(syncSelection, 800)
-  if (work.work?.id) ai.switchWork(work.work.id)
   if (!ai.loaded) {
     await ai.loadSettings().catch(() => {})
   }
@@ -282,14 +240,13 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onGlobalPointerDown, true)
-  document.removeEventListener('selectionchange', syncSelection)
-  if (selTimer) clearInterval(selTimer)
 })
 </script>
 
 <template>
   <section
     ref="rootEl"
+    v-if="ui.experimentalAiEnabled"
     class="sd-root"
     :class="{ 'is-standalone': standalone }"
     aria-label="恍然梦 · 浅眠"
@@ -311,10 +268,11 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="sd-head-actions">
-        <button v-if="!standalone && work.tab === 'chapters'" type="button" class="sd-icon-btn" title="正文创作" aria-label="正文创作" @click="writingOpen = true">
+        <button v-if="openProduction && !standalone" type="button" class="sd-icon-btn" title="大纲协同" aria-label="大纲协同" @click="openProduction()"><OIcon name="network" :size="16" /></button>
+        <button v-if="!standalone && (work.tab === 'chapters' || shallow.current)" type="button" class="sd-icon-btn" title="正文创作" aria-label="正文创作" @click="writingOpen = true">
           <OIcon name="edit" :size="14" />
         </button>
-        <button v-if="writingVisible" type="button" class="sd-icon-btn" title="阶段模型与写作 Skill" aria-label="阶段模型与写作 Skill" :disabled="ai.busy" @click="stageSettings = true">
+        <button v-if="writingOpen" type="button" class="sd-icon-btn" title="阶段模型与写作 Skill" aria-label="阶段模型与写作 Skill" :disabled="ai.busy" @click="stageSettings = true">
           <OIcon name="gear" :size="14" />
         </button>
         <button
@@ -350,28 +308,26 @@ onBeforeUnmount(() => {
     </header>
 
     <!-- 模块上下文与未来五阶段选材槽位条 -->
-    <div class="sd-context-bar" aria-label="当前创作上下文">
+    <div class="sd-context-bar" aria-label="当前页面">
       <span class="sd-ctx-chip" :title="currentModule.label + (activeEntityTitle ? ' · ' + activeEntityTitle : '')">
         <OIcon :name="currentModule.icon" :size="12" />
-        <span class="sd-ctx-module">{{ currentModule.label }}</span>
+        <span class="sd-ctx-module">当前 · {{ currentModule.label }}</span>
         <span v-if="activeEntityTitle" class="sd-ctx-entity">{{ activeEntityTitle }}</span>
       </span>
 
-      <span v-if="selectionLen > 0" class="sd-ctx-chip is-accent" title="已捕获正文选区，发送时自动随上下文附带">
-        <OIcon name="edit" :size="11" />
-        <span>已选 {{ selectionLen }} 字</span>
-      </span>
+      <button v-if="writingOpen" type="button" class="sd-banner-link" @click="openModelSettings">模型设置</button>
 
       <!-- 预留给阶段一（显式选材参照 / 文风画像胶囊）的扩展插槽 -->
       <slot name="context-extra" />
     </div>
 
     <!-- 中区：通透对话流与五阶段功能舞台 -->
-    <ShallowDraftPanel v-if="writingVisible" @close="writingOpen = false" />
+    <ShallowDraftPanel v-if="writingOpen || shallow.current" v-show="writingOpen" @close="writingOpen = false" />
+    <SettingsWorkspace v-if="modelSettings" dream-mode="浅眠" @close="modelSettings = false" />
     <NModal v-model:show="stageSettings" preset="card" title="阶段模型与写作 Skill" style="width:min(860px,94vw);max-height:85vh;overflow:auto">
       <StageSettings />
     </NModal>
-    <div v-show="!writingVisible" ref="stageEl" class="sd-stage" role="log" aria-label="浅眠对话与协同记录" @scroll.passive="onStageScroll">
+    <div v-show="!writingOpen" ref="stageEl" class="sd-stage" role="log" aria-label="浅眠对话与协同记录" @scroll.passive="onStageScroll">
       <!-- 空态：星芒徽标 + 衬线迎宾语 + 五阶段模块引导胶囊 -->
       <div v-if="!ai.chat.length" class="sd-empty">
         <div class="sd-empty-halo" aria-hidden="true">
@@ -434,6 +390,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <details v-if="msg.role === 'user' && msg.source?.discussion?.reference" class="sd-disclosure">
+            <summary>{{ msg.source.discussion.reference.type }} · {{ msg.source.discussion.reference.name }}</summary>
+            {{ msg.source.discussion.reference.source }} · 版本 {{ msg.source.discussion.reference.hash }}
+          </details>
           <div
             v-if="msg.displayText ?? msg.content"
             class="sd-msg-body"
@@ -466,7 +426,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 底区：错误/未配置提示 + 悬浮磨砂输入盒 -->
-    <footer v-show="!writingVisible" class="sd-compose-wrap">
+    <footer v-show="!writingOpen" class="sd-compose-wrap">
       <button v-if="hasUnread" type="button" class="sd-jump-pill" @click="scrollToBottom(true)">
         <span>有新内容</span>
         <OIcon name="caret-down" :size="12" />
@@ -483,11 +443,12 @@ onBeforeUnmount(() => {
         <span class="sd-banner-text">配置模型服务后即可开启浅眠对话</span>
         <button type="button" class="sd-banner-link" @click="openModelSettings">
           <span>模型设置</span>
-          <OIcon name="external" :size="11" />
+          <OIcon name="gear" :size="11" />
         </button>
       </div>
 
       <div class="sd-composer">
+        <ShallowReference :discussion="discussion" :selection="selection" />
         <textarea
           ref="inputEl"
           v-model="draft"
