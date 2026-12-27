@@ -2,7 +2,7 @@
 // Writes to source tables create their outbox pointers inside the original transaction.
 import { reactive } from 'vue'
 import { db, setWriteTap } from '../db/database.js'
-import { applyLibraryRows, chooseVersion, claimBatch, journalStats, listConflicts,
+import { applyLibraryRows, chooseVersion, claimBatch, journalStats, listConflicts as readConflicts,
   reconcileUnbound, recoverLegacyRows, restoreDestination, selectDestination, settleBatch } from '../db/library-journal.js'
 import { libraryAvailable, libraryStatus, librarySnapshot, libraryPull, librarySubmit } from './library.js'
 import { isSecretRow, isSyncable, revisionsFromJSON } from './library-ops.js'
@@ -149,16 +149,14 @@ async function pump(pull) {
       target = status.dir
       cursor = null
     }
-    if (cursor == null || pull) {
-      const complete = await refresh(target)
-      if (!complete) wake = true
-    }
+    // 选版前要保留拉取位置。没有新回执时按正常间隔复查，避免反复全量读取冲突作品。
+    const deferred = (cursor == null || pull) && !await refresh(target)
     // Yield the writer periodically so other windows can check their state.
     for (let n = 0; n < 8 && !restoring; n++) {
       const batch = await claimBatch(target, legacy)
       if (!batch) break
       await submit(batch)
-      if (n === 7) wake = true
+      if (deferred || n === 7) wake = true
     }
     librarySyncState.error = ''
   }).catch(error => {
@@ -198,7 +196,28 @@ export async function installLibrarySync() {
 }
 
 export async function flushLibraryNow() { return pump(true) }
-export { listConflicts }
+function outlineChanges(snapshot) {
+  if (!Array.isArray(snapshot.data?.olnodes) || !Array.isArray(snapshot.data?.appconfig) ||
+      !snapshot.revisions || !snapshot.deletions) throw new Error('无法核对完整的大纲版本')
+  const ops = snapshotChanges(snapshot).filter(op => op.table === 'olnodes' ||
+    (op.table === 'appconfig' && op.id.startsWith('olboard:v1:')))
+  const live = new Set(ops.filter(op => op.kind === 'put').map(op => op.table + ':' + op.id))
+  for (const key of Object.keys(snapshot.revisions)) {
+    if ((key.startsWith('olnodes:') || key.startsWith('appconfig:olboard:v1:')) && !live.has(key)) {
+      throw new Error('作品库大纲记录不完整，已保留本机版本')
+    }
+  }
+  return ops
+}
+
+export async function listConflicts() {
+  const rows = await readConflicts()
+  if (!rows.some(row => row.outlineWorkId)) return rows
+  if (!target || rows.some(row => row.dir !== target)) throw new Error('作品库位置已变动，请重新核对')
+  const snapshot = await bounded(librarySnapshot({ dir: target }))
+  return readConflicts(outlineChanges(snapshot))
+}
+
 export async function resolveLibraryConflict(item, choice) {
   if (restoring) throw new Error('正在恢复备份，请稍后再试')
   await withWriter(async () => {
@@ -206,6 +225,15 @@ export async function resolveLibraryConflict(item, choice) {
     const status = await bounded(libraryStatus())
     if (!target || status.dir !== target || item.dir !== target) throw new Error('作品库位置已变动，请重新核对')
     const snapshot = await bounded(librarySnapshot({ dir: target }))
+    if (item.outlineWorkId) {
+      const ops = outlineChanges(snapshot)
+      await withEditors(active => {
+        if (active.has('*') || active.has(item.outlineWorkId)) throw new Error('请先关闭正在编辑这部作品的窗口')
+        return chooseVersion(item, choice, undefined, ops)
+      })
+      await updateStats()
+      return
+    }
     if (!Array.isArray(snapshot.data?.[item.table])) throw new Error('无法核对最新版本')
     const current = snapshot.data[item.table].find(row =>
       (item.table === 'appconfig' ? row.key : row.id) === item.entityId) || null

@@ -188,6 +188,241 @@ test('另一窗口正编辑时远端布局和节点一起延后，关书再载�
   assert.equal(db.table('olnodes').get('n').workId, 'w')
 })
 
+const layoutKey = 'olboard:v1:w'
+const board = revision => ({ key: layoutKey, value: { workId: 'w', version: 1, revision } })
+const node = (id, canvasX) => ({ id, workId: 'w', canvasX })
+const incoming = [
+  { table: 'olnodes', id: 'n', kind: 'put', revision: 3, row: node('n', 30) },
+  { table: 'appconfig', id: layoutKey, kind: 'put', revision: 3, row: board(3) },
+  { table: 'olnodes', id: 'gone', kind: 'delete', revision: 3 }
+]
+
+test('首次布局或节点冲突不导入同书其他行、不推进基线，已有冲突继续阻断，其他书照常导入', async () => {
+  for (const conflict of ['appconfig', 'olnodes']) {
+    const { api, db } = await fixture()
+    const local = conflict === 'olnodes' ? node('n', 1) : board(1)
+    db.table(conflict).put(local)
+    db.table('olnodes').put(node('gone', 1))
+    db.libraryMeta.put({ key: 'olnodes:gone', dir: 'lib', revision: 1 })
+    const other = { ...incoming[0], id: 'b', row: { id: 'b', workId: 'other' } }
+    const peer = conflict === 'olnodes' ? incoming[1] : incoming[0]
+    for (const ops of [[...incoming, other], incoming.slice().reverse()]) {
+      assert.equal(await api.applyLibraryRows(ops, 'lib'), false)
+      assert.deepEqual(db.table('olnodes').get('b'), other.row)
+      assert.equal(db.table(peer.table).get(peer.id), undefined)
+      assert.equal(db.libraryMeta.get(peer.table + ':' + peer.id), undefined)
+      assert.equal(db.table('olnodes').get('gone').canvasX, 1)
+      assert.equal(db.libraryMeta.get('olnodes:gone').revision, 1)
+      assert.deepEqual(Array.from(await api.listConflicts(), c => c.table), [conflict])
+    }
+  }
+})
+
+test('通配编辑锁和未出现在增量中的同书冲突都阻止半批写入', async () => {
+  const { api, db } = await fixture()
+  assert.equal(await api.applyLibraryRows(incoming, 'lib', new Set(['*'])), false)
+  assert.equal(db.table('olnodes').count() + db.table('appconfig').count(), 0)
+  db.table('appconfig').put(board(1))
+  await api.applyLibraryRows([incoming[1]], 'lib')
+  assert.equal(await api.applyLibraryRows([incoming[0]], 'lib'), false)
+  assert.equal(db.table('olnodes').count(), 0)
+})
+
+async function rejectedOutline(conflictIndex = 1) {
+  const { api, db, start, hook } = await fixture()
+  await api.selectDestination('lib')
+  const write = (table, row, token) => {
+    db.table(table).put(row)
+    hook.journalLocal({ idbtrans: { objectStore: db.table } }, table,
+      table === 'appconfig' ? { id: row.key } : row, 'put', token)
+  }
+  write('appconfig', board(2), 'layout')
+  write('olnodes', node('n', 20), 'move')
+  write('olnodes', node('gone', 20), 'removed')
+  const batch = await api.claimBatch('lib', new Map())
+  const op = incoming[conflictIndex]
+  await api.settleBatch(batch, [], { key: op.table + ':' + op.id, remote: op.row, revision: 3 })
+  const snapshot = {
+    seq: 3, data: { appconfig: [board(3)], olnodes: [node('n', 30)] },
+    revisions: { ['appconfig:' + layoutKey]: 3, 'olnodes:n': 3 }, deletions: { 'olnodes:gone': 3 }
+  }
+  const sent = []
+  const sync = await start({
+    libraryStatus: () => ({ dir: 'lib' }), librarySnapshot: () => clone(snapshot),
+    libraryPull: () => ({ seq: snapshot.seq, ops: [] }),
+    librarySubmit: ({ ops }) => {
+      sent.push(...ops)
+      return { revisions: ops.map(o => ({ ...o, revision: 4 })) }
+    }
+  })
+  const [shown] = await sync.listConflicts()
+  assert.ok(shown)
+  return { sync, db, api, shown, write, snapshot, sent }
+}
+
+test('布局或节点拒收后选作品库，整组还原含删除、保留被替换版本，其他队列照常提交', async () => {
+  for (const index of [0, 1]) {
+    const { sync, db, shown, write, sent } = await rejectedOutline(index)
+    write('olnodes', { ...node('b', 5), workId: 'other' }, 'other')
+    write('olnodes', node('later', 7), 'later')
+    await sync.resolveLibraryConflict(shown, 'library')
+    assert.deepEqual(db.table('appconfig').get(layoutKey), board(3))
+    assert.deepEqual(db.table('olnodes').get('n'), node('n', 30))
+    assert.equal(db.table('olnodes').get('gone'), undefined)
+    assert.equal(db.libraryMeta.get('olnodes:gone').revision, 0)
+    assert.equal(db.libraryMeta.get('olnodes:n').revision, 3)
+    assert.equal(db.libraryMeta.toArray().filter(r => r.key.startsWith('@resolved:')).length, 3)
+    await sync.flushLibraryNow()
+    assert.deepEqual(sent.map(o => o.id).sort(), ['b', 'later'])
+  }
+})
+
+test('冲突清单打开后，同批节点本机再编辑或远端变化都拒绝旧选择，缺表不能推断删除', async () => {
+  for (const change of ['local', 'remote', 'missing']) {
+    const { sync, db, shown, write, snapshot } = await rejectedOutline()
+    if (change === 'local') write('olnodes', node('n', 44), 'new')
+    if (change === 'remote') {
+      snapshot.data.olnodes[0].canvasX = 48
+      snapshot.revisions['olnodes:n'] = 4
+    }
+    if (change === 'missing') delete snapshot.data.olnodes
+    const before = db.libraryOutbox.toArray()
+    await assert.rejects(sync.resolveLibraryConflict(shown, 'library'))
+    assert.deepEqual(db.libraryOutbox.toArray(), before)
+    assert.deepEqual(db.table('appconfig').get(layoutKey), board(2))
+    assert.equal(db.table('olnodes').get('n').canvasX, change === 'local' ? 44 : 20)
+    assert.equal(db.table('olnodes').get('gone').canvasX, 20)
+  }
+})
+
+test('采用本机整组只重试原批次，不为作品库独有的新节点构造删除', async () => {
+  const { sync, snapshot, sent, db } = await rejectedOutline()
+  snapshot.data.olnodes.push(node('remote-new', 90))
+  snapshot.revisions['olnodes:remote-new'] = 1
+  const [shown] = await sync.listConflicts()
+  await sync.resolveLibraryConflict(shown, 'local')
+  await sync.flushLibraryNow()
+  assert.deepEqual(sent.map(o => [o.id, o.baseRevision]).sort(), [['gone', 0], ['n', 3], [layoutKey, 3]])
+  assert.deepEqual(db.table('olnodes').get('remote-new'), node('remote-new', 90))
+  assert.equal(db.table('olnodes').get('n').canvasX, 20)
+})
+
+test('拒收后另一节点独立改写，清单刷新也不能把它的冲突归入旧批次', async () => {
+  const { sync, db, snapshot, write } = await rejectedOutline()
+  db.libraryMeta.put({ key: 'olnodes:later', dir: 'lib', revision: 1 })
+  write('olnodes', node('later', 75), 'independent')
+  snapshot.data.olnodes.push(node('later', 5))
+  snapshot.revisions['olnodes:later'] = 2
+  const [shown] = await sync.listConflicts()
+  await sync.resolveLibraryConflict(shown, 'library')
+  assert.deepEqual(db.table('olnodes').get('later'), node('later', 75))
+  assert.equal(db.libraryOutbox.get('olnodes:later').token, 'independent')
+  assert.equal(db.libraryMeta.get('olnodes:later').revision, 1)
+})
+
+test('同批旧节点快照缺行且没有删除凭据，不能误删；直接单行选版本也不能绕过整组核对', async () => {
+  const { api, sync, db, snapshot } = await rejectedOutline()
+  const [raw] = await api.listConflicts()
+  await assert.rejects(api.chooseVersion(raw, 'library', raw.remote), /整组/)
+  snapshot.data.olnodes = []
+  await assert.rejects(sync.listConflicts(), /不完整/)
+  assert.equal(db.table('olnodes').get('n').canvasX, 20)
+  assert.equal(db.libraryOutbox.count(), 3)
+})
+
+test('选版第二次写入失败，布局、节点、冲突和队列一起回滚，可用原清单重试', async () => {
+  const { sync, db, shown } = await rejectedOutline()
+  const nodes = db.table('olnodes'), config = db.table('appconfig')
+  const stores = [config, nodes, db.libraryMeta, db.libraryOutbox]
+  const state = () => stores.map(store => clone(store.rows))
+  const before = state()
+  const transaction = db.transaction
+  db.transaction = async (mode, tables, run) => {
+    if (mode !== 'rw') return transaction(mode, tables, run)
+    assert.ok(stores.every(t => tables.includes(t)))
+    const saved = state()
+    try { return await transaction(mode, tables, run) } catch (error) {
+      stores.forEach((t, i) => {
+        t.rows.clear()
+        for (const [key, row] of saved[i]) t.rows.set(key, row)
+      })
+      throw error
+    }
+  }
+  const remove = nodes.delete
+  nodes.delete = () => {
+    assert.deepEqual(config.get(layoutKey), board(3))
+    throw Error('第二写失败')
+  }
+  await assert.rejects(sync.resolveLibraryConflict(shown, 'library'), /第二写失败/)
+  assert.deepEqual(state(), before)
+  nodes.delete = remove
+  await sync.resolveLibraryConflict(shown, 'library')
+  assert.equal(db.libraryOutbox.count(), 0)
+})
+
+test('升级前已冻结的冲突没有批次清单，同版本的待提交节点也必须参与整组选择', async () => {
+  const { sync, db } = await rejectedOutline()
+  delete db.libraryMeta.rows.get('appconfig:' + layoutKey).conflict.batchKeys
+  db.libraryMeta.put({ key: 'olnodes:n', dir: 'lib', revision: 3 })
+  const [shown] = await sync.listConflicts()
+  assert.ok(shown.local.records.some(r => r.key === 'olnodes:n'))
+  await sync.resolveLibraryConflict(shown, 'library')
+  assert.deepEqual(db.table('olnodes').get('n'), node('n', 30))
+  assert.equal(db.libraryOutbox.count(), 0)
+})
+
+test('拉取首次冲突后整组预览和采用作品库，远端新增、删除与布局同事务生效', async () => {
+  const { db, start } = await fixture()
+  db.table('appconfig').put(board(1))
+  db.table('olnodes').put(node('gone', 1))
+  db.libraryMeta.put({ key: 'olnodes:gone', dir: 'lib', revision: 1 })
+  const sync = await start({
+    libraryStatus: () => ({ dir: 'lib' }),
+    librarySnapshot: () => ({
+      seq: 3, data: { appconfig: [board(3)], olnodes: [node('n', 30)] },
+      revisions: { ['appconfig:' + layoutKey]: 3, 'olnodes:n': 3 }, deletions: { 'olnodes:gone': 3 }
+    }),
+    libraryPull: () => ({ seq: 3, ops: [] }), librarySubmit: () => assert.fail('不得回写')
+  })
+  const [shown] = await sync.listConflicts()
+  assert.equal(shown.local.records.length, 3)
+  assert.equal(db.table('olnodes').get('n'), undefined)
+  assert.equal(db.table('olnodes').get('gone').canvasX, 1)
+  await sync.resolveLibraryConflict(shown, 'library')
+  assert.deepEqual(db.table('appconfig').get(layoutKey), board(3))
+  assert.deepEqual(db.table('olnodes').get('n'), node('n', 30))
+  assert.equal(db.table('olnodes').get('gone'), undefined)
+  assert.equal(db.libraryOutbox.count(), 0)
+})
+
+test('首次绑定多条大纲冲突只存一份同批清单，选版仍包含本机独有的同批节点', async () => {
+  const { api, db, hook, start } = await fixture()
+  const tx = { idbtrans: { objectStore: db.table } }
+  db.table('appconfig').put(board(1))
+  hook.journalLocal(tx, 'appconfig', { id: layoutKey }, 'put', 'layout')
+  for (const id of ['n', 'local-only']) {
+    const row = node(id, 1)
+    db.table('olnodes').put(row)
+    hook.journalLocal(tx, 'olnodes', row, 'put', id)
+  }
+  const sync = await start({
+    libraryStatus: () => ({ dir: 'lib' }),
+    librarySnapshot: () => ({
+      seq: 3, data: { appconfig: [board(3)], olnodes: [node('n', 30)] },
+      revisions: { ['appconfig:' + layoutKey]: 3, 'olnodes:n': 3 }, deletions: {}
+    }),
+    libraryPull: () => ({ seq: 3, ops: [] }), librarySubmit: () => assert.fail('冲突未解决')
+  })
+  assert.equal((await api.journalStats()).conflicts, 2)
+  assert.equal(db.libraryMeta.toArray().filter(s => s.conflict?.batchKeys?.length === 3).length, 1)
+  const records = await sync.listConflicts()
+  assert.equal(records.length, 1)
+  assert.equal(records[0].local.records.length, 3)
+  await sync.resolveLibraryConflict(records[0], 'local')
+  assert.equal((await api.claimBatch('lib', new Map())).entries.length, 3)
+})
+
 test('旧快照不覆盖最后一句，回执丢失复用同批次，后续输入继续排队',async()=>{
   const {api,edit,db}=await fixture()
   await api.selectDestination('lib')
