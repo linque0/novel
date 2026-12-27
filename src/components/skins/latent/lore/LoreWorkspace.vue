@@ -63,11 +63,6 @@ function onResize() {
   innerWidth.value = window.innerWidth
   if (!narrow.value) drawer.value = false
 }
-/** 面包屑里的「世界设定」：窄档开抽屉，宽档确保 nav 列展开 */
-function openNav() {
-  if (narrow.value) drawer.value = true
-  else if (ui.loreNavClosed) ui.setPref('loreNavClosed', false)
-}
 function openList() {
   ui.setPref('loreListClosed', false)
 }
@@ -122,10 +117,10 @@ function switchView(next) {
   const scroll = captureScroll()
   ui.setLoreView(next, { id, scroll })
 }
-async function back() {
-  const prev = ui.loreBack()
-  await nextTick()
-  if (ui.loreView === 'write' && prev && prev.position?.scroll != null) mubu.value?.setScroll(prev.position.scroll)
+function moveHistory(direction) {
+  mubu.value?.rememberPosition()
+  if (direction === 'forward') ui.loreNext()
+  else ui.loreBack()
 }
 function openDetail(id) {
   if (!id) return
@@ -137,21 +132,36 @@ function openMap() {
   ui.setLoreMapMode('hierarchy')
   switchView('map')
 }
-/** B/C → A：切回编写并滚动定位（先切视图，再让 MubuView 闪烁，隐藏态测不到位置） */
-async function locate(id) {
-  const target = id || ui.loreActiveId
-  if (!target) return
-  const parent = work.mubu.find(n => n.id === target)?.parentId
-  ui.navigateLore({ view: 'write', rootId: parent || target, rootPath: work.mubuPath(parent || target).map(n => n.id), activeId: target, selectedId: target, scope: 'set' })
-  syncSet(target)
+/** 主动定位优先于目标范围上次的光标。离开前的位置仍由历史栈独立保存。 */
+async function revealInOutline(rootId, target) {
+  mubu.value?.rememberPosition()
+  ui.navigateLore({
+    view: 'write', rootId, rootPath: rootId ? work.mubuPath(rootId).map(n => n.id) : [],
+    scope: rootId ? 'set' : 'all', activeId: target, selectedId: target, query: ''
+  })
+  ui.lorePositions[ui.lorePositionKey()] = {}
+  selectNode(target)
+  const tick = ui.loreRestoreTick
   await nextTick()
-  mubu.value?.focusNode(target)
+  if (tick === ui.loreRestoreTick) mubu.value?.focusNode(target)
+}
+function locate(id) {
+  const target = id || ui.loreActiveId
+  if (target) return revealInOutline(work.mubuIndex.byId.get(target)?.parentId || target, target)
+}
+function navigatePath(id) {
+  if (ui.loreView === 'write') {
+    const leaving = ui.loreScope === 'all' ? null : ui.loreRootId
+    if (id === leaving) return mubu.value?.scrollToTop()
+    return revealInOutline(id, leaving)
+  }
+  if (!id) return revealInOutline(null, ui.loreActiveId)
+  if (id !== ui.loreActiveId) return focusBranch(id)
+  if (ui.loreView === 'map') treeMap.value?.focusActive()
+  else mainPane.value?.querySelector('.lore-detail-reader')?.scrollTo({ top: 0, behavior: 'smooth' })
 }
 function newEntry() {
   mubu.value?.headAdd()
-}
-function clearFilter() {
-  ui.mubuQuery = ''
 }
 function selectNode(id) {
   if (!id) return
@@ -308,7 +318,11 @@ function onNavClick(e) {
 }
 function onKeydown(e) {
   if (e.isComposing) return
-  if (e.altKey && ['ArrowLeft','ArrowRight'].includes(e.key)) { e.preventDefault(); e.key === 'ArrowLeft' ? ui.loreBack() : ui.loreNext(); return }
+  if (e.altKey && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    e.preventDefault()
+    moveHistory(e.key === 'ArrowLeft' ? 'back' : 'forward')
+    return
+  }
   if (e.key === 'Escape' && ui.lorePeek) { ui.lorePeek = null; return }
   if (e.key === 'Escape' && ui.loreLinksOpen && narrow.value) { ui.loreLinksOpen = false; return }
   if (e.key === 'Escape' && drawer.value) {
@@ -401,13 +415,10 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
           <LoreHead
             v-if="narrow && ui.loreView === 'detail' && screen === 'list'"
             compact
-            :narrow="narrow"
-            :nav-open="drawer"
             @view="switchView"
-            @focus-branch="focusBranch"
+            @navigate="navigatePath"
+            @history="moveHistory"
             @new="newEntry"
-            @clear-filter="clearFilter"
-            @nav="openNav"
           />
           <LoreEntryList @pick="pickEntry" />
           <button class="lore-rail" data-rail="list" type="button" title="展开同级条目" aria-label="展开同级条目" @click="openList">
@@ -421,13 +432,10 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
       <main ref="mainPane" class="lore-pane lore-main" data-pane="main">
         <!-- 页头：结构与类名在 LoreHead.vue（契约要求住在 main pane 内、是其直接子元素） -->
         <LoreHead
-          :narrow="narrow"
-          :nav-open="drawer"
           @view="switchView"
           @new="newEntry"
-          @clear-filter="clearFilter"
-          @nav="openNav"
-          @focus-branch="focusBranch"
+          @navigate="navigatePath"
+          @history="moveHistory"
           :galaxy="isGalaxy ? galaxyHeading || { path: [], title: '条目总览', stats: '' } : null"
           @galaxy-center="enterGalaxyCenter"
         >
@@ -462,7 +470,7 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
 
         <!-- B 设定详情：阅读区（同级条目列已在左侧独立 pane） -->
         <div v-if="ui.loreView === 'detail'" class="lore-views">
-          <LoreDetail :can-back="ui.loreReturn.length > 0" :list-back="narrow" @back="back" @list="toScreen('list')" @locate="locate" @map="openMap" />
+          <LoreDetail :can-back="ui.loreReturn.length > 0" :list-back="narrow" @back="moveHistory('back')" @list="toScreen('list')" @locate="locate" @map="openMap" />
         </div>
 
         <!-- C 视觉导图：导图子条 + 图区 + 底部工具（摘要列在右侧独立 pane） -->

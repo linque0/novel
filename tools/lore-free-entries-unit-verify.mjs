@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { computed, reactive } from 'vue'
 import { planLoreMove } from '../src/services/lore-move.js'
+import { loreSortColumns } from '../src/services/lore-sort-layout.js'
 import { layoutLoreTree } from '../src/services/lore-tree-layout.js'
 import { starterLoreEntries } from '../src/services/lore-entries.js'
 import * as loreCore from '../src/services/lore-core.js'
@@ -41,6 +42,21 @@ assert.deepEqual(loreCore.loreViewportIndices([0, 35, 85, 105, 170, 200], 86, 45
 assert.deepEqual(loreCore.loreViewportIndices([0, 35, 85, 105, 170, 200], 86, 45, 50, [4]), [1, 2, 3, 4])
 assert.deepEqual(loreCore.loreViewportIndices([0], 0, 200, 0, []), [])
 
+// 聚焦后竖线从当前根行开始，第一列的圆点落在直属子项的位置。
+const desktop = { baseGuideX: 62, baseBulletX: 80.5, indentStep: 22, indentLimit: Infinity, maxParentDepth: 3 }
+const focused = loreSortColumns(desktop, 4)
+assert.deepEqual([0, 1, 2].map(depth => focused.childOf(depth).x), [62, 84, 106])
+assert.equal(focused.childOf(0).bulletX, desktop.baseBulletX + 22)
+assert.equal(focused.childOf(1).bulletX, desktop.baseBulletX + 44)
+
+// 窄窗八层条目仍有独立的吸附列，最右列不能碰到已封顶的折叠键和圆点。
+const narrow = { baseGuideX: 29.5, baseBulletX: 50, indentStep: 16, indentLimit: 4, maxParentDepth: 7 }
+const compact = loreSortColumns(narrow, 4)
+const columns = Array.from({ length: 8 }, (_, i) => compact.childOf(i))
+assert.ok(compact.compact)
+assert.ok(columns.every(({ x }, i) => x >= 4 && x < 29.5 + 4 * 16 && (!i || x > columns[i - 1].x)))
+assert.equal(columns.at(-1).bulletX, 50 + 4 * 16)
+
 const move = (id, target, mode) => planLoreMove(source, id, target, mode, { allowRoot: true })
 assert.deepEqual(move('a', 'b', 'inside').find(row => row.id === 'a'), { id: 'a', parentId: 'b', sortOrder: 0 })
 assert.deepEqual(move('child', null, 'root').find(row => row.id === 'child'), { id: 'child', parentId: null, sortOrder: 2000 })
@@ -49,6 +65,27 @@ assert.deepEqual(move('a', 'leaf', 'inside'), [])
 assert.deepEqual(move('a', 'a', 'before'), [])
 assert.deepEqual(move('a', 'b', 'before'), [])
 assert.deepEqual(planLoreMove(source, 'a', 'b', 'inside'), [])
+
+const branch = [
+  ...source,
+  { id: 'deep', parentId: 'leaf', sortOrder: 0 },
+  { id: 'next', parentId: 'a', sortOrder: 1000 }
+]
+const scoped = { allowRoot: true, scopeRootId: 'child' }
+for (const [id, target, mode] of [
+  ['child', 'b', 'after'], ['leaf', 'child', 'outdent'], ['leaf', null, 'root'],
+  ['leaf', 'child', 'before'], ['leaf', 'child', 'after'], ['leaf', 'next', 'inside'],
+  ['deep', 'a', 'lift'], ['deep', 'child', 'lift'], ['next', 'child', 'inside']
+]) assert.deepEqual(planLoreMove(branch, id, target, mode, scoped), [], mode)
+const lift = { ...scoped, referenceId: 'leaf', side: 'after' }
+assert.deepEqual(planLoreMove(branch, 'deep', 'a', 'lift', { ...lift, referenceId: 'child' }), [])
+const promoted = { id: 'deep', parentId: 'child', sortOrder: 1000 }
+assert.deepEqual(planLoreMove(branch, 'deep', 'child', 'lift', lift), [promoted])
+assert.deepEqual(planLoreMove(branch, 'deep', 'child', 'inside', scoped), [promoted])
+assert.deepEqual(planLoreMove(branch, 'leaf', 'child', 'after', { allowRoot: true }), [
+  { id: 'leaf', parentId: 'a', sortOrder: 1000 },
+  { id: 'next', parentId: 'a', sortOrder: 2000 }
+])
 
 const entries = new Map([
   ['a', { children: ['child'], imageWidth: 0 }],

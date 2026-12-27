@@ -1,4 +1,5 @@
 import { usePointerRowSort } from './usePointerRowSort.js'
+import { loreSortColumns } from '../services/lore-sort-layout.js'
 
 const SNAP_RANGE = 6
 const SWITCH_MARGIN = 3
@@ -56,10 +57,21 @@ function collectLevels(drag, bounds) {
     seen.add(parent)
     parents.unshift(parent)
   }
+  // 可升级的列会受聚焦范围限制，真实层级仍用于降级和提示。
+  drag.sourceLevel = Math.max(1, parents.length)
   parents.pop()
+  const left = bounds.left + 4
+  if (drag.meta) {
+    drag.columns = loreSortColumns(drag.meta, left)
+    if (drag.columns.compact) drag.list.setAttribute('data-lore-compact-guides', '')
+    return parents.flatMap((id, index) => {
+      const parent = drag.rowsById.get(id)
+      if (!parent || (drag.scope && parent.index < drag.scope.index)) return []
+      return [{ id, level: index + 1, ...drag.columns.childOf(parent.depth) }]
+    })
+  }
   const visible = source.guides.slice(0, parents.length)
   const hidden = parents.length - visible.length
-  const left = bounds.left + 4
   const edge = visible[0] ?? source.bulletX - SNAP_RANGE * 2
   return parents.map((id, index) => ({
     id, level: index + 1,
@@ -69,13 +81,19 @@ function collectLevels(drag, bounds) {
   }))
 }
 
+function nearestLevel(levels, x, previous) {
+  const nearest = levels.reduce((best, level) => Math.abs(level.x - x) < Math.abs(best.x - x) ? level : best)
+  if (!previous || previous === nearest) return nearest
+  // 密集列也要能从相邻列切入，不能让防抖距离盖住下一列的中心。
+  const margin = Math.min(SWITCH_MARGIN * 2, Math.abs(previous.x - nearest.x) / 2)
+  return Math.abs(previous.x - x) - Math.abs(nearest.x - x) < margin ? previous : nearest
+}
+
 function selectLevel(levels, x, previous) {
   const last = levels.at(-1)
   if (!last || x > last.x + SNAP_RANGE + (previous ? SWITCH_MARGIN : 0)) return null
   if (x < levels[0].x) return levels[0]
-  const nearest = levels.reduce((best, level) => Math.abs(level.x - x) < Math.abs(best.x - x) ? level : best)
-  if (previous && Math.abs(previous.x - x) - Math.abs(nearest.x - x) < SWITCH_MARGIN * 2) return previous
-  return nearest
+  return nearestLevel(levels, x, previous)
 }
 
 function levelTarget(drag, level, pointer, { append = false, mode = 'lift' } = {}) {
@@ -89,6 +107,7 @@ function levelTarget(drag, level, pointer, { append = false, mode = 'lift' } = {
     }
   }
   if (!reference && siblings.length) reference = siblings[siblings.length - 1]
+  if (drag.scope && mode === 'lift' && !reference) return null
   const before = !append && reference && pointer < (reference.row.top + drag.rows[reference.row.end - 1].bottom) / 2
   const parentRow = drag.rowsById.get(level.id)
   const slot = mode === 'sink' && drag.nodes.get(level.id)?.fold ? drag.from
@@ -103,13 +122,11 @@ function levelTarget(drag, level, pointer, { append = false, mode = 'lift' } = {
 
 /** O(1) 纯数学推导子层级参考列坐标，彻底消除临时 DOM probe 插入与重排 */
 function childColumns(parent, drag) {
-  const childDepth = parent.depth + 1
-  const indentStep = drag.indentStep || 22
-  const baseGuideX = drag.baseGuideX
-  const baseBulletX = drag.baseBulletX
+  if (drag.columns) return drag.columns.childOf(parent.depth)
+  const { baseGuideX, baseBulletX, indentStep } = drag
   return {
-    x: baseGuideX + (childDepth - 1) * indentStep,
-    bulletX: baseBulletX + childDepth * indentStep
+    x: baseGuideX + parent.depth * indentStep,
+    bulletX: baseBulletX + (parent.depth + 1) * indentStep
   }
 }
 
@@ -120,7 +137,7 @@ function lowerLevels(drag, row) {
   const chain = []
   for (let id = row?.id; id && !chain.includes(id); id = drag.parents.get(id)) chain.unshift(id)
   const root = drag.rootId
-  const sourceLevel = drag.levels.length + 1
+  const sourceLevel = drag.sourceLevel
   drag.lowerLevels = chain[0] === root && !chain.includes(source.id)
     ? chain.slice(sourceLevel).flatMap((id, index) => {
         const parent = drag.rowsById.get(id)
@@ -140,10 +157,7 @@ function selectLowerLevel(levels, x, previous) {
   const margin = SNAP_RANGE + (retained ? SWITCH_MARGIN : 0)
   if (x < first.x - margin || x > last.x + margin) return null
 
-  const nearest = levels.reduce((best, level) =>
-    Math.abs(level.x - x) < Math.abs(best.x - x) ? level : best)
-  if (retained && Math.abs(retained.x - x) - Math.abs(nearest.x - x) < SWITCH_MARGIN * 2) return retained
-  return nearest
+  return nearestLevel(levels, x, retained)
 }
 
 function lowerTarget(drag, bounds, row, pointer, inSource) {
@@ -181,7 +195,15 @@ function getTarget(drag, bounds, freeEntries) {
   const pointer = y - bounds.top + list.scrollTop
   if (hitsCachedSetHead(drag, pointer)) return null
   const source = rows[from]
+  if (drag.scope && pointer >= rows.at(-1).bottom) {
+    showLevelGuides(drag, bounds, EMPTY_GUIDES, 'lowerGuides')
+    return { mode: 'inside', id: drag.scope.id, slot: drag.scope.end }
+  }
   const index = findRowIndex(rows, pointer)
+  if (drag.scope && (index < drag.scope.index || index >= drag.scope.end)) {
+    showLevelGuides(drag, bounds, EMPTY_GUIDES, 'lowerGuides')
+    return null
+  }
   const row = index >= 0 ? rows[index] : null
   const level = selectLevel(drag.levels, x, drag.target?.mode === 'lift' ? drag.target.snap : null)
   if (level || pointer >= rows[rows.length - 1].bottom) {
@@ -207,6 +229,7 @@ function getTarget(drag, bounds, freeEntries) {
   if (index > from && index < source.end) {
     return !freeEntries && mode === 'inside' ? { mode: 'swap', id: row.id, slot: from } : null
   }
+  if (row === drag.scope && mode !== 'inside') return null
   const target = { mode, id: row.id, slot: mode === 'before' ? index : row.end }
   const node = drag.nodes.get(row.id)
   if (mode === 'inside' && node?.fold) target.slot = from
@@ -236,6 +259,36 @@ function showLevelGuides(drag, bounds, levels, key) {
   }
 }
 
+// 只在本分支的缩进区加深竖线。边界跟随滚动和拖动让出的空位，不穿过上方的圆点或正文。
+function positionBranchGuides(drag, bounds, target) {
+  const { list, rows, from, extent, upperGuides, lowerGuides } = drag
+  const slot = target?.slot ?? from
+  const scroll = list.scrollTop
+  if (drag.guideSlot === slot && drag.guideScroll === scroll && drag.guideLevels === lowerGuides) return
+  drag.guideSlot = slot
+  drag.guideScroll = scroll
+  drag.guideLevels = lowerGuides
+
+  for (const level of [...upperGuides, ...(lowerGuides || [])]) {
+    const parent = drag.rowsById.get(level.id)
+    let start = rows[0].top
+    let end = rows.at(-1).bottom
+    if (parent) {
+      const shift = computeRowShift(parent.index, from, from + 1, slot, extent)
+      const last = rows[parent.end - 1]
+      start = parent.bottom + shift
+      if (last === parent && !drag.nodes.get(parent.id)?.fold) start = parent.top + shift
+      end = last.bottom
+      if (from < parent.end) end -= extent
+      if (slot <= parent.end) end += extent
+    }
+    const top = Math.max(0, start - scroll)
+    const bottom = Math.min(bounds.height, end - scroll)
+    level.guide.style.top = `${bounds.top + top}px`
+    level.guide.style.height = `${Math.max(0, bottom - top)}px`
+  }
+}
+
 function showLift(drag, target) {
   if (!['lift', 'sink'].includes(target?.mode)) return clearLift(drag)
   if (!drag.liftLabel) {
@@ -244,7 +297,8 @@ function showLift(drag, target) {
     drag.ghost.append(drag.liftLabel)
   }
   drag.liftLabel.textContent = `${target.mode === 'sink' ? '降' : '升'}至第 ${target.level} 级`
-  drag.liftLabel.style.left = `${drag.ghostBulletOffset}px`
+  const offset = drag.meta && target.snap ? target.snap.x - target.snap.bulletX : 0
+  drag.liftLabel.style.left = `${drag.ghostBulletOffset + offset}px`
   drag.activeGuide?.classList.remove('is-active')
   drag.activeGuide = target.snap?.guide
   drag.activeGuide?.classList.add('is-active')
@@ -256,7 +310,7 @@ function computeRowShift(index, from, end, slot, extent) {
   return 0
 }
 
-export function useLoreSort(editor, work, context, refresh, checkpoint, { freeEntries = false, prepareLift, rowWindow = null } = {}) {
+export function useLoreSort(editor, work, context, refresh, checkpoint, { freeEntries = false, prepareLift, rowWindow = null, scopeRoot } = {}) {
   const isVirtualized = Boolean(rowWindow)
 
   function applyShiftToMountedEl(drag, key, el, instant = false) {
@@ -357,17 +411,14 @@ export function useLoreSort(editor, work, context, refresh, checkpoint, { freeEn
       arr.push({ row, index: i })
     }
     drag.virtualEnd = isVirtualized ? drag.from + 1 : rows[drag.from].end
+    drag.scope = drag.rowsById.get(scopeRoot?.())
     drag.levels = collectLevels(drag, bounds)
     drag.rootId = work.mubuRootOf(rows[drag.from].id)?.id
     drag.lowerLevels = EMPTY_GUIDES
     drag.lowerColumns = new Map()
 
     // 校准纯数学缩进参数（零 DOM 探针）
-    if (drag.meta) {
-      drag.indentStep = drag.meta.indentStep
-      drag.baseGuideX = drag.meta.baseGuideX
-      drag.baseBulletX = drag.meta.baseBulletX
-    } else {
+    if (!drag.meta) {
       const src = rows[drag.from]
       let indentStep = 22
       if (src.guides.length >= 2 && src.guides[1] - src.guides[0] > 4) {
@@ -416,13 +467,16 @@ export function useLoreSort(editor, work, context, refresh, checkpoint, { freeEn
     prepareLift: isVirtualized ? rowWindow.beginVirtualDrag : prepareLift,
     structure: () => `${work.work?.id || ''}|${work.mubuSetId || ''}|${work.mubuRevision}|${JSON.stringify(context())}`,
     sourceSelector: '.ob-bullet',
-    sourceNode: handle => handle.closest('[data-lore-sort-row]'),
+    sourceNode(handle) {
+      const row = handle.closest('[data-lore-sort-row]')
+      const root = scopeRoot?.()
+      if (!root || !row) return row
+      const id = row.dataset.loreSortRow
+      return id !== root && work.mubuPath(id).some(node => node.id === root) ? row : null
+    },
     rowKey: row => row.id,
     collectRows(list, listTop, sourceEl) {
-      if (isVirtualized) {
-        const snap = rowWindow.snapshotVirtualRows(list, listTop, sourceEl)
-        return { rows: snap.rows, meta: { indentStep: snap.indentStep, baseGuideX: snap.baseGuideX, baseBulletX: snap.baseBulletX } }
-      }
+      if (isVirtualized) return rowWindow.snapshotVirtualRows(list, listTop, sourceEl)
       return collectDomRows(list, listTop)
     },
     sourceRows(rows, from) {
@@ -477,13 +531,16 @@ export function useLoreSort(editor, work, context, refresh, checkpoint, { freeEn
     },
     getTarget(drag, bounds) {
       if (!drag.levels) initDragCache(drag, bounds)
-      return getTarget(drag, bounds, freeEntries)
+      const target = getTarget(drag, bounds, freeEntries)
+      if (isVirtualized) positionBranchGuides(drag, bounds, target)
+      return target
     },
     ghostX: (drag, target) => target?.snap
       ? (target.snap.bulletX ?? target.snap.x) - drag.ghostBulletOffset
       : drag.x - drag.grabX,
     clearPreview(drag) {
       clearLift(drag)
+      if (isVirtualized) drag.list.removeAttribute('data-lore-compact-guides')
       for (const level of [...(drag.levels || []), ...(drag.lowerGuides || [])]) level.guide?.remove()
     },
     preview,
@@ -496,7 +553,7 @@ export function useLoreSort(editor, work, context, refresh, checkpoint, { freeEn
     },
     commit(id, target) {
       const changed = freeEntries
-        ? work.mubuPlace(id, target.id, target.mode, target.placement, checkpoint)
+        ? work.mubuPlace(id, target.id, target.mode, { ...target.placement, scopeRootId: scopeRoot?.() }, checkpoint)
         : work.mubuDrop(id, target.id, target.mode, checkpoint, target.placement)
       if (changed) refresh()
       return changed

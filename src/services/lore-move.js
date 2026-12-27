@@ -1,3 +1,5 @@
+import { lorePath } from './lore-core.js'
+
 // Plan the entire tree change before touching the store or its undo history.
 export function planLoreMove(nodes, sourceId, targetId, mode, placement) {
   const byId = new Map(nodes.map(node => [node.id, node]))
@@ -10,6 +12,10 @@ export function planLoreMove(nodes, sourceId, targetId, mode, placement) {
   const siblings = parentId => nodes.filter(node => parentOf(node) === parentId).map(node => node.id)
   const oldParent = parentOf(source)
   if (oldParent && !byId.has(oldParent)) return []
+  // 编辑区的移动只能发生在聚焦节点之内。侧栏拖动和“移出当前节点”有明确的外部落点。
+  const scope = placement?.scopeRootId
+  const inScope = id => lorePath(byId, id).some(node => node.id === scope)
+  if (scope && (sourceId === scope || !inScope(oldParent))) return []
   const lists = new Map()
   const list = parentId => {
     if (!lists.has(parentId)) lists.set(parentId, siblings(parentId))
@@ -52,7 +58,9 @@ export function planLoreMove(nodes, sourceId, targetId, mode, placement) {
     const byLevel = mode === 'lift' || mode === 'sink'
     const parent = mode === 'inside' || byLevel ? reference.id : parentOf(reference)
     if (!parent && !allowRoot) return []
+    if (scope && !inScope(parent)) return []
     if (mode === 'lift') {
+      if (scope && !placement.referenceId) return []
       const ancestors = new Set()
       for (let cursor = parentOf(byId.get(oldParent)); cursor; cursor = parentOf(byId.get(cursor))) {
         if (ancestors.has(cursor) || !byId.has(cursor)) return []

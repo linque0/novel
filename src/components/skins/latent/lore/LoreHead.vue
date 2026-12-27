@@ -3,10 +3,11 @@
 <script setup>
 import { computed } from 'vue'
 import OIcon from '../../../OIcon.vue'
+import LoreBreadcrumbs from './LoreBreadcrumbs.vue'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
-defineProps({ compact: Boolean, narrow: Boolean, navOpen: Boolean, galaxy: Object })
-const emit = defineEmits(['view', 'scope', 'new', 'clear-filter', 'nav', 'focus-branch', 'galaxy-center'])
+defineProps({ compact: Boolean, galaxy: Object })
+const emit = defineEmits(['view', 'new', 'navigate', 'history', 'galaxy-center'])
 const work = useWorkStore(), ui = useUiStore()
 const current = computed(() => work.mubuIndex.byId.get(ui.loreView === 'write' ? ui.loreRootId : ui.loreActiveId))
 const all = computed(() => ui.loreScope === 'all' && ui.loreView === 'write')
@@ -14,12 +15,20 @@ const title = computed(() => ui.loreView === 'map' ? '视觉导图' : all.value 
 const path = computed(() => all.value ? [] : work.mubuPath(current.value?.id).filter(n => !n.deletedAt))
 const childCount = computed(() => work.mubuChildren(current.value?.id).length)
 const descendantCount = computed(() => work.mubuDescendants(current.value?.id).length)
-function enter(id) { emit('focus-branch', id) }
 </script>
 <template>
   <header class="lore-head lore-free-head" :class="{ 'lore-head--compact': compact, 'lore-head--map': ui.loreView === 'map' }">
     <div class="lore-head-main">
-      <div class="lore-crumbs lore-free-crumbs"><div class="lore-history"><button :disabled="!ui.loreReturn.length" aria-label="后退" title="后退 Alt+←" @click="ui.loreBack()"><OIcon name="arrow-left" :size="13" /></button><button :disabled="!ui.loreForward.length" aria-label="前进" title="前进 Alt+→" @click="ui.loreNext()"><OIcon name="arrow-right" :size="13" /></button></div><button class="lore-crumb-nav" :aria-expanded="narrow ? navOpen : !ui.loreNavClosed" @click="emit('nav')">世界设定</button><template v-for="n in galaxy ? [] : path" :key="n.id"><i>›</i><button :title="n.text" :aria-current="n.id === current?.id ? 'page' : undefined" @click="enter(n.id)">{{ (n.text || '空节点').slice(0, 14) }}</button></template>
+      <div class="lore-crumbs lore-free-crumbs">
+        <div class="lore-history">
+          <button type="button" :disabled="!ui.loreReturn.length" aria-label="后退" title="后退 Alt+←"
+            @click="emit('history', 'back')"><OIcon name="back" :size="15" /></button>
+          <button type="button" :disabled="!ui.loreForward.length" aria-label="前进" title="前进 Alt+→"
+            @click="emit('history', 'forward')"><OIcon name="arrow-right" :size="15" /></button>
+        </div>
+        <button type="button" class="lore-crumb-nav" :aria-current="all ? 'page' : undefined"
+          :title="all ? '返回顶部' : '返回全部设定并定位当前节点'" @click="emit('navigate', null)">全部设定</button>
+        <LoreBreadcrumbs v-if="!galaxy && path.length" :path="path" @navigate="emit('navigate', $event)" />
         <nav v-if="galaxy" class="lore-galaxy-crumbs" aria-label="星系层级">
           <button v-if="galaxy.path.length" type="button" @click="emit('galaxy-center', null)">{{ work.work?.title || '条目总览' }}</button>
           <span v-else aria-current="location">{{ work.work?.title || '条目总览' }}</span>
@@ -57,7 +66,7 @@ function enter(id) { emit('focus-branch', id) }
 }
 
 .lore-head.lore-free-head.lore-head--map > .lore-head-main {
-  flex: 1 0 180px;
+  flex: 1 1 260px;
   max-width: 100%;
   min-width: 0;
 }

@@ -115,26 +115,38 @@ watch(
     ui.loreFocusId = null
   }
 )
+let flashRow = null
+let flashTimer
+function clearFlash() {
+  clearTimeout(flashTimer)
+  flashRow?.classList.remove('ob-flash')
+  flashRow = null
+}
 async function locateRow(id, focus = false) {
-  await nextTick()
-  if (!editorActive.value) return
+  if (!editorActive.value || !work.mubuIndex.byId.has(id)) return
+  clearFlash()
+  pending.key = null
   const key = 'm:' + id
-  if (!visible.value.some(row => row.node.key === key)) {
-    for (const ancestor of work.mubuPath(id).slice(0, -1)) {
+  if (!isSearching.value) {
+    const path = work.mubuPath(id)
+    const start = contentRootId.value ? path.findIndex(node => node.id === contentRootId.value) : 0
+    if (start < 0) return
+    for (const ancestor of path.slice(start, -1)) {
       if (ancestor.fold) work.mubuToggleFold(ancestor.id)
     }
-    ver.value++
-    await nextTick()
   }
-  rowWindow.reveal(key, true)
-  await nextTick()
-  if (!editorActive.value) return
-  const el = rootEl.value?.querySelector(`[data-node="m:${id}"]`)
-  if (!el) return
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  const el = await rowWindow.scrollToRow(key)
+  if (!el || !editorActive.value) return
+  flashRow = el
   el.classList.add('ob-flash')
-  setTimeout(() => el.classList.remove('ob-flash'), 1600)
+  flashTimer = setTimeout(clearFlash, 1600)
+  rememberPosition()
   if (focus) focusKeyFn(key, 'start', false)
+}
+async function scrollToTop() {
+  clearFlash()
+  pending.key = null
+  if (await rowWindow.scrollToTop()) rememberPosition()
 }
 onMounted(() => { if (editorActive.value && builtVersion < 0) build() })
 
@@ -294,20 +306,27 @@ function pushUndo() { work.mubuCheckpoint() }
 async function undo() { document.activeElement?.blur(); await work.mubuUndo(); ver.value++; nextTick(restorePosition) }
 async function redo() { document.activeElement?.blur(); await work.mubuUndo('redo'); ver.value++; nextTick(restorePosition) }
 function rememberPosition(event) {
-  if (!editorActive.value) return
+  if (!editorActive.value || rowWindow.isScrolling()) return
   const previous = ui.lorePositions[ui.lorePositionKey()] || {}
   const el = event?.type === 'blur' ? event.currentTarget : document.activeElement
   const titleId = el?.matches('.lore-h1[data-lore-id]') && rootEl.value?.closest('.lore-shell-wrap')?.contains(el) ? el.dataset.loreId : null
-  ui.lorePositions[ui.lorePositionKey()] = { ...previous, scroll: rootEl.value?.querySelector('.ob-editor')?.scrollTop || 0, ...(titleId ? { caretId: titleId, offset: loreCaret(el) } : el?.matches('.ob-text') && rootEl.value?.contains(el) ? { caretId: el.closest('[data-node]').dataset.node.slice(2), offset: loreCaret(el) } : {}) }
+  const caretId = titleId || (el?.matches('.ob-text') && rootEl.value?.contains(el) ? el.closest('[data-node]').dataset.node.slice(2) : null)
+  ui.lorePositions[ui.lorePositionKey()] = {
+    ...previous, ...rowWindow.captureScroll(),
+    ...(caretId ? { caretId, offset: loreCaret(el) } : {})
+  }
 }
 function restorePosition() {
+  rowWindow.cancelScroll()
+  clearFlash()
+  pending.key = null
   const key = ui.lorePositionKey()
+  const tick = ui.loreRestoreTick
   nextTick(() => {
-    if (!editorActive.value || key !== ui.lorePositionKey()) return
+    if (!editorActive.value || rowWindow.isScrolling() || tick !== ui.loreRestoreTick || key !== ui.lorePositionKey()) return
     const saved = ui.lorePositions[key] || {}
-    if (loreEditor.value) loreEditor.value.scrollTop = saved.scroll || 0
-    rowWindow.updateViewport()
-    if (saved.caretId) focusKeyFn('m:' + saved.caretId, saved.offset, false)
+    rowWindow.restoreScroll(saved)
+    if (saved.caretId && saved.caretId === ui.mubuSelectedId) focusKeyFn('m:' + saved.caretId, saved.offset, false)
   })
 }
 watch(() => ui.loreRestoreTick, restorePosition)
@@ -487,22 +506,38 @@ function onEnter(row) {
   commit(() => {}, 'm:' + next.id, 'start')
 }
 
+function placeInBranch(id, target, mode) {
+  return work.mubuPlace(id, target, mode, { scopeRootId: contentRootId.value })
+}
+const menuRow = computed(() => visible.value.find(row => row.node.id === ctx.rowId))
+function canOutdent(row) {
+  return !!row?.node.parentId && row.node.id !== contentRootId.value && row.node.parentId !== contentRootId.value
+}
+const canMoveOut = computed(() => {
+  const root = contentRootId.value
+  return root && ctx.rowId !== root && work.mubuPath(ctx.rowId).some(n => n.id === root)
+})
+function moveOutOfBranch() {
+  const id = ctx.rowId
+  if (!canMoveOut.value || !work.mubuPlace(id, contentRootId.value, 'after')) return
+  nextTick(() => locateRow(id))
+}
 function indent(row) {
   const sib = siblingsOf(row)
   const i = sib.findIndex((r) => r.node.key === row.node.key)
   if (i <= 0) return
-  if (!work.mubuPlace(row.node.id, sib[i - 1].node.id, 'inside')) return
+  if (!placeInBranch(row.node.id, sib[i - 1].node.id, 'inside')) return
   commit(() => {}, row.node.key, 'end')
 }
 function outdent(row) {
+  if (!canOutdent(row)) return
   const n = row.node
-  if (!n.parentId || !work.mubuPlace(n.id, n.parentId, 'outdent')) return
-  if (focusNode.value && !work.mubuPath(n.id).some(x => x.id === focusNode.value.id)) ui.focusLoreNode(n.id, work.mubuPath(n.id))
+  if (!placeInBranch(n.id, n.parentId, 'outdent')) return
   commit(() => {}, row.node.key, 'end')
 }
 function moveRow(row, dir) {
   const adjacent = siblingsOf(row)[siblingsOf(row).findIndex(item => item.node.id === row.node.id) + dir]
-  if (!adjacent || !work.mubuPlace(row.node.id, adjacent.node.id, dir < 0 ? 'before' : 'after')) return
+  if (!adjacent || !placeInBranch(row.node.id, adjacent.node.id, dir < 0 ? 'before' : 'after')) return
   commit(() => {}, row.node.key, 'end')
 }
 function siblingsOf(row) {
@@ -535,7 +570,7 @@ function pasteClip(asChild) {
   if (cutId.value) {
     const id = cutId.value
     if (id === anchor.node.id || work.mubuDescendants(id).some(n => n.id === anchor.node.id)) return
-    if (!work.mubuPlace(id, anchor.node.id, asChild ? 'inside' : 'after')) return
+    if (!placeInBranch(id, anchor.node.id, asChild ? 'inside' : 'after')) return
     cutId.value = null
     commit(() => {}, 'm:' + id, 'start'); return
   }
@@ -618,8 +653,8 @@ function onBackspace(row) {
   const sib = siblingsOf(row)
   const i = sib.findIndex((r) => r.node.key === row.node.key)
   const prev = i > 0 ? sib[i - 1] : null
-  pushUndo()
   if (prev) {
+    pushUndo()
     // 合并到上一节点（v1.0.22：文本/HTML 一次性合并写入——此前第二次调用回传拷贝里的旧
     // prev.node.text，把刚拼接的文本又覆盖掉，行首 Backspace 会丢掉被并入行的文字）
     const prevEl = rootEl.value?.querySelector(`[data-node="${prev.node.key}"] .ob-text`)
@@ -637,8 +672,7 @@ function onBackspace(row) {
     }
     work.mubuRemove(row.node.id)
     commit(() => {}, prev.node.key, 'end')
-  } else if (row.node.parentId) {
-    work.mubuPlace(row.node.id, row.node.parentId, 'outdent', undefined, () => {})
+  } else if (canOutdent(row) && placeInBranch(row.node.id, row.node.parentId, 'outdent')) {
     commit(() => {}, row.node.key, 'start')
   }
 }
@@ -646,11 +680,13 @@ function onBackspace(row) {
 /* ---------- 拖拽（虚拟滚动 + 推动让位 + FLIP 落位） ---------- */
 const loreSort = useLoreSort(loreEditor, work, () => [
   contentRootId.value, ui.mubuQuery, ui.loreScope, ui.loreRootId
-], () => ver.value++, undefined, { freeEntries: true, rowWindow })
+], () => ver.value++, undefined, { freeEntries: true, rowWindow, scopeRoot: () => contentRootId.value })
 watch(editorActive, (active) => {
   if (active) {
     nextTick(rowWindow.updateViewport)
   } else {
+    rowWindow.cancelScroll()
+    clearFlash()
     loreSort.cancel()
     pending.key = null
     editingKey.value = null
@@ -1032,6 +1068,7 @@ onDeactivated(() => {
   clearSearchHighlight()
 })
 onBeforeUnmount(() => {
+  clearFlash()
   unbindMubuListeners()
   clearTimeout(relPopTimer)
   clearSearchHighlight()
@@ -1048,10 +1085,7 @@ defineExpose({
   getScroll() {
     return rootEl.value?.querySelector('.ob-editor')?.scrollTop || 0
   },
-  setScroll(top) {
-    if (loreEditor.value) loreEditor.value.scrollTop = Number(top) || 0
-    rowWindow.updateScroll()
-  },
+  scrollToTop,
   /** 展开目标路径，滚动到条目并高亮。 */
   focusNode(id) {
     if (id) return locateRow(id)
@@ -1124,7 +1158,10 @@ defineExpose({
     </div>
 
     <input ref="imageInput" type="file" :accept="imageAccept" multiple hidden @change="onImageFiles" />
-    <div ref="loreEditor" class="ob-editor" :class="{ 'lore-windowed': windowedRows }" @scroll="onEditorScroll" @pointerdown="loreSort.pointerDown" @dragstart.capture="loreSort.nativeDrag" @click.capture="loreSort.click" @dragover="onLoreDragOver" @drop="onLoreDrop">
+    <div ref="loreEditor" class="ob-editor" :class="{ 'lore-windowed': windowedRows }"
+      @scroll="onEditorScroll" @wheel.passive="rowWindow.cancelScroll" @keydown.capture="rowWindow.cancelScroll"
+      @pointerdown.capture="rowWindow.cancelScroll" @pointerdown="loreSort.pointerDown"
+      @dragstart.capture="loreSort.nativeDrag" @click.capture="loreSort.click" @dragover="onLoreDragOver" @drop="onLoreDrop">
       <section class="write-surface">
       <div ref="rowSurface">
       <template v-for="row in renderRows" :key="row.node?.key || row.gapKey">
@@ -1145,12 +1182,13 @@ defineExpose({
 
         @contextmenu="onRowCtx(row, $event)"
       >
-        <span v-for="d in row.depth" :key="d" class="ob-guide" :style="{ left: (d - 1) * 22 + 12 + 'px' }" />
+        <span v-for="d in row.depth" :key="d" class="ob-guide" :style="{ '--guide-depth': d - 1 }" aria-hidden="true" />
         <button class="ob-fold-toggle" :class="{ folded: row.node.fold && !isSearching, empty: !row.node.hasChildren }" :disabled="!row.node.hasChildren" :aria-expanded="isSearching || !row.node.fold" :aria-label="row.node.fold ? '展开子节点' : '折叠子节点'" @click="toggleFold(row)"><OIcon name="caret-right" :size="12" /></button>
         <button
           class="ob-bullet"
           :class="{ 'has-children': row.node.hasChildren, folded: row.node.fold }"
-          :title="'单击进入，按住拖动：' + row.node.text"
+          :title="row.node.id === contentRootId ? '当前节点' : '单击进入，按住拖动：' + row.node.text"
+          :style="row.node.id === contentRootId ? { cursor: 'pointer' } : undefined"
           :aria-label="'进入' + row.node.text"
           @click="enterNode(row.node.id)"
         />
@@ -1270,7 +1308,8 @@ defineExpose({
         <div class="ctx-item" @mousedown.prevent @click="runCtx(() => fmt('removeFormat'))"><span>清除格式</span></div>
         <div class="ctx-sep" />
         <div class="ctx-item" @mousedown.prevent @click="runCtx(() => indent(visible.find((r) => r.node.id === ctx.rowId)))"><span>降级</span><span class="hint">Tab</span></div>
-        <div class="ctx-item" @mousedown.prevent @click="runCtx(() => outdent(visible.find((r) => r.node.id === ctx.rowId)))"><span>升级</span><span class="hint">Shift+Tab</span></div>
+        <div class="ctx-item" :class="{ disabled: !canOutdent(menuRow) }" :aria-disabled="!canOutdent(menuRow)" @mousedown.prevent @click="canOutdent(menuRow) && runCtx(() => outdent(menuRow))"><span>升级</span><span class="hint">Shift+Tab</span></div>
+        <div v-if="canMoveOut" class="ctx-item" @mousedown.prevent @click="runCtx(moveOutOfBranch)"><span>移出当前节点</span></div>
         <div class="ctx-item" @mousedown.prevent @click="runCtx(() => moveRow(visible.find((r) => r.node.id === ctx.rowId), -1))"><span>上移</span><span class="hint">Alt+↑</span></div>
         <div class="ctx-item" @mousedown.prevent @click="runCtx(() => moveRow(visible.find((r) => r.node.id === ctx.rowId), 1))"><span>下移</span><span class="hint">Alt+↓</span></div>
         <div class="ctx-sep" />

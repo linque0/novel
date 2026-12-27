@@ -15,6 +15,18 @@ export const LORE_PANE = {
 export const RAIL_W = 40
 export const MAIN_MIN = 480
 
+/** 每段宽度包含前置分隔符。全部放不下时，从当前节点向前保留能完整显示的路径。 */
+export function hiddenLoreAncestors(widths, available, moreWidth) {
+  if (widths.length < 2 || widths.reduce((sum, width) => sum + width, 0) <= available) return 0
+  let first = widths.length - 1
+  let remaining = available - moreWidth - widths[first]
+  while (first > 0 && widths[first - 1] <= remaining) {
+    first--
+    remaining -= widths[first]
+  }
+  return first
+}
+
 /** 把某列的宽度夹进它的 min/max（非法值退回默认宽度）。 */
 export function clampWidth(size, w) {
   const pane = LORE_PANE[size] || LORE_PANE.nav
