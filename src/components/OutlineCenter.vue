@@ -4,7 +4,7 @@ import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 const { museumPopoverClass, museumLight } = useGlazeMuseum()
 import TaskLauncher from './ai/TaskLauncher.vue'
 import OIcon from './OIcon.vue'
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { NPopover } from 'naive-ui'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
@@ -13,8 +13,10 @@ import { KIND_META } from './outline/canvas-model'
 import DLinkTextMenu from './DLinkTextMenu.vue'
 import OutlineCanvas from './OutlineCanvas.vue'
 import OutlineSidebar from './OutlineSidebar.vue'
+import { useOutlineEditor } from './skins/latent/outline/useOutlineEditor'
 
 const work = useWorkStore()
+const editor = useOutlineEditor()
 const ui = useUiStore()
 const editorEl = ref(null)
 const canvasRef = ref(null)
@@ -48,6 +50,7 @@ const cur = computed(() => {
   if (!work.work || !work.selOlnodeId) return null
   return work.olnodes.find((n) => n.id === work.selOlnodeId && !n.deletedAt) || null
 })
+const blocked = computed(() => !cur.value || !!editor.reason(cur.value))
 
 const titleValue = computed(() => {
   const n = cur.value
@@ -74,8 +77,15 @@ function selectNode(id) {
 /* 切换节点时装载内容（html 优先）；输入期间以编辑器为准，不回写 DOM 防光标跳动。
  * 视图切换（画布↔文本）会经 v-if 重建 contenteditable——必须一并重载，
  * 否则编辑器为空白，输入即以空内容覆盖节点全文（v1.0.22 修复） */
+let loaded
+function currentEditor() {
+  return loaded && loaded.el === editorEl.value && loaded.node === cur.value &&
+    loaded.text === cur.value.text && loaded.html === cur.value.html
+}
 function loadEditor() {
   const n = cur.value
+  dlMenu.value?.close()
+  loaded = null
   if (!editorEl.value) return
   if (!n) {
     editorEl.value.innerHTML = ''
@@ -83,14 +93,20 @@ function loadEditor() {
   }
   if (n.html != null) editorEl.value.innerHTML = n.html
   else editorEl.value.textContent = n.text || ''
+  loaded = { el: editorEl.value, node: n, text: n.text, html: n.html, baseline: editorEl.value.innerHTML }
 }
-watch(() => [work.selOlnodeId, work.outlineView], () => nextTick(loadEditor), { immediate: true })
+watch([editorEl, cur, () => cur.value?.text, () => cur.value?.html], () => {
+  if (!currentEditor()) loadEditor()
+}, { flush: 'post' })
 
 function onInput(e) {
   const n = cur.value
-  if (!n) return
   const el = e.currentTarget
-  work.olnodeSetRich(n.id, el.textContent || '', el.innerHTML)
+  if (!n || el !== editorEl.value) return
+  if (blocked.value || !currentEditor()) return loadEditor()
+  if (el.innerHTML === loaded.baseline) return
+  const text = el.innerText, html = el.innerHTML
+  if (editor.write(n, { text, html })) loaded = { el, node: n, text, html, baseline: html }
 }
 function onPaste(e) {
   e.preventDefault()
@@ -98,28 +114,20 @@ function onPaste(e) {
   if (t) document.execCommand('insertText', false, t)
 }
 function fmt(cmd, val = null) {
-  if (!cur.value) return
+  if (blocked.value || !currentEditor()) return
   editorEl.value?.focus()
   document.execCommand(cmd, false, val)
   const el = editorEl.value
-  if (el && cur.value) work.olnodeSetRich(cur.value.id, el.textContent || '', el.innerHTML)
+  if (el) onInput({ currentTarget: el })
 }
 
 /* 右键快捷栏：剪切/复制/粘贴 + 添加关系链接（选中内容变 [[标题]] 令牌） */
 const dlMenu = ref(null)
 function onCtx(e) {
-  if (!cur.value) return
-  const n = cur.value
+  if (blocked.value || !currentEditor()) return
   const el = editorEl.value
-  dlMenu.value?.open(e, {
-    get: () => (el ? el.textContent : n.text) || '',
-    set: (v) => {
-      if (el) {
-        el.textContent = v
-        work.olnodeSetRich(n.id, v, null)
-      }
-    }
-  })
+  // 原生 input 已提交双字段，不能再用 textContent 覆盖富文本。
+  dlMenu.value?.open(e, { mode: 'ce', get: () => el.textContent || '' })
 }
 </script>
 
@@ -171,15 +179,16 @@ function onCtx(e) {
       <div v-if="cur" class="ol-editor-head">
         <input
           v-if="canEditTitle(cur)"
+          :readonly="blocked"
           class="rp-input ol-title-input"
           :value="cur.title"
           placeholder="条目标题"
-          @change="(e) => work.olnodeSetTitle(cur.id, e.target.value.trim())"
+          @change="(e) => editor.write(cur, { title: e.target.value.trim() })"
         />
         <span v-else class="serif ol-title-static">{{ titleValue }}</span>
       </div>
 
-      <div v-if="cur" class="ol-toolbar">
+      <div v-if="cur && !blocked" class="ol-toolbar">
         <button class="ol-tb" title="加粗" @mousedown.prevent @click="fmt('bold')"><b>B</b></button>
         <button class="ol-tb" title="斜体" @mousedown.prevent @click="fmt('italic')"><i>I</i></button>
         <button class="ol-tb" title="下划线" @mousedown.prevent @click="fmt('underline')"><u>U</u></button>
@@ -210,7 +219,7 @@ function onCtx(e) {
         ref="editorEl"
         class="ol-editor paper-texture"
         :style="cur.kind === 'container' || cur.parentId ? { flex: 'none', minHeight: '120px', maxHeight: '45%' } : null"
-        contenteditable="true"
+        :contenteditable="!blocked"
         spellcheck="false"
         data-dl-token
         @input="onInput"

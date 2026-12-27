@@ -56,8 +56,10 @@ import OIcon from './OIcon.vue'
 import DLinkPicker from './DLinkPicker.vue'
 import TaskLauncher from './ai/TaskLauncher.vue'
 import OutlineNodeDrawer from './outline/OutlineNodeDrawer.vue'
+import { useOutlineEditor } from './skins/latent/outline/useOutlineEditor'
 
 const work = useWorkStore()
+const editor = useOutlineEditor()
 const ai = useAiStore()
 const ui = useUiStore()
 /* 引力书舱用设计稿的放大卡片档位；原版沿用「详细 / 紧凑」原口径 */
@@ -67,7 +69,7 @@ const { zoom, tx, ty, innerStyle, onWheel, onPanStart, centerOn } = usePanZoom(c
 
 const dragPos = reactive(new Map()) // 拖动中的临时坐标（mouseup 统一落库）
 const dragSize = reactive(new Map()) // 拖拽调整大小时的临时尺寸
-const editText = ref(null) // { id, value } 模块内行内文本编辑
+const editText = ref(null) // 保留开始编辑时的节点引用和原文，防止失焦时覆盖新稿
 const inlineEl = ref(null)
 const connecting = ref(null) // { fromId, x, y } 锚点拖线临时态
 const edgeEdit = ref(null) // { ownerId, relId, mx, my } 边编辑浮层
@@ -955,10 +957,13 @@ function revealRelationEndpoint(id) {
 }
 function editDrawerNode(patch) {
   const n = drawerNode.value
-  if (!n) return
+  if (!n || editor.reason(n)) return
+  if (patch.body != null) {
+    if (n.html != null) return openRichText(n)
+    return editor.write(n, { text: patch.body })
+  }
   work.olnodePushUndo()
   if (patch.title != null) work.olnodeSetTitle(n.id, patch.title)
-  if (patch.body != null) work.olnodeSetRich(n.id, patch.body, null)
   if (patch.chapter != null) work.olnodeSetChapter(n.id, patch.chapter)
   if (patch.shape != null) work.olnodeSetShape(n.id, patch.shape)
   if (patch.status != null) work.olnodeSetStatus(n.id, patch.status)
@@ -2058,8 +2063,21 @@ function ctxAct(kind) {
   }
   /* 形状/类型/固定保持菜单开启，便于连续调整 */
 }
+function openRichText(n) {
+  if (editor.reason(n)) return
+  work.selOlnodeId = n.id
+  work.outlineView = 'text'
+}
+function onDrawerFocus(event) {
+  const n = drawerNode.value
+  if (event.target.tagName !== 'TEXTAREA' || !n) return
+  event.target.readOnly = !!editor.reason(n) || n.html != null
+  if (n.html != null) openRichText(n)
+}
 function startInlineEdit(n) {
-  editText.value = { id: n.id, value: n.text || '' }
+  if (!n || editor.reason(n)) return
+  if (n.html != null) return openRichText(n)
+  editText.value = { id: n.id, node: n, original: n.text, value: n.text || '' }
   nextTick(() => {
     const raw = inlineEl.value
     const el = Array.isArray(raw) ? raw[0] : raw
@@ -2072,7 +2090,8 @@ function startInlineEdit(n) {
 function commitInline() {
   const st = editText.value
   editText.value = null
-  if (st) work.olnodeSetRich(st.id, st.value, null)
+  if (!st || st.node.text !== st.original || st.value === (st.original || '')) return
+  editor.write(st.node, { text: st.value })
 }
 
 /* ---------- 锚点拖线建边（从拖出的接口出发，fromSide 随边存储） ---------- */
@@ -3439,6 +3458,8 @@ onBeforeUnmount(() => {
       <!-- 右侧设置抽屉 -->
       <OutlineNodeDrawer
         v-if="drawerNode"
+        :key="drawerNode.id"
+        @focusin="onDrawerFocus"
         :node="drawerNode"
         :path="drawerPath"
         :stats="drawerStats"

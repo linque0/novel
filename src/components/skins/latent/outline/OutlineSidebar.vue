@@ -14,6 +14,7 @@ import { scopeStats, nodeStats, scopePathIds } from './outline-scope.js'
 
 import { OUTLINE_LAYOUT_KEY } from './outline-layout.js'
 const outlineWorkspace=inject(OUTLINE_LAYOUT_KEY,null)
+const leaveText = inject('outlineLeaveText', null)
 const work = useWorkStore()
 const ui = useUiStore()
 const ai = useAiStore()
@@ -30,7 +31,17 @@ const bookMark = computed(() => Array.from(work.work?.title || '故事').filter(
 const bookSubtitle = computed(() => work.liveVolumes.find(v => v.id === work.selVolumeId)?.title || work.liveVolumes[0]?.title || '故事大纲')
 const treeIsOpen = n => treeState.value.has(n.id) ? treeState.value.get(n.id) : !n.fold
 function toggleTree(n) { const next = new Map(treeState.value); next.set(n.id, !treeIsOpen(n)); treeState.value = next }
-function home() { work.outlineView = 'canvas'; work.selOlnodeId = null; work.canvasFocusTick++ }
+function navigate(action, target) {
+  if (work.outlineView === 'text' && leaveText) return leaveText(action, target)
+  return action()
+}
+function home() {
+  return navigate(() => {
+    work.outlineView = 'canvas'
+    work.selOlnodeId = null
+    work.canvasFocusTick++
+  })
+}
 watch(() => work.work?.id, () => { treeState.value = new Map(); q.value = ''; typeFilter.value = '全部' })
 const statsOf = n => nodeStats(work.liveOlnodes(), n.id)
 
@@ -155,9 +166,11 @@ const modules = computed(() => {
 const brokenCount = computed(() => work.olBroken.tails.length + work.olBroken.missing.length)
 
 function pick(m) {
-  work.selOlnodeId = m.n.id
-  work.canvasFocusTick++
-  if(!outlineWorkspace)work.outlineView = 'canvas'
+  return navigate(() => {
+    work.selOlnodeId = m.n.id
+    work.canvasFocusTick++
+    if(!outlineWorkspace)work.outlineView = 'canvas'
+  }, m.n)
 }
 function rename(m) {
   /* Electron 不支持 window.prompt（实测抛异常），改用弹窗输入 */
@@ -173,7 +186,7 @@ function remove(m) {
   const hasKids = work.olnodeChildren(m.n.id).length
   if (hasKids && !window.confirm(`删除「${m.label}」及其 ${hasKids} 个子条目？`)) return
   if (!hasKids && !window.confirm(`删除「${m.label}」？`)) return
-  work.olnodeRemove(m.n.id)
+  return navigate(() => work.olnodeRemove(m.n.id), m.n)
 }
 
 /* 附带选中大纲节点并打开对话。 */
@@ -193,10 +206,12 @@ async function draftAction(key){
  if(key==='collapse')outlineWorkspace.close('left')
  else if(key==='filters')advancedOpen.value=!advancedOpen.value
  else if(key==='broken')showBroken.value=!showBroken.value
- else {
+ else return navigate(async () => {
+  const owner = work.work
   if(work.outlineView!=='canvas'){work.outlineView='canvas';await nextTick()}
+  if (work.work !== owner || work.tab !== 'outline' || work.outlineView !== 'canvas') return
   outlineWorkspace.actions.value?.add(key)
- }
+ })
 }
 
 const renameState = ref({ show: false, id: null, value: '' })

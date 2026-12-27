@@ -1,8 +1,11 @@
-import { computed, inject } from 'vue'
+import { computed, inject, ref } from 'vue'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
 import { isPopped } from '../../../../services/panelwindows'
 import { createOutlineEditor } from '../../../../services/outline-editor.js'
+
+// 详情会随选择和视图卸载。冲突副本只留在当前窗口，不写入作品或自动恢复到节点。
+export const detailDrafts = ref([])
 
 export function useOutlineEditor() {
   const work = useWorkStore()

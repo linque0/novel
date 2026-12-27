@@ -6,12 +6,16 @@ import { useWorkStore } from '../../../../stores/work'
 import { TAG_PALETTE } from '../../../../services/tagcolors'
 import Glyph from './OutlineGlyph.vue'
 import { CONTAINER_COLORS, EVENT_SHAPES } from './outline-paper'
-import { useDetailEditor } from './useOutlineEditor'
+import { detailDrafts, useDetailEditor } from './useOutlineEditor'
 const props=defineProps({node:{type:Object,default:null},path:{type:Array,default:()=>[]},stats:{type:Object,default:()=>({total:0,done:0,blocks:0,depth:0})},connections:{type:Array,default:()=>[]},parent:{type:Object,default:null},isMini:Boolean})
 const emit=defineEmits(['close','edit-node','chapter','shape','status','color','enter','toggle-inline','move-out','remove','reveal','inline-edit','text'])
 const work=useWorkStore(),editing=ref(''),draft=ref(''),input=ref(null),showMore=ref(false),armed=ref(false)
 const {editor, blocked, expand, change} = useDetailEditor(props, emit)
 let original = null
+const conflicts = computed(() => detailDrafts.value.filter(item => item.workId === work.work?.id))
+function discard(item) {
+  detailDrafts.value = detailDrafts.value.filter(d => d !== item)
+}
 const tagInput=ref(''),tagDraftColor=ref(''),tagColorTarget=ref(null)
 const isContainer=computed(()=>props.node?.kind==='container'),isEvent=computed(()=>props.node?.kind==='event'),isNote=computed(()=>props.node?.kind==='note'),isTaggable=computed(()=>isEvent.value||isNote.value)
 const nodeTags=computed(()=>(Array.isArray(props.node?.tags)?props.node.tags:[]).map(name=>({name,color:work.olTagColorOf(name)})))
@@ -40,7 +44,7 @@ function chapterTitle(chapter){const m=/^(第\s*.+?章)[\s·：:—-]*(.*)$/.exe
 let timer
 watch(()=>props.node,()=>{commit();showMore.value=false;armed.value=false;tagInput.value='';tagDraftColor.value='';tagColorTarget.value=null;clearTimeout(timer)})
 watch(blocked, reason => {
-  if (reason) { editing.value=''; original=null; showMore.value=false; armed.value=false }
+  if (reason) { commit(); showMore.value=false; armed.value=false }
 })
 onDeactivated(()=>{commit();clearTimeout(timer)})
 onBeforeUnmount(()=>{commit();clearTimeout(timer)})
@@ -49,7 +53,7 @@ async function edit(field) {
   if (field === 'body' && (node.html != null || blocked.value)) return expand()
   if (blocked.value || (field === 'title' && node.kind === 'anchor')) return
   const key = field === 'title' ? 'title' : 'text'
-  original = { node, key, value: node[key], scope: work.canvasPrefs.scopeId }
+  original = { node, key, value: node[key], scope: work.canvasPrefs.scopeId, title: node.title }
   draft.value = node[key] || ''
   editing.value = field
   await nextTick()
@@ -57,12 +61,16 @@ async function edit(field) {
 }
 function commit() {
   if (!editing.value || !original) return
-  const { node, key, value, scope } = original
+  const { node, key, value, scope, title } = original
   const field = editing.value
   editing.value = ''
   original = null
-  if (draft.value === (value || '') || editor.reason(node) || node[key] !== value ||
-      scope !== work.canvasPrefs.scopeId || (field === 'body' && node.html != null)) return
+  if (draft.value === (value || '')) return
+  if (editor.reason(node) || node[key] !== value || scope !== work.canvasPrefs.scopeId ||
+      (field === 'body' && node.html != null)) {
+    detailDrafts.value.push({ workId: node.workId, id: node.id, title, field, value: draft.value })
+    return
+  }
   emit('edit-node', { id: node.id, field, value: draft.value })
 }
 function armDelete(){if(!armed.value){armed.value=true;timer=setTimeout(()=>armed.value=false,3200)}else{armed.value=false;change('remove')}}
@@ -73,6 +81,12 @@ function armDelete(){if(!armed.value){armed.value=true;timer=setTimeout(()=>arme
   <div class="detail-content">
    <span class="tiny-label">{{parentPath}}</span>
    <p v-if="blocked" role="status" class="detail-empty-note">{{ blocked }}</p>
+   <section v-for="(item, i) in conflicts" :key="i" role="alert">
+    <h3>{{ item.title || '未命名模块' }} · {{ item.field === 'title' ? '标题' : '内容' }}未保存</h3>
+    <p>编辑状态已变化。草稿仅保留在此窗口，请在关闭前复制。</p>
+    <textarea readonly class="detail-body-input" aria-label="未保存草稿" rows="3" :value="item.value" @focus="$event.target.select()" />
+    <button type="button" class="btn plain" @click="discard(item)">放弃此草稿</button>
+   </section>
    <input v-if="editing==='title'" ref="input" v-model="draft" class="detail-title-input" data-edit="title" aria-label="标题" maxlength="45" @blur="commit" @keydown.enter.prevent="commit" @keydown.esc.prevent="editing=''"/>
    <h2 v-else><button type="button" class="detail-title" :disabled="!!blocked || node.kind==='anchor'" aria-label="编辑标题" @click="edit('title')">{{node.title||'未命名'+kind}}</button></h2>
    <div v-if="isTaggable" :inert="!!blocked" class="detail-tags">

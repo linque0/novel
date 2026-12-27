@@ -41,12 +41,22 @@ const titleValue = computed(() => {
   return n.title
 })
 
-async function toCanvas() {
+// 保持原编辑器挂载直到严格保存完成。等待期间切书、切页或替换目标时取消本次操作。
+async function leaveText(action, target) {
+  const owner = work.work
   const node = cur.value
-  if (node && !await textEditor.value?.save()) return
-  if (node !== cur.value || work.outlineView !== 'text') return
-  work.outlineView = 'canvas'
-  nextTick(() => work.canvasFocusTick++)
+  const source = textEditor.value
+  if (node && !await source?.save()) return
+  if (work.work !== owner || work.tab !== 'outline' || work.outlineView !== 'text' ||
+      node !== cur.value || source !== textEditor.value || (target && editor.find(target.id) !== target)) return
+  return action()
+}
+provide('outlineLeaveText', leaveText)
+function toCanvas() {
+  return leaveText(() => {
+    work.outlineView = 'canvas'
+    nextTick(() => work.canvasFocusTick++)
+  })
 }
 function selectNode(id) {
   if (editor.find(id)) work.selOlnodeId = id
