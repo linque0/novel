@@ -16,7 +16,7 @@ Download `reverie-fiction-setup-<version>.exe` from the latest release. If you a
 
 - **Draft and revise** — Organize chapters into volumes and annotate selected passages. Compare chapter snapshots and preserve the current text before restoring. Choose where the chapters go when dissolving a volume.
 - **Plan the story** — Switch between a text outline and a layered canvas. Connect events to track causes and foreshadowing. Browse worldbuilding notes as a tree or an orbital map.
-  In development builds, enable the compact outline in Canvas Settings. Press F to focus on the canvas and Esc to return. Preview layout changes before applying them. Collapsing a container preserves manual placement.
+  In development builds, enable the compact outline in Canvas Settings. Press F to focus on the canvas and Esc to return. Preview layout changes before applying them. Drag with the Container tool to group cards. Include lane headers and their lanes to create a collapsible act.
 - **Develop characters and ideas** — Write biographies, map relationships, and collect snippets and images on a pinboard. Turn an idea into a chapter or a worldbuilding entry.
 - **Look up details and track progress** — Type `[[` to insert a link or press `Ctrl+Shift+F` to search the book. Open reference material in separate windows and explore writing and revision trends.
 - **Import and export** — Import TXT, Markdown, DOCX, PDF, or EPUB files. Preview filenames and export TXT, Markdown, or Word as a single document, chapter files, or a ZIP archive. The desktop app numbers duplicate filenames to preserve existing files.
