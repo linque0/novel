@@ -12,7 +12,13 @@ const props = defineProps({
   volumes: Array,
   empty: Boolean
 })
-const emit = defineEmits(['select', 'link', 'zoom', 'fit'])
+const emit = defineEmits(['select', 'link', 'zoom', 'fit', 'band'])
+const bandMenu = [
+  { label: '新建横栏', key: 'row' },
+  { label: '新建纵栏', key: 'col' },
+  { type: 'divider', key: 'divider' },
+  { label: '分栏管理', key: 'manage' }
+]
 const modules = computed(() => [
   { kind: 'select', label: '选择', icon: 'pointer' },
   { kind: 'multi', label: '多选', icon: 'multi' },
@@ -20,7 +26,8 @@ const modules = computed(() => [
     ...tool,
     label: tool.kind === 'anchor' ? '章节' : tool.label,
     icon: { cite: 'link', textbox: 'text' }[tool.kind] || tool.kind
-  }))
+  })),
+  { kind: 'bands', label: '分栏', icon: 'bands' }
 ])
 function options(kind) {
   if (kind === 'anchor') return props.chapters
@@ -52,7 +59,18 @@ function choose(key, option) {
     >
       <template v-for="tool in visible" :key="tool.kind">
         <NDropdown
-          v-if="options(tool.kind)"
+          v-if="tool.kind === 'bands'"
+          trigger="click"
+          placement="top"
+          :options="bandMenu"
+          @select="(key) => emit('band', key)"
+        >
+          <button type="button" title="新建或管理分栏" :aria-pressed="active === 'row' || active === 'col'">
+            <Glyph name="bands" /><span>分栏</span>
+          </button>
+        </NDropdown>
+        <NDropdown
+          v-else-if="options(tool.kind)"
           trigger="click"
           placement="top"
           :options="options(tool.kind)"
@@ -62,7 +80,13 @@ function choose(key, option) {
             <Glyph :name="tool.icon" /><span>{{ tool.label }}</span>
           </button>
         </NDropdown>
-        <button v-else type="button" :aria-pressed="active === tool.kind" @click="emit('select', tool.kind)">
+        <button
+          v-else
+          type="button"
+          :title="tool.kind === 'container' ? '拖出容器，框住栏头与栏身可打包' : tool.label"
+          :aria-pressed="active === tool.kind"
+          @click="emit('select', tool.kind)"
+        >
           <Glyph :name="tool.icon" /><span>{{ tool.label }}</span>
         </button>
         <i v-if="tool.kind === 'multi'"></i>

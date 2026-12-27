@@ -15,6 +15,7 @@ export const outlineGlyphs = {
   pointer:'<path d="m5 3 14 10-7 1-3 7z"/>',
   expand:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
   tidy:'<rect x="3" y="4" width="6" height="6" rx="1"/><rect x="15" y="4" width="6" height="6" rx="1"/><rect x="9" y="16" width="6" height="5" rx="1"/><path d="M6 10v3h12v-3M12 13v3"/>',
+  bands:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 10h18M3 15h18M9 4v16"/>',
   layers:'<path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>',
   leftPanel:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
   rightPanel:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>',

@@ -8,7 +8,7 @@ import OutlineCardText from '../../../outline/OutlineCardText.vue'
 import { outlineDraftCardLayout } from '../../../outline/card-layout.js'
 import { TAG_PALETTE } from '../../../../services/tagcolors'
 import { normalizeCanvasOpacity } from '../../../../services/canvas-appearance.js'
-import { computed, ref, reactive, watch, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, inject } from 'vue'
+import { computed, ref, shallowRef, reactive, watch, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, inject } from 'vue'
 import { useWorkStore } from '../../../../stores/work'
 import { usePanZoom, arrowHeadDir } from '../../../../services/graphview'
 import { parseTokens, findByTitle, targetById, parseTarget, jumpTo, KIND_LABEL } from '../../../../services/doublelinks'
@@ -63,8 +63,12 @@ import Glyph from './OutlineGlyph.vue'
 
 import { OUTLINE_LAYOUT_KEY, outlineToolbarLayout, resizedCamera, focusShortcut } from './outline-layout.js'
 import { planTidy, settleDrag, marqueeSelection } from './outline-display.js'
-import { capabilities } from './outline-rollout.js'
+import { capabilities, outlineCapabilities } from './outline-rollout.js'
 import OutlineDock from './OutlineDock.vue'
+import OutlineBands from './OutlineBands.vue'
+import OutlineAreas from './OutlineAreas.vue'
+import { useBoardRows, useBoardData, useOutlineBoard } from './useOutlineBoard.js'
+const longEditor = inject('outlineLongEditor', null)
 import '../../../../styles/skins/latent/outline-reading.css'
 const outlineWorkspace=inject(OUTLINE_LAYOUT_KEY,null)
 const edgeColor=rel=>outlineWorkspace&&!rel.color?(rel.kind==='伏笔'?'#a2d8cd':'#d4d2e0'):modelEdgeColor(rel)
@@ -75,12 +79,18 @@ const ui = useUiStore()
 /* 引力书舱用设计稿的放大卡片档位；原版沿用「详细 / 紧凑」原口径 */
 const cardDensity = computed(() => work.canvasPrefs.density === 'compact' ? 'compact' : outlineWorkspace ? 'draft' : 'paper')
 const canvasEl = ref(null)
-const reading = computed(() => !!outlineWorkspace && (outlineWorkspace.preview?.value ?? capabilities.reading))
+// 显式阶段只开放对应能力。开发版手动打开开关时可试用完整流程。
+const features = computed(() => {
+  if (!outlineWorkspace || !import.meta.env.DEV) return outlineCapabilities('legacy')
+  const override=outlineWorkspace.preview?.value
+  return override==null ? capabilities : outlineCapabilities(override ? 'areas' : 'legacy')
+})
+const reading = computed(() => features.value.reading)
 const metrics = computed(() => scopeMetrics(reading.value))
 const focused = computed(() => reading.value && outlineWorkspace.focused.value)
 const toolbarRoot = ref(null)
 const toolSize = reactive({width: 800, height: 680})
-const toolbar = computed(() => outlineToolbarLayout({...toolSize, focus: focused.value, capabilities}))
+const toolbar = computed(() => outlineToolbarLayout({...toolSize, focus: focused.value, capabilities:features.value}))
 const historyDisabled = computed(() => !work.work || work.aiApplying || !!outlineWorkspace?.activeDrawer.value ||
   !!editText.value || wrapOpen.value || !!connecting.value || !!edgeEdit.value)
 const focusButton = ref(null)
@@ -111,6 +121,7 @@ watch(focused, async (focus) => {
 function selectTool(kind) {
   if (kind === 'multi') return toggleMulti()
   if (kind !== 'select') return startPlacement(kind)
+  composition.clear()
   placement.cancel()
   if (viewMulti.value) toggleMulti()
 }
@@ -270,7 +281,8 @@ const PALETTE = CONTAINER_COLORS.map(([color]) => color)
 const AI_UNSET_HINT = '恍然梦未配置：请先在设置中完成恍然梦配置'
 
 /* ---------- 基础几何 / 分层 ---------- */
-const live = computed(() => work.liveOlnodes())
+const boardPreview = shallowRef(null)
+const live = useBoardRows(work, boardPreview)
 const bookEmpty = computed(() => !live.value.length)
 const nodeIndex = computed(() => new Map(live.value.map(n=>[n.id,n])))
 const nodeById = (id) => nodeIndex.value.get(id)
@@ -324,16 +336,23 @@ const effectiveExpandedSet = computed(() => {
 })
 const layerLayout = computed(() => buildLayerLayout(live.value, scopeId.value, effectiveExpandedSet.value, {
   reading:reading.value,
-  miniViews: reading.value ? miniCameras.value : null,
+  containers:features.value.containers,
+  miniViews: features.value.containers ? miniCameras.value : null,
   sizeOf: (n) => dragSize.get(n.id),
   frozenOffsets: frozenOffsets.value,
   leafSize: sizeOf,
   posOf: rawPosition
 }))
-const visNodes = computed(() => layerLayout.value.layer)
-const miniItems = computed(() => layerLayout.value.mini.items)
-const scopeEmpty = computed(() => !visNodes.value.length && !miniItems.value.length)
+const containerSizes = computed(() => layerLayout.value.sizes)
 const miniById = computed(() => layerLayout.value.mini.byId)
+const boardData = useBoardData(work, reading, scopeId, layerLayout, live, rectOf, boardPreview, features)
+const {scene, board, areas:areaProjection, closed:closedAreas, folded:foldedBands, cards:boardCards} = boardData
+const bandCards = computed(() => boardCards.value.map(c =>
+  areaProjection.value.hiddenIds.has(c.id) ? {...c, areaHidden:true} : c))
+const visNodes = computed(() => scene.value.layer)
+const miniItems = computed(() => scene.value.mini.items)
+const scopeEmpty = computed(() => !visNodes.value.length && !miniItems.value.length &&
+  !boardData.bands.value.length && !areaProjection.value.areas.length)
 const miniViews = computed(() => {
   const views = layerLayout.value.mini.views
   if (!views.size) return views
@@ -377,8 +396,9 @@ watch([scopeId, reading, () => work.work?.id], () => {
 watch(miniViews, views => {
   if (!views.has(activeMiniId.value)) activeMiniId.value = null
 })
-const visibleIdSet = computed(() => layerLayout.value.visibleIds)
-const containerSizes = computed(() => layerLayout.value.sizes)
+const visibleIdSet = computed(() => scene.value.visibleIds)
+// 代理只供几何投影使用。编辑与删除始终按真实节点 ID 处理。
+const endpointNode = id => nodeById(id) || scene.value.proxies.get(id)
 /* 容器内容区滚动：只影响迷你卡的显示/连线几何，不改真实坐标。 */
 const scrollOffsets = reactive(new Map())
 const MINI_SCROLL_PAD = 6
@@ -387,6 +407,7 @@ const isExpanded = (id) => effectiveExpandedSet.value.has(id)
 const draggingId = ref(null)
 function rectOf(n) {
   if (!n) return null
+  if (n.renderRect) return n.renderRect
   const mini = miniById.value.get(n.id)
   if (mini) {
     if (mini.local) return mini.rect
@@ -449,7 +470,7 @@ const routeDraft = ref(null)
 const juncSlideDraft = ref(null) // { ownerId, relId, junctionId, t }
 const relationEntries = computed(() => flattenRelations(live.value))
 const obstacleRects = computed(() => {
-  const out = []
+  const out = [...scene.value.proxies.values()].map(n => ({...n.renderRect,id:n.id}))
   for (const n of visNodes.value) {
     const r = rectOf(n)
     if (r) out.push({ ...r, id: n.id, shape: n.kind === 'event' ? n.shape : null })
@@ -522,7 +543,7 @@ function hostJunctionGeom(ref, other = null, visiting = new Set(), renderedMap =
 }
 function endpointGeom(endpoint, other, visiting = new Set(), renderedMap = null) {
   if (endpoint.nodeId) {
-    const n=nodeById(endpoint.nodeId)
+    const n=endpointNode(endpoint.nodeId)
     if (!n || !rectOf(n) || !visibleIdSet.value.has(n.id)) return null
     const r=rectOf(n),side=endpoint.side || sideBetween(r,{x:other?.x||0,y:other?.y||0,w:0,h:0}).from
     return {point:portsOf(n)[side],side,nodeId:n.id}
@@ -556,7 +577,7 @@ function geometryBetween(source,target,rel={},key='',visiting=new Set(),preview=
   if(!dst) return null
   let src=endpointGeom(source,dst.point,visiting,renderedMap)
   if(!src) return null
-  if(target.nodeId && !target.side) dst=endpointGeom({...target,side:sideBetween({x:src.point.x,y:src.point.y,w:0,h:0},rectOf(nodeById(target.nodeId))).to},src.point,visiting,renderedMap)
+  if(target.nodeId && !target.side) dst=endpointGeom({...target,side:sideBetween({x:src.point.x,y:src.point.y,w:0,h:0},rectOf(endpointNode(target.nodeId))).to},src.point,visiting,renderedMap)
   else if(!target.nodeId && !target.point) dst=endpointGeom(target,src.point,visiting,renderedMap) || dst
   if(!source.nodeId && !source.point) src=endpointGeom(source,dst.point,visiting,renderedMap) || src
   /* 同一对模块之间的多条关系平行错开，避免完全重叠。 */
@@ -587,7 +608,7 @@ function edgeGeomFor(n,r,visiting=new Set(),renderedMap=null) {
   const next=new Set(visiting);next.add(r.id)
   return geometryBetween(r.fromJunction||{nodeId:n.id,side:r.fromSide},r.toJunction||{nodeId:r.toId,side:r.toSide},r,r.id,next,false,renderedMap)
 }
-const scopedRelations = computed(() => projectRelations(relationEntries.value, live.value, scopeId.value, layerLayout.value, rectOf))
+const scopedRelations = computed(() => projectRelations(relationEntries.value, scene.value.nodes, scopeId.value, scene.value, rectOf))
 const edges = computed(() => {
   const out=[],keys=new Set(),labels=[],renderedByRelId=new Map()
   const groups = scopedRelations.value.groups
@@ -599,7 +620,7 @@ const edges = computed(() => {
     pairCounts.set(k, (pairCounts.get(k) || 0) + 1)
   }
   for (const group of groups) {
-    const a = nodeById(group.from), b = nodeById(group.to)
+    const a = endpointNode(group.from), b = endpointNode(group.to)
     if ((!a && !group.fromJunction) || (!b && !group.toJunction)) continue
     let parallel = 0
     if (!group.fromJunction && !group.toJunction) {
@@ -754,6 +775,7 @@ const searchResults = computed(() => {
 })
 const multiCount = computed(() => picked.size)
 function toggleMulti() {
+  composition.clear()
   placement.cancel()
   viewMulti.value = !viewMulti.value
   if (viewMulti.value) {
@@ -763,6 +785,7 @@ function toggleMulti() {
   } else picked.clear()
 }
 function togglePick(id) {
+  composition.multiPick.value = null
   if (!visNodes.value.some((n) => n.id === id)) return
   if (picked.has(id)) picked.delete(id)
   else picked.add(id)
@@ -779,6 +802,11 @@ function openWrap() {
 function confirmWrap() {
   const title = wrapTitle.value.trim()
   if (!title) return
+  if (features.value.containers) {
+    wrapOpen.value=false
+    composition.groupSelected({title,summary:wrapSummary.value,collapsed:true})
+    return
+  }
   const row = work.olnodeWrap([...picked], {
     title,
     summary: wrapSummary.value,
@@ -1065,10 +1093,13 @@ onMounted(async () => {
   miniLocked = id => isPopped(work, 'outline', id)
 })
 function canEditMini(node) {
-  return reading.value && !!work.work && !work.work.deletedAt && !!node && nodeById(node.id) === node &&
+  return features.value.containers && canMoveCard(node)
+}
+function canMoveCard(node) {
+  return !!work.work && !work.work.deletedAt && !!node && nodeById(node.id) === node &&
     (!node.workId || node.workId === work.work.id) && !work.aiApplying && !ui.readMode &&
     !ui.autosave?.restoring && !work.olBoardReadOnly && !tidyPreview.value &&
-    !miniLocked(node.id) && !(node.parentId && miniLocked(node.parentId))
+    !miniLocked('') && !miniLocked(node.id) && !(node.parentId && miniLocked(node.parentId))
 }
 function cancelMiniPointer() {
   if (miniDraft.value || (reading.value && isMiniBox(nodeById(resizing.value)))) cancelGesture?.()
@@ -1293,7 +1324,8 @@ function revealRelationEndpoint(id) {
 }
 function editDrawerNode(patch, nodeId = drawerNode.value?.id) {
   const n = nodeById(nodeId)
-  if (!n || n.deletedAt) return
+  if (!n || n.deletedAt || inlineBlocked() || !canMoveCard(n)) return
+  if (patch.body!=null && n.html!=null) return longEditor?.open(n.id)
   work.olnodePushUndo()
   if (patch.title != null) work.olnodeSetTitle(n.id, patch.title)
   if (patch.body != null) work.olnodeSetRich(n.id, patch.body, null)
@@ -1363,6 +1395,7 @@ const bounds = computed(() => {
     x1 = Math.max(x1, r.x + r.w)
     y1 = Math.max(y1, r.y + r.h)
   }
+  for (const rect of boardData.bounds.value) eat(rect)
   for (const n of visNodes.value) eat(rectOf(n))
   for (const item of miniItems.value) if (!item.local) eat(rectOf(item.node) || item.rect)
   for (const s of sats.value) eat({ x: s.x, y: s.y, w: 150, h: 22 })
@@ -1428,6 +1461,10 @@ function commitTidy() {
     return window.$msg?.warning('大纲已变化，请重新预览整理')
   }
   tidyPreview.value = null
+  if ([...preview.positions.keys()].some(id=>!canMoveCard(nodeById(id)))) {
+    tidyPreview.value=preview
+    return cancelTidy()
+  }
   work.olnodePushUndo(true)
   applyPositions(preview.positions)
 }
@@ -1435,11 +1472,13 @@ function tidySignature() {
   return JSON.stringify(visNodes.value.map(n => [n.id,n.parentId,n.pin,n.canvasX,n.canvasY,n.w,n.h,n.sortOrder]))
 }
 function tidyAll() {
-  if (tidyPreview.value || work.aiApplying || cancelGesture) return
+  if (tidyPreview.value || inlineBlocked() || cancelGesture || boardPreview.value || drawTool.value) return
   const width = Math.max(900, (canvasEl.value?.clientWidth || 1200) / Math.max(0.6, zoom.value) - 80)
   if (reading.value) {
+    const movable = new Set(visNodes.value.filter(n=>canMoveCard(n) && (!viewMulti.value || picked.has(n.id))).map(n=>n.id))
+    if (!movable.size) return window.$msg?.info('当前范围没有可整理的模块')
     const positions = planTidy(live.value,scopeId.value,n=>containerSizes.value.get(n.id)||sizeOf(n),
-      width,viewMulti.value ? picked : new Set(),packLayer,rawPosition)
+      width,movable,packLayer,rawPosition)
     if (!positions.size) return window.$msg?.info('当前范围无需整理')
     placement.cancel()
     tidyPreview.value = {positions, workId:work.work.id, scope:scopeId.value, before:tidySignature(),
@@ -1566,6 +1605,7 @@ function goBack() {
 }
 
 function revealNode(id, { openDrawer = false } = {}) {
+  composition.reveal(id)
   const n = nodeById(id)
   if (!n) return
   const parent = n.parentId || null
@@ -1716,6 +1756,7 @@ function onNodeDown(e, n) {
   selectedEdgeKey.value=null;flowMode.value='idle'
   work.selOlnodeId = n.id
   closeFloaters()
+  if (!canMoveCard(n) || boardPreview.value) return
   // 自由小画布的子项使用单独的坐标系，移动外框不能再平移一遍子项。
   const group = n.kind === 'container' && !(reading.value && isMiniBox(n))
     ? [n, ...work.olnodeDescendants(n.id)] : [n]
@@ -1728,8 +1769,7 @@ function onNodeDown(e, n) {
     for(const o of start.origins) dragPos.set(o.id,{x:snap(o.x+dx),y:snap(o.y+dy)})
   },(ev,moved)=>{
     if(moved) {
-      work.olnodePushUndo(true)
-      const undoLength=work.olUndo.length
+      if (!group.every(canMoveCard) || (n.parentId||null)!==scopeId.value) return finish()
       const frozen = frozenOffsets.value?.get(n.id)
       frozenOffsets.value = null
       if (frozen && dragPos.has(n.id)) {
@@ -1741,17 +1781,39 @@ function onNodeDown(e, n) {
           if (stored) dragPos.set(o.id, {x:stored.x+target.x-raw.x,y:stored.y+target.y-raw.y})
         }
       }
-      for(const o of start.origins) {const p=dragPos.get(o.id);if(p) work.olnodeSetCanvas(o.id,p.x,p.y)}
-      if(n.kind!=='container') reparentAfterDrop(n,canvasPt(ev))
-      // Reparent uses the normal store command; collapse its snapshot into this gesture.
-      work.olUndo.splice(undoLength)
+      const landed = n.kind!=='container' && landingContainer(n)
+      if (landed && !canMoveCard(landed)) return finish()
+      if (features.value.containers && landed) {
+        if (!composition.dropInside(n,landed,rectOf(n))) return finish()
+      } else {
+        const updated = composition.membership(n,rectOf(n),ev.altKey)
+        if (updated !== boardData.current.value) {
+          const nodePatch = start.origins.flatMap(({id})=>{
+            const p=dragPos.get(id)
+            return p ? [{id,canvasX:p.x,canvasY:p.y}] : []
+          })
+          if (!composition.commit({board:updated,nodePatch})) return finish()
+        } else {
+          work.olnodePushUndo(true)
+          for(const o of start.origins) {
+            const p=dragPos.get(o.id)
+            if(p) work.olnodeSetCanvas(o.id,p.x,p.y)
+          }
+          if(landed) work.olnodeMoveTo(n.id,landed.id,null,null,{recordUndo:false})
+        }
+      }
+      if (landed) {
+        flashIds.add(landed.id)
+        setTimeout(()=>flashIds.delete(landed.id),1600)
+        window.$msg?.success('已归入「'+(landed.title || '容器')+'」，可就地展开或进入编辑')
+      }
     }
     finish()
   },finish)
 }
 /* 拖入即归组：落点中心命中当前层的容器卡 → 改父。
  * 分层视图里“拖出容器”不再自动回根——子节点只在容器内部可见，移出请走抽屉/右键「移出上一层」。 */
-function reparentAfterDrop(n, pt) {
+function landingContainer(n) {
   const p = posOf(n)
   if (!p) return
   const cx = p.x + sizeOf(n).w / 2
@@ -1767,12 +1829,7 @@ function reparentAfterDrop(n, pt) {
       break
     }
   }
-  if (landed && landed.id !== curParent) {
-    work.olnodeMoveTo(n.id, landed.id)
-    flashIds.add(landed.id)
-    setTimeout(() => flashIds.delete(landed.id), 1600)
-    window.$msg?.success(`已归入「${landed.title || '容器'}」，可就地展开或进入编辑`)
-  }
+  return landed && landed.id !== curParent ? landed : null
 }
 
 /* ---------- 模块八向边缘拖拽调整大小（n/w 方向同步移动原点；拖拽中短过渡实时跟手，落库取整） ---------- */
@@ -1782,7 +1839,8 @@ function startResize(e, n, dir) {
   if (e.button !== 0) return
   e.stopPropagation()
   e.preventDefault()
-  const free = reading.value && isMiniBox(n)
+  if (!canMoveCard(n)) return
+  const free = features.value.containers && isMiniBox(n)
   if (free && (!canEditMini(n) || n.pin)) return
   resizing.value = n.id
   resizeSmooth.value = !free && n.kind === 'container'
@@ -1848,7 +1906,7 @@ function startResize(e, n, dir) {
       finish()
       return
     }
-    if(moved) {
+    if(moved && canMoveCard(n)) {
       work.olnodePushUndo(true)
       if(pos) work.olnodeSetCanvas(n.id,pos.x,pos.y)
       if(size) {
@@ -1915,6 +1973,7 @@ function startCanvasGesture(event) {
   event.preventDefault()
   const start = canvasPt(event)
   const previous = [...picked]
+  const previousPick = composition.multiPick.value
   const layer = visNodes.value.flatMap(n => {
     const r=rectOf(n)
     return r ? [{id:n.id,...r}] : []
@@ -1923,12 +1982,15 @@ function startCanvasGesture(event) {
   pointerGesture(event,ev=>{
     const result=marqueeSelection(layer,start,canvasPt(ev))
     marquee.value=result.rect
+    if (!event.shiftKey) composition.multi(result.rect)
+    else composition.multiPick.value=null
     select(event.shiftKey ? [...previous,...result.ids] : result.ids)
   },(_,moved)=>{
     marquee.value=null
-    if (!moved && !event.shiftKey) picked.clear()
+    if (!moved && !event.shiftKey) { picked.clear(); composition.multiPick.value=null }
   },()=>{
     marquee.value=null
+    composition.multiPick.value=previousPick
     select(previous)
   })
 }
@@ -1941,12 +2003,37 @@ function changeReadingPreview() {
   outlineWorkspace.preview.value=!reading.value
 }
 const canPreview = import.meta.env.DEV
+const composition = useOutlineBoard({
+  work, reading, features, scopeId, live, data:boardData, preview:boardPreview, activeMiniId, picked, viewMulti,
+  canvasPt, pointerGesture, miniViewport, miniLocalPoint, fitMini, setExpanded, uid,
+  isBusy: () => !!tidyPreview.value || !!longEditor?.active.value || ui.readMode || ui.autosave?.restoring,
+  locate: r => centerOn(r.x+r.w/2, r.y+r.h/2),
+  name: n => startInlineEdit(n, {focus:'title',fresh:true}),
+  resetSelection() {
+    placement.cancel()
+    picked.clear()
+    viewMulti.value = false
+    work.selOlnodeId = null
+    drawerId.value = ctxMenu.value = blankCtx.value = juncCtx.value = null
+    selectedEdgeKey.value = selectedJunctionKey.value = null
+    flowMode.value = 'idle'
+    closeFloaters()
+  }
+})
+const {areaRef, bandRef, tool:drawTool, box:drawBox, pick:drawPick, hints:drawHint, disabled:boardDisabled} = composition
+function capturePlacement(e) {
+  if (!composition.drawDown(e)) placement.onCanvasMouseDown(e)
+}
+function cancelDrawing() {
+  cancelGesture?.()
+  composition.clear()
+}
 const embeddedText = computed(()=>{
   const scope=scopeId.value && nodeById(scopeId.value)
   return reading.value && Array.isArray(scope?.textboxes) ? scope.textboxes : []
 })
 function onWheelC(e) {
-  if (marquee.value) return
+  if (marquee.value || drawBox.value || boardPreview.value) return
   const view = miniViews.value.get(activeMiniId.value)
   if (view && miniContains(view.rect, canvasPt(e))) {
     if (!cancelGesture && e.deltaY) saveMini(view.id, zoomMini(view.camera, view.rect, canvasPt(e), e.deltaY < 0 ? 1.12 : 1/1.12))
@@ -1959,12 +2046,15 @@ function createAt(kind) {
   const st = blankCtx.value
   blankCtx.value = null
   if (!st) return
+  if (features.value.containers && kind==='container') return composition.begin(kind)
   addNodeAt(kind, { x: st.px, y: st.py }, kind === 'note' ? { title: '新便签' } : {})
 }
 function applyCanvasHistory(direction) {
   if (work.aiApplying) return
   placement.cancel()
   cancelGesture?.()
+  composition.clear()
+  boardPreview.value=null
   const changed = direction === 'undo' ? work.olnodeUndo() : work.olnodeRedo()
   if (!changed) return
   selectedEdgeKey.value = null
@@ -1977,7 +2067,7 @@ function applyCanvasHistory(direction) {
 
 /* Delete 键删除选中模块（输入态不劫持） */
 function onKey(e) {
-  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+  if (longEditor?.active.value || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
   if (tidyPreview.value) {
     if (e.key === 'Escape') {e.preventDefault();cancelTidy()}
     return
@@ -1995,6 +2085,11 @@ function onKey(e) {
   if (wrapOpen.value || outlineWorkspace?.activeDrawer?.value || work.aiApplying ||
       e.target?.closest?.('select,[role="textbox"],[role="dialog"],.n-modal,.oc-modal-backdrop') ||
       document.querySelector('.oc-modal-backdrop,.n-modal,.n-dialog')) return
+  if (drawTool.value && e.key==='Escape') {
+    e.preventDefault()
+    cancelDrawing()
+    return
+  }
   if (e.key.toLowerCase() === 'f' && reading.value && focusShortcut(e) &&
       !settingsOpen.value && !scopeMenuOpen.value && !wrapOpen.value &&
       !document.querySelector('.n-modal,.n-dropdown-menu,.oc-modal-backdrop')) {
@@ -2044,6 +2139,14 @@ function onKey(e) {
   }
   if (t?.closest?.('.latent-canvas-settings, .oc-tag-pop, .oc-junc-tools, .oc-branch-drop') || (t && (t.matches?.('input, textarea, [contenteditable="true"]') || t.isContentEditable))) return
   if (settingsOpen.value || scopeMenuOpen.value || e.altKey) return
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='g' && features.value.containers) {
+    if (boardDisabled.value || cancelGesture || drawTool.value || editText.value || editTitle.value ||
+        edgeEdit.value || connecting.value) return
+    e.preventDefault()
+    if (e.shiftKey) composition.dissolve()
+    else composition.groupSelected()
+    return
+  }
   if (e.key === 'Delete' || e.key === 'Backspace') {
     if (editTitle.value || editText.value || edgeEdit.value || tagPop.value || connecting.value || citePick.value || branchDropMenu.value) return
     if (selectedJunction.value) { e.preventDefault(); removeSelectedJunction(); return }
@@ -2058,7 +2161,7 @@ function onKey(e) {
   }
   if (!(e.ctrlKey || e.metaKey) && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key) && work.selOlnodeId && visibleIdSet.value.has(work.selOlnodeId)) {
     const n = nodeById(work.selOlnodeId)
-    if (!n) return
+    if (!n || !canMoveCard(n)) return
     e.preventDefault()
     const step = e.shiftKey ? 24 : 8
     const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
@@ -2086,6 +2189,12 @@ const ctxNode = computed(() => (ctxMenu.value ? nodeById(ctxMenu.value.nodeId) :
 function ctxAct(kind) {
   const n = ctxNode.value
   if (!n) return
+  if (kind==='assign' || kind==='dissolve' || kind==='long') {
+    ctxMenu.value=null
+    if (kind==='assign') return bandRef.value?.assign(n.id)
+    if (kind==='dissolve') return composition.dissolve(n.id)
+    return longEditor?.open(n.id)
+  }
   if (kind === 'shape') work.olnodeSetShape(n.id, nextShape(n.shape))
   else if (kind === 'tags') {
     const pos = ctxMenu.value ? { clientX: ctxMenu.value.x, clientY: ctxMenu.value.y } : null
@@ -2137,11 +2246,22 @@ function focusInlineField(nodeId, field) {
     if (!el) return
     el.focus()
     const len = el.value?.length ?? 0
-    try { el.setSelectionRange(len, len) } catch {}
+    try { el.setSelectionRange(editText.value?.fresh && field==='title' ? 0 : len, len) } catch {}
   })
 }
+function inlineBlocked() {
+  return !work.work || work.aiApplying || ui.readMode || ui.autosave?.restoring || work.olBoardReadOnly || longEditor?.active.value
+}
+function onContainerTitleEnter(e, id) {
+  if (e.isComposing || e.keyCode===229) return
+  e.preventDefault()
+  if (editText.value?.fresh || e.ctrlKey || e.metaKey) commitInline()
+  else focusInlineField(id, 'body')
+}
 function startInlineEdit(n, opts = {}) {
-  if (!n) return
+  if (!n || inlineBlocked()) return
+  if (n.html!=null && !opts.fresh) return longEditor?.open(n.id)
+  if (!canMoveCard(n)) return
   if (editText.value && editText.value.id !== n.id) commitInline()
   const origTitle = String(n.title || '')
   const origText = String(n.text || '')
@@ -2154,7 +2274,8 @@ function startInlineEdit(n, opts = {}) {
   selectedEdgeKey.value = null
   selectedJunctionKey.value = null
   closeFloaters()
-  editText.value = { id: n.id, title: origTitle, text: origText, showTitle, focus, origTitle, origText }
+  editText.value = { owner:work.work.id, fresh:opts.fresh, undo:work.olUndo.at(-1),
+    id: n.id, title: origTitle, text: origText, showTitle, focus, origTitle, origText }
   focusInlineField(n.id, focus)
 }
 function revealInlineTitle() {
@@ -2172,7 +2293,14 @@ function commitInline() {
   const titleChanged = st.showTitle && nextTitle !== String(st.origTitle || '')
   const textChanged = nextText !== String(st.origText || '')
   if (!titleChanged && !textChanged) return
-  work.olnodePushUndo(true)
+  const current = nodeById(st.id)
+  if (inlineBlocked() || work.work.id!==st.owner || !canMoveCard(current) ||
+      (titleChanged && String(current.title || '')!==st.origTitle) ||
+      (textChanged && (current.html!=null || String(current.text || '')!==st.origText))) {
+    window.$msg?.warning('节点已变化或只读，已阻止覆盖原稿')
+    return
+  }
+  if (!st.fresh || st.undo!==work.olUndo.at(-1)) work.olnodePushUndo(true)
   if (titleChanged) work.olnodeSetTitle(st.id, nextTitle)
   if (textChanged) work.olnodeSetRich(st.id, nextText, null)
 }
@@ -3076,6 +3204,7 @@ function createPlacedNode(node, rect) {
   }
   const row = work.olnodeAdd(scopeId.value, { ...node, canvasX: rect.x, canvasY: rect.y })
   work.selOlnodeId = row.id
+  composition.attach(row,rect)
   if (row.kind === 'cite') chooseCitation(row)
 }
 const placement = useOutlinePlacement({ canvasPoint: canvasPt, nodeSize: newNodeSize, snap, create: createPlacedNode })
@@ -3085,6 +3214,8 @@ function startPlacement(kind, fields = {}) {
   if (!work.work || !canvasEl.value) return
   if (viewMulti.value) toggleMulti()
   cancelGesture?.()
+  if (kind==='container' && features.value.containers) return composition.begin(kind)
+  composition.clear()
   closeFloaters()
   drawerId.value = null
   ctxMenu.value = null
@@ -3114,6 +3245,7 @@ function addNodeAt(kind, pt, fields = {}) {
     ...fields
   })
   work.selOlnodeId = row.id
+  composition.attach(row,{...spot,...s})
   return row
 }
 function addNode(kind, fields = {}) {
@@ -3255,6 +3387,8 @@ onActivated(() => {
   bindCanvasActive()
 })
 onDeactivated(() => {
+  composition.clear()
+  boardPreview.value=null
   cancelTidy()
   saveCamera()
   cancelGesture?.()
@@ -3297,7 +3431,11 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div v-if="outlineWorkspace" v-show="!focused" class="draft-canvas-head" :inert="!!tidyPreview">
-     <template v-if="reading">
+     <div v-if="drawTool" class="or-draw-hint" role="status">
+       <Glyph :name="drawTool==='container'?'container':'bands'"/><span>{{ drawHint }}</span>
+       <button type="button" class="or-action or-text" @click="cancelDrawing">取消 Esc</button>
+     </div>
+     <template v-else-if="reading">
        <button class="or-action or-structure" type="button" title="故事结构" aria-label="故事结构" :aria-expanded="outlineWorkspace.leftVisible.value" @click="outlineWorkspace.toggle('left')"><Glyph name="leftPanel"/></button>
        <nav class="or-path" aria-label="大纲层级">
          <strong :title="work.work?.title">{{work.work?.title}}</strong>
@@ -3378,7 +3516,10 @@ onBeforeUnmount(() => {
          </section>
        </Teleport>
     <button v-if="focused" ref="exitButton" class="or-exit" type="button" title="退出专注 Esc" @click="toggleFocus"><Glyph name="expand" :size="15"/>退出专注</button>
-    <OutlineDock v-if="reading" :inert="!!tidyPreview" :layout="toolbar" :tools="ADD_TOOLS" :active="viewMulti?'multi':placementDraft?.kind||'select'"
+    <div v-if="drawTool && focused" class="or-draw-hint or-floating-hint" role="status">
+      <span>{{ drawHint }}</span><button type="button" class="or-action or-text" @click="cancelDrawing">取消 Esc</button>
+    </div>
+    <OutlineDock v-if="reading" :inert="!!tidyPreview" :layout="toolbar" :tools="ADD_TOOLS" :active="drawTool || (viewMulti?'multi':placementDraft?.kind||'select')" @band="composition.bandCommand"
       :zoom="zoom" :empty="scopeEmpty" :chapters="anchorMenuOptions" :volumes="volumeMenuOptions"
       @select="selectTool" @link="onModuleSelect" @zoom="zoom=$event" @fit="fitView"/>
     <template v-else-if="outlineWorkspace">
@@ -3460,7 +3601,7 @@ onBeforeUnmount(() => {
     <div v-if="outlineWorkspace&&(scopedRelations.external.in.size||scopedRelations.external.out.size)" class="draft-cross-lanes" aria-label="跨层故事关系">
       <template v-for="[direction,label] in [['in','前接'],['out','后续']]" :key="direction"><button v-for="id in [...scopedRelations.external[direction]]" :key="direction+id" type="button" @click="revealNode(id)"><small>{{label}}</small><span>{{nodeById(id)?labelOf(nodeById(id)):'外部情节'}}</span><Glyph name="chevron" :size="11"/></button></template>
     </div>
-    <div ref="canvasEl" :inert="!!tidyPreview" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="placement.onCanvasMouseDown" @mousedown="startCanvasGesture" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
+    <div ref="canvasEl" :inert="!!tidyPreview" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="capturePlacement" @mousedown="startCanvasGesture" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
       <div
         v-if="placementDraft"
         class="oc-placement-surface"
@@ -3473,6 +3614,7 @@ onBeforeUnmount(() => {
       >
         <span class="oc-placement-hint" role="status">点击画布放置 · Esc 取消</span>
       </div>
+      <div v-if="drawTool" class="or-draw-surface" @click.stop @dblclick.stop @contextmenu.stop.prevent="cancelDrawing"></div>
       <div v-if="!outlineWorkspace" class="oc-canvas-surface" :style="{ opacity: canvasOpacity / 100 }" aria-hidden="true"></div>
       <div v-else-if="dotsVisible" class="draft-canvas-dots" :style="dotGridStyle" aria-hidden="true"></div>
       <details v-if="embeddedText.length" class="or-legacy-text" @mousedown.stop @wheel.stop @dblclick.stop>
@@ -3480,6 +3622,18 @@ onBeforeUnmount(() => {
         <p v-for="(note,i) in embeddedText" :key="i">{{note.text}}</p>
       </details>
       <div class="om-inner" :style="innerStyle">
+        <OutlineBands v-if="features.bands" ref="bandRef" :board="board" :scope-id="scopeId" :cards="bandCards"
+          :nodes="live" :folded="foldedBands" :zoom="zoom" :point="canvasPt" :hidden-bands="areaProjection.hiddenBands"
+          :picked-ids="drawPick?.bandIds" :disabled="boardDisabled" @preview="composition.previewChange"
+          @commit="composition.commit" @cancel="boardPreview=null" @fold="composition.foldBand"
+          @reveal="revealNode" @area-action="composition.areaAction"/>
+        <OutlineAreas v-if="features.areas" ref="areaRef" :board="board" :scope-id="scopeId" :cards="boardCards"
+          :closed-ids="closedAreas" :projection="areaProjection" :picked-ids="drawPick?.areaIds"
+          :disabled="boardDisabled" :zoom="zoom" @preview="composition.previewChange"
+          @commit="composition.commit" @cancel="boardPreview=null" @toggle="composition.foldArea"
+          @locate="id=>composition.areaAction({action:'locate',id})"/>
+        <div v-if="drawBox" class="or-marquee or-draw-box" :class="{'is-area':drawPick?.kind==='area'}"
+          :style="{left:drawBox.x+'px',top:drawBox.y+'px',width:drawBox.w+'px',height:drawBox.h+'px'}"></div>
         <div v-if="marquee" class="or-marquee" :style="{left:marquee.x+'px',top:marquee.y+'px',width:marquee.w+'px',height:marquee.h+'px'}"></div>
         <OutlinePlacementGhost
           v-if="placementGhost"
@@ -3542,6 +3696,7 @@ onBeforeUnmount(() => {
           v-for="n in visNodes"
           :key="n.id"
           class="oc-node"
+          :data-enclosed="drawPick?.nodeIds.includes(n.id) || null"
           :data-mini-box="reading && isMiniBox(n) ? (isExpanded(n.id) ? 'open' : 'closed') : null"
           :data-node-id="n.id"
           :class="['oc-' + n.kind, 'sh-' + (n.shape || 'process'), { node:!!outlineWorkspace && !['container','textbox'].includes(n.kind), event:!!outlineWorkspace && n.kind==='event', note:!!outlineWorkspace && n.kind==='note', cite:!!outlineWorkspace && n.kind==='cite', anchor:!!outlineWorkspace && n.kind==='anchor', selected:!!outlineWorkspace && work.selOlnodeId===n.id, sel: work.selOlnodeId === n.id, flash: flashIds.has(n.id), pinned: n.pin, resizing: resizing === n.id, 'oc-small-card': n.kind !== 'container' && (rectOf(n)?.h ?? Infinity) < 92, 'resize-smooth': resizeSmooth && resizing === n.id, editing: editText && editText.id === n.id, 'drop-target': miniDrag && miniDrag.moved && miniDrag.targetId === n.id }]"
@@ -3572,9 +3727,7 @@ onBeforeUnmount(() => {
                 spellcheck="false"
                 @mousedown.stop
                 @dblclick.stop
-                @keydown.enter.prevent="focusInlineField(n.id, 'body')"
-                @keydown.ctrl.enter.prevent="commitInline"
-                @keydown.meta.enter.prevent="commitInline"
+                @keydown.enter="onContainerTitleEnter($event,n.id)"
                 @keydown.esc.stop.prevent="cancelInline"
               />
               <span v-else class="oc-ctitle" :title="n.title">{{ n.title || '容器' }}</span>
@@ -3801,6 +3954,7 @@ onBeforeUnmount(() => {
               v-for="(item, idx) in group.items"
               :key="'mini-' + item.node.id"
               class="oc-mini"
+              :data-enclosed="drawPick?.nodeIds.includes(item.node.id) || null"
               :class="[
                 'oc-mini-' + item.node.kind,
                 'sh-' + (item.node.shape || 'process'),
@@ -4289,8 +4443,11 @@ onBeforeUnmount(() => {
       <!-- 多选封装 -->
       <div v-if="viewMulti" class="oc-selection-bar">
         <span>已选择 <b>{{ multiCount }}</b> 个模块</span>
-        <span style="color: var(--text-dim)">选择当前层至少 2 个模块</span>
-        <button class="oc-quiet primary" type="button" :disabled="picked.size < 2" @click="openWrap">用容器封装</button>
+        <button v-if="features.containers" type="button" class="oc-quiet primary" :disabled="boardDisabled || (!drawPick && picked.size<2)" @click="composition.groupSelected()">
+          {{ drawPick?.kind==='area' ? '打包区域' : '成组' }} · Ctrl+G
+        </button>
+        <span v-else style="color: var(--text-dim)">选择当前层至少 2 个模块</span>
+        <button v-if="!drawPick" class="oc-quiet" type="button" :disabled="picked.size < 2" @click="openWrap">{{ reading?'封装并收起':'用容器封装' }}</button>
         <button class="oc-quiet" type="button" @click="toggleMulti">取消</button>
       </div>
 
@@ -4387,6 +4544,9 @@ onBeforeUnmount(() => {
         </div>
       </template>
       <div class="oc-ctx-actions oc-ctx-ops">
+        <button v-if="ctxNode && longEditor && !['anchor','volume'].includes(ctxNode.kind)" class="oc-ctx-item" @click="ctxAct('long')"><OIcon name="edit" :size="13" /> 宽幅编辑</button>
+        <button v-if="reading && ctxNode && (ctxNode.parentId||null)===scopeId && boardData.bands.value.length" class="oc-ctx-item" :disabled="boardDisabled" @click="ctxAct('assign')">调整分栏归属</button>
+        <button v-if="features.containers && ctxNode?.kind==='container' && (ctxNode.parentId||null)===scopeId" class="oc-ctx-item" :disabled="boardDisabled" @click="ctxAct('dissolve')">解散容器 · Ctrl+Shift+G</button>
         <button v-if="ctxNode" class="oc-ctx-item" title="打开右侧设置" @click="ctxAct('settings')"><OIcon name="gear" :size="13" /> 设置 / 详情</button>
         <button v-if="ctxNode && isTaggableKind(ctxNode)" class="oc-ctx-item" title="添加或管理自定义标签" @click="ctxAct('tags')"><OIcon name="tag" :size="13" /> 编辑标签</button>
         <button v-if="ctxNode && ctxNode.kind === 'event'" class="oc-ctx-item" :title="'形状：' + SHAPE_LABEL[ctxNode.shape || 'process'] + '（点击切换）'" @click="ctxAct('shape')"><OIcon name="shape" :size="13" /> {{ SHAPE_LABEL[ctxNode.shape || 'process'] }} ▸</button>

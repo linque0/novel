@@ -328,8 +328,6 @@ onBeforeUnmount(reset)
     }"
     @pointerdown.stop
     @mousedown.stop
-    @mouseup.stop
-    @mousemove.stop
     @click.stop
     @dblclick.stop
     @pointermove.stop="move"

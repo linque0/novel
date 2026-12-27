@@ -338,7 +338,7 @@ export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
   for (const n of layer) {
     const drag = opts.sizeOf?.(n)
     if (isContainer(n)) {
-      if (opts.reading && isMiniBox(n)) {
+      if (opts.reading && opts.containers !== false && isMiniBox(n)) {
         sizes.set(n.id, miniBoxSize(n, expanded.has(n.id), drag))
       } else if (drag) {
         sizes.set(n.id, {
@@ -364,7 +364,7 @@ export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
     /* 拖动中的临时坐标优先：容器本体与内部迷你卡必须使用同一实时位置。 */
     const raw = origin(n), d = offsets.get(n.id)
     const pos = d ? {x:raw.x+d.dx, y:raw.y+d.dy} : raw
-    if (opts.reading && isMiniBox(n)) {
+    if (opts.reading && opts.containers !== false && isMiniBox(n)) {
       const view = miniView(n.id, {...pos, ...card}, miniChildren(nodes, n, opts),
         opts.sizeOf?.(n) ? null : opts.miniViews?.[n.id])
       mini.views.set(n.id, view)

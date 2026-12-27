@@ -447,7 +447,7 @@ for (const file of ['components/OutlineCanvas.vue', 'components/skins/latent/out
     const { onKey } = isolate(file, ['onKey'], {
       document: { querySelector: noop }, settingsOpen: {}, scopeMenuOpen: {},
       arrangeId: {}, wrapOpen: {}, tidyPreview: {}, cancelGesture: noop,
-      outlineWorkspace: null, reading: {value:false},
+      outlineWorkspace: null, longEditor:null, drawTool:{}, reading: {value:false},
       work: { olnodeUndo: () => calls.push('undo'), olnodeRedo: () => calls.push('redo') },
       applyCanvasHistory: action => calls.push(action)
     })
@@ -472,7 +472,7 @@ test('幻流撤销先中止手势，再恢复历史。应用 AI 结果期间不�
   const calls = []
   const work = { aiApplying: true, olnodeUndo: () => calls.push('undo'), olnodeRedo: () => calls.push('redo') }
   const { applyCanvasHistory } = isolate('components/skins/latent/outline/OutlineCanvas.vue', ['applyCanvasHistory'], {
-    work, cancelGesture: () => calls.push('cancel'), placement: { cancel: noop },
+    work, composition:{clear:noop}, boardPreview:{}, cancelGesture: () => calls.push('cancel'), placement: { cancel: noop },
     closeFloaters: noop, picked: new Set(), drawerId: {}, selectedEdgeKey: {}, selectedJunctionKey: {}, flowMode: {}
   })
   applyCanvasHistory('undo')
@@ -488,8 +488,8 @@ test('幻流的封装弹窗和抽屉拦截画布删除与微移，缺坐标旧�
   const work={selOlnodeId:'old',olnodeRemove:id=>calls.push(id),olnodePushUndo:noop,
     olnodeSetCanvas:(...args)=>calls.push(args)}
   const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'], {
-    work, document:{querySelector:noop}, wrapOpen, tidyPreview:{}, scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:{activeDrawer},
-    reading:{value:true}, drawerId:{}, editTitle:{},editText:{},edgeEdit:{},tagPop:{},connecting:{},citePick:{},
+    work, longEditor:null, drawTool:{}, document:{querySelector:noop}, wrapOpen, tidyPreview:{}, scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:{activeDrawer},
+    reading:{value:true}, canMoveCard:()=>true, drawerId:{}, editTitle:{},editText:{},edgeEdit:{},tagPop:{},connecting:{},citePick:{},
     branchDropMenu:{},selectedEdge:{},selectedJunction:{}, visibleIdSet:{value:new Set(['old'])},
     nodeById:()=>({id:'old'}),rawPosition:()=>({x:135,y:211})
   })
@@ -508,7 +508,7 @@ test('幻流的封装弹窗和抽屉拦截画布删除与微移，缺坐标旧�
 test('焦点在画布设置对话框时，Esc 应先关闭设置', () => {
   const calls=[]
   const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'],{
-    tidyPreview:{},wrapOpen:{},outlineWorkspace:null,work:{},settingsOpen:{value:true},
+    longEditor:null,drawTool:{},tidyPreview:{},wrapOpen:{},outlineWorkspace:null,work:{},settingsOpen:{value:true},
     scopeMenuOpen:{},updateSettings:open=>calls.push(open)
   })
   onKey({key:'Escape',target:{closest:()=>true},preventDefault:noop})
@@ -547,7 +547,7 @@ test('整理取消后恢复原视野，确认后只压一次历史，换作品�
   const tidyPreview={value:null},tx={value:132},ty={value:212},zoom={value:1.24},scopeId={value:null}
   const {commitTidy,cancelTidy,tidySignature}=isolate('components/skins/latent/outline/OutlineCanvas.vue',
     ['commitTidy','cancelTidy','tidySignature'],{
-      tidyPreview,work,scopeId,visNodes:{value:[node]},tx,ty,zoom,
+      tidyPreview,work,scopeId,visNodes:{value:[node]},tx,ty,zoom,canMoveCard:()=>true,nodeById:()=>node,
       applyPositions:changes=>positions.push(...changes)
     })
   const preview=()=>({workId:'A',scope:null,tx:42,ty:43,zoom:.83,before:tidySignature(),positions:new Map([['e',{x:60,y:60}]])})
@@ -564,4 +564,25 @@ test('整理取消后恢复原视野，确认后只压一次历史，换作品�
   commitTidy()
   assert.equal(positions.length,1)
   assert.equal(tidyPreview.value,null)
+})
+
+test('成组和解散尊重输入法、长文编辑和只读保护',()=>{
+  const calls=[]
+  const longEditor={active:{}},boardDisabled={}
+  const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'],{
+    longEditor,boardDisabled,features:{value:{containers:true}},drawTool:{},work:{},document:{querySelector:noop},wrapOpen:{},tidyPreview:{},
+    scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:null,reading:{value:true},editText:{},editTitle:{},edgeEdit:{},
+    cancelGesture:null,connecting:{},composition:{groupSelected:()=>calls.push('group'),dissolve:()=>calls.push('release')}
+  })
+  const press=(o={})=>onKey({key:'g',target:{},ctrlKey:true,preventDefault:noop,...o})
+  press()
+  press({ctrlKey:false,metaKey:true,shiftKey:true,key:'G'})
+  press({isComposing:true})
+  press({target:{matches:()=>true}})
+  longEditor.active.value=true
+  press()
+  longEditor.active.value=false
+  boardDisabled.value=true
+  press()
+  assert.deepEqual(calls,['group','release'])
 })

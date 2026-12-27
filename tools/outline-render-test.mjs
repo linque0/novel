@@ -8,7 +8,7 @@ import { compileScript, parse } from '@vue/compiler-sfc'
 import { createSSRApp, h, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 
-async function renderShell(dev, { expanded = false, focused = false, stage, preview, legacy = false } = {}) {
+async function renderShell(dev, { expanded = false, focused = false, stage, preview, composition, legacy = false } = {}) {
   const dir = './src/components/skins/latent/outline'
   const result = await build({
     stdin: {
@@ -42,7 +42,7 @@ async function renderShell(dev, { expanded = false, focused = false, stage, prev
           }))
           ctx.onLoad({ filter: /\.vue$/ }, ({ path }) => {
             if (
-              !/\b(OutlineCanvas|OutlineDock|OutlineGlyph|OutlineCardText|OutlinePlacementGhost)\.vue$/.test(
+              !/\b(OutlineCanvas|OutlineAreas|OutlineBands|OutlineDock|OutlineGlyph|OutlineCardText|OutlinePlacementGhost)\.vue$/.test(
                 path
               )
             )
@@ -67,12 +67,22 @@ async function renderShell(dev, { expanded = false, focused = false, stage, prev
     { kind: 'event', id: 'start', title: '开场', parentId: 'box', canvasX: 0, canvasY: 0, rels: [] }
   ]
   if (legacy) cards[0].textboxes = [{text:'旧稿注释'}]
+  let olBoard=null
+  if (composition) {
+    cards.forEach(n=>n.workId='test')
+    cards[1].rels=[{id:'r',kind:'伏笔',toId:'outside',label:'真实去向',arrows:'->'}]
+    cards.push({workId:'test',id:'outside',kind:'event',canvasX:740,canvasY:30,title:'后续事件',rels:[]})
+    olBoard={workId:'test',version:1,revision:1,
+      bands:[{id:'row',scopeId:null,axis:'row',areaId:'a',rect:{x:-140,y:-90,w:570,h:300},title:'自定义故事线',style:{}}],
+      areas:[{id:'a',scopeId:null,title:'序章',parentAreaId:null}],
+      members:{box:{rowId:'row',areaId:'a',colId:null,manualAxes:[]}}}
+  }
   const before = structuredClone(cards)
   app.provide('work', {
     work: { id: 'test', title: '样书' },
     liveOlnodes: () => cards,
-    olnodes: cards,
-    canvasPrefs: { scopeId: legacy ? 'box' : null, expanded: expanded ? ['box'] : [], cameras: {} },
+    olnodes: cards, olBoard,
+    canvasPrefs: { closedAreas:composition==='closed'?['a']:[], foldedBands:composition==='pin'?['row']:[], scopeId: legacy ? 'box' : null, expanded: expanded ? ['box'] : [], cameras: {} },
     olUndo: [],
     olRedo: [],
     liveChapters: [],
@@ -97,8 +107,10 @@ async function renderShell(dev, { expanded = false, focused = false, stage, prev
 test('幻流开发界面显示单行工具、双视图入口和容器数量，保留原布局回退路径', async () => {
   const baseline = await renderShell(true)
   assert.ok(baseline.includes('oc-cprogress'))
-  const html = await renderShell(true, { stage: 'reading' })
-  for (const label of ['故事结构', '撤销', '重做', '专注模式', '多选', '适应当前层', '1 个事件'])
+  const first = await renderShell(true, { stage: 'reading' })
+  assert.ok(first.includes('oc-dock-zoom') && !first.includes('新建或管理分栏'))
+  const html = await renderShell(true, { stage: 'areas' })
+  for (const label of ['故事结构', '撤销', '重做', '专注模式', '多选', '适应当前层', '1 个事件', '分栏'])
     assert.ok(html.includes(label), label)
   assert.ok(!html.includes('oc-cprogress') && !html.includes('新建事件') && !html.includes('分栏管理'))
   const opened = await renderShell(true, { stage: 'reading', expanded: true, focused: true })
@@ -112,4 +124,17 @@ test('工作区手动开关优先于开发默认值，旧文本框在原层仍�
   assert.ok(html.includes('旧稿注释') && html.includes('oc-dock-zoom'))
   const closed = await renderShell(true, { preview:false, stage:'reading' })
   assert.ok(closed.includes('oc-cprogress') && !closed.includes('oc-dock-zoom'))
+})
+
+test('同一场景渲染分栏、折叠交点和区域卡，三种状态均能看到真实连线', async () => {
+  for (const composition of ['open','pin','closed']) {
+    const html=await renderShell(true,{preview:true,composition})
+    assert.ok(html.includes('data-area-id="a"'),composition)
+    assert.equal(html.includes('data-bound="a"'),composition!=='closed')
+    assert.equal(html.includes('data-band-id="row"'),composition!=='closed')
+    assert.equal(html.includes('class="ob-pin'),composition==='pin')
+    assert.ok(html.includes('后续事件'))
+    assert.ok(html.includes('真实去向'),composition)
+    assert.ok(html.includes('oc-edge-hit'),composition)
+  }
 })

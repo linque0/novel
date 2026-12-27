@@ -1,0 +1,237 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { computed, nextTick, reactive, ref, shallowRef } from 'vue'
+import { planBoardChange } from '../src/services/outline-board.js'
+import { planDissolve } from '../src/services/outline-grouping.js'
+import {
+  useBoardData,
+  useBoardRows,
+  useOutlineBoard
+} from '../src/components/skins/latent/outline/useOutlineBoard.js'
+import { addBand, previewBandTransform } from '../src/components/skins/latent/outline/outline-bands.js'
+import { buildLayerLayout, projectRelations } from '../src/components/skins/latent/outline/outline-scope.js'
+import { flattenRelations } from '../src/components/skins/latent/outline/canvas-relations.js'
+
+const copy = (v) => JSON.parse(JSON.stringify(v))
+function scene(t, features = { containers: true, bands: true, areas: true }) {
+  const calls = []
+  const previous = globalThis.window
+  globalThis.window = { $msg: { success: () => {}, warning: (m) => calls.push(m) } }
+  t.after(() => {
+    if (previous) globalThis.window = previous
+    else delete globalThis.window
+  })
+  const story = ['启程', '伏击', '回乡'].map((title, i) => ({
+    id: 'n' + i,
+    workId: 'w',
+    kind: 'event',
+    title,
+    parentId: null,
+    canvasX: 150 + i * 260,
+    canvasY: 100,
+    sortOrder: i,
+    text: '正文',
+    html: '<b>正文</b>',
+    chapter: '序',
+    rels: i === 2 ? [] : [{ id: 'r' + i, kind: '伏笔', toId: 'n' + (i + 1) }]
+  }))
+  const work = reactive({
+    work: { id: 'w' },
+    nodes: copy(story),
+    canvasPrefs: {},
+    olBoard: null,
+    liveOlnodes() {
+      return this.nodes.filter((n) => !n.deletedAt)
+    },
+    saveCanvasPrefs() {},
+    olnodeApplyBoard(board, nodePatch, opts) {
+      const plan = planBoardChange(
+        { board: this.olBoard, workId: 'w', nodes: this.nodes },
+        { board, nodePatch }
+      )
+      if (!plan) return false
+      const next = new Map(this.nodes.map((n) => [n.id, n]))
+      for (const n of plan.nodePatch) next.set(n.id, n)
+      this.nodes = [...next.values()]
+      this.olBoard = plan.board
+      calls.push(opts?.recordUndo === false ? 'merge' : 'write')
+      return true
+    },
+    olnodeDissolvePlan: () => ({ keepNote: false }),
+    olnodeDissolve(id) {
+      const plan = planDissolve(this.nodes, id, {
+        board: this.olBoard,
+        workId: 'w',
+        keepNote: false,
+        now: Date.now()
+      })
+      return this.olnodeApplyBoard(plan.board, plan.nodePatch)
+    }
+  })
+  const preview = shallowRef(null),
+    scopeId = ref(null),
+    activeMiniId = ref(null),
+    reading = ref(true)
+  const live = useBoardRows(work, preview)
+  const expanded = reactive(new Set())
+  const layout = computed(() =>
+    buildLayerLayout(live.value, scopeId.value, expanded, { reading: true, miniViews: {} })
+  )
+  function rectOf(n) {
+    return { x: n.canvasX, y: n.canvasY, w: n.w || 180, h: n.h || 110 }
+  }
+  const data = useBoardData(work, reading, scopeId, layout, live, rectOf, preview)
+  let gesture,
+    serial = 0
+  const picked = reactive(new Set()),
+    viewMulti = ref(false)
+  const c = useOutlineBoard({
+    features: ref(features),
+    work,
+    reading,
+    scopeId,
+    activeMiniId,
+    preview,
+    live,
+    data,
+    picked,
+    viewMulti,
+    canvasPt: (p) => p,
+    pointerGesture: (e, update, end, cancel) => {
+      gesture = { update, end, cancel }
+    },
+    isBusy: () => false,
+    resetSelection() {
+      picked.clear()
+      viewMulti.value = false
+    },
+    setExpanded: (id) => expanded.add(id),
+    miniViewport: () => ({ x: 120, y: 60, w: 500, h: 200 }),
+    miniLocalPoint: (id, p) => ({ x: p.x - 120, y: p.y - 60 }),
+    fitMini() {},
+    name: (n) => calls.push('name ' + n.id),
+    uid: () => 'box' + ++serial
+  })
+  const snapshot = () => ({ board: data.board.value, cards: data.cards.value, scopeId: null })
+  c.bandRef.value = {
+    create(axis, rect) {
+      c.commit({ board: addBand(snapshot(), axis, rect, axis) })
+    }
+  }
+  function drag(mode, x, y, x2, y2) {
+    c.begin(mode)
+    assert.equal(c.drawDown({ button: 0, x, y, preventDefault() {}, stopPropagation() {} }), true)
+    gesture.update({ x: x2, y: y2 })
+    return gesture
+  }
+  return {
+    story,
+    work,
+    data,
+    c,
+    live,
+    preview,
+    calls,
+    drag,
+    scopeId,
+    snapshot,
+    activeMiniId,
+    picked,
+    viewMulti
+  }
+}
+
+test('反向画框保留尺寸与内部相对位置，解散后正文、关联和坐标不变', async (t) => {
+  const { work, c, drag, calls, story } = scene(t)
+  const g = drag('container', 620, 272, 120, 50)
+  assert.deepEqual(c.pick.value.nodeIds, ['n0', 'n1'])
+  assert.deepEqual(calls, [])
+  g.end({}, true)
+  await nextTick()
+  assert.deepEqual(calls, ['write', 'name box1'])
+  const box = work.nodes.at(-1)
+  assert.deepEqual([box.canvasX, box.canvasY, box.w, box.h], [120, 50, 500, 222])
+  assert.equal(work.nodes[0].canvasX, 30)
+  c.dissolve()
+  for (const [i, node] of work.liveOlnodes().entries()) {
+    for (const k of ['id', 'canvasX', 'canvasY', 'html', 'chapter', 'rels', 'parentId'])
+      assert.deepEqual(node[k], story[i][k])
+  }
+})
+
+test('横纵栏预览不改原稿，交点与区域只投影真实伏笔，定位子项同时揭开两层', async (t) => {
+  const { work, c, drag, calls, story, snapshot, data, live } = scene(t)
+  drag('row', 0, 60, 630, 260).end({}, true)
+  drag('col', 120, 0, 361, 300).end({}, true)
+  assert.equal(data.board.value.members.n0.colId, 'col')
+  const delta = previewBandTransform(snapshot(), { bandId: 'row', dx: 24, dy: -13 })
+  c.previewChange(delta)
+  assert.equal(data.cards.value[0].x, 174)
+  assert.equal(work.nodes[0].canvasX, 150)
+  assert.ok(c.commit(delta))
+  c.foldBand('row')
+  c.foldBand('col')
+  assert.equal(data.scene.value.hidden.size, 2)
+  const g = drag('container', -20, -30, 663, 334)
+  assert.equal(c.pick.value.kind, 'area')
+  assert.equal(c.pick.value.bandIds.length, 2)
+  g.end({}, true)
+  await nextTick()
+  assert.deepEqual(calls, ['write', 'write', 'write', 'write'])
+  c.foldArea(work.olBoard.areas[0].id)
+  const s = data.scene.value
+  assert.equal(s.proxies.size, 1)
+  const lines = projectRelations(flattenRelations(live.value), s.nodes, null, s)
+  assert.equal(lines.groups.length, 1)
+  assert.equal(lines.groups[0].to, 'n2')
+  c.reveal('n0')
+  assert.equal(data.scene.value.hidden.size, 0)
+  assert.deepEqual(
+    work.nodes.map((n) => n.rels),
+    story.map((n) => n.rels)
+  )
+  assert.equal(work.nodes[0].canvasX, 174)
+  assert.equal(work.nodes[2].canvasX, 670)
+})
+
+test('小画布内起笔限定边界，外层取消、换层及保存期间的旧预览均不可提交', async (t) => {
+  const { work, c, drag, activeMiniId, calls, scopeId } = scene(t)
+  drag('container', 80, 40, 601, 300).cancel()
+  assert.equal(c.box.value, null)
+  drag('container', 80, 40, 601, 300).end({}, true)
+  await nextTick()
+  activeMiniId.value = 'box1'
+  const g = drag('container', 130, 70, 1200, 540)
+  assert.equal(c.pick.value.scopeId, 'box1')
+  assert.deepEqual(c.pick.value.rect, { x: 10, y: 10, w: 490, h: 190 })
+  g.end({}, true)
+  assert.equal(work.nodes.at(-1).parentId, 'box1')
+  await nextTick()
+  const old = drag('row', 0, 0, 600, 130)
+  scopeId.value = 'box1'
+  old.end({}, true)
+  assert.equal(c.tool.value, '')
+  assert.deepEqual(calls, ['write', 'name box1', 'write', 'name box2'])
+})
+test('只开放普通容器时，分栏工具和布局写入同时关闭', (t) => {
+  const { c, calls, snapshot } = scene(t, { containers: true, bands: false, areas: false })
+  c.begin('row')
+  assert.equal(c.tool.value, '')
+  const board = addBand(snapshot(), 'row', { x: 0, y: 0, w: 400, h: 230 }, 'r')
+  assert.equal(c.commit({ board }), false)
+  assert.ok(!calls.includes('write'))
+})
+test('把外层卡片拖进已缩放的容器，以内部坐标落位并保留原分栏', (t) => {
+  const { work, c, drag } = scene(t)
+  drag('row', 0, 0, 1010, 300).end({}, true)
+  drag('container', 100, 40, 590, 300).end({}, true)
+  const box = work.nodes.at(-1)
+  const card = work.nodes.find((n) => n.id === 'n2')
+  c.dropInside(card, box, { x: 150, y: 80, w: 180, h: 110 })
+  const moved = work.nodes.find((n) => n.id === 'n2')
+  assert.equal(moved.parentId, box.id)
+  assert.equal(moved.canvasX, 30)
+  assert.equal(moved.canvasY, 20)
+  assert.equal(work.olBoard.members.n2.saved.rowId, 'row')
+  assert.ok(!work.olBoard.members.n2.rowId)
+})

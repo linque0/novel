@@ -397,3 +397,57 @@
 #app .or-legacy-text summary {
   cursor: pointer;
 }
+#app .oc-reading .or-draw-surface {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  cursor: crosshair;
+  pointer-events: auto;
+  touch-action: none;
+}
+#app .oc-reading .or-draw-hint {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  margin-inline: auto;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#app .oc-reading .or-draw-hint span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#app .oc-reading .or-floating-hint {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 46;
+  padding: 4px 6px 4px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--or-edge);
+  color: var(--or-ink);
+  background: var(--or-surface);
+  max-width: calc(100% - 112px);
+}
+#app .oc-reading .or-draw-box {
+  border-style: dashed;
+  z-index: 29;
+}
+#app .oc-reading .or-draw-box.is-area {
+  border-style: solid;
+  box-shadow: 0 0 0 4px #ffd49626;
+}
+#app .oc-reading [data-enclosed] {
+  outline: 2px solid #ffdfac;
+  outline-offset: 3px;
+}
+#app .oc-reading .oc-selection-bar {
+  max-width: calc(100% - 16px);
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}

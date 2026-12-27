@@ -13,8 +13,8 @@ import { OUTLINE_LAYOUT_KEY, normalizeOutlineWidth, outlineLayout } from './outl
 const ui=useUiStore(),work=useWorkStore()
 const root=ref(null),detailTarget=ref(null),width=ref(0),activeDrawer=ref(null),actions=shallowRef(null)
 // 仅当前窗口的开发预览开关，刷新后回到配置的阶段。
-const preview=ref(capabilities.reading)
-const reading=computed(()=>preview.value && work.outlineView==='canvas')
+const preview=ref(undefined)
+const reading=computed(()=>(preview.value ?? capabilities.reading) && work.outlineView==='canvas')
 const focused=ref(false)
 const liveNodes=computed(()=>work.liveOlnodes())
 const hasDetails=computed(()=>work.outlineView==='canvas'&&liveNodes.value.length>0)
