@@ -118,8 +118,8 @@ function scene(t, features = { containers: true, bands: true, areas: true }) {
       c.commit({ board: addBand(snapshot(), axis, rect, axis) })
     }
   }
-  function drag(mode, x, y, x2, y2) {
-    c.begin(mode)
+  function drag(mode, x, y, x2, y2, source) {
+    c.begin(mode, source)
     assert.equal(c.drawDown({ button: 0, x, y, preventDefault() {}, stopPropagation() {} }), true)
     gesture.update({ x: x2, y: y2 })
     return gesture
@@ -234,4 +234,19 @@ test('把外层卡片拖进已缩放的容器，以内部坐标落位并保留�
   assert.equal(moved.canvasY, 20)
   assert.equal(work.olBoard.members.n2.saved.rowId, 'row')
   assert.ok(!work.olBoard.members.n2.rowId)
+})
+
+test('新建容器并连接先画框，取消不留空节点或分叉，创建后与真实关系共用一次提交', async (t) => {
+  const { work, drag, calls } = scene(t)
+  const source = { ownerId: 'n0', relId: 'r0', t: 0.4 }
+  drag('container', 100, 370, 440, 602, source).cancel()
+  assert.equal(work.nodes.length, 3)
+  assert.equal(work.nodes[0].rels[0].junctions, undefined)
+  drag('container', 100, 370, 440, 602, source).end({}, true)
+  await nextTick()
+  assert.deepEqual(calls, ['write', 'name box1'])
+  const rel = work.nodes[0].rels[0]
+  assert.equal(rel._out[0].toId, 'box1')
+  assert.equal(rel._out[0].fromJunction.junctionId, rel.junctions[0].id)
+  assert.deepEqual([work.nodes[3].w, work.nodes[3].h], [340, 232])
 })

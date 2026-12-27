@@ -1,5 +1,6 @@
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { emptyBoard } from '../../../../services/outline-board.js'
+import { relationTransaction } from '../../../outline/canvas-relations.js'
 import { planGroup } from '../../../../services/outline-grouping.js'
 import { pickContainer } from './outline-selection.js'
 import { hitBands, projectFoldedCells, ROW_FOLD, COL_FOLD } from './outline-bands.js'
@@ -96,6 +97,7 @@ export function useOutlineBoard(ctx) {
   const { features } = ctx
   const areaRef = ref(null),
     bandRef = ref(null)
+  const source = shallowRef(null)
   const tool = ref(''),
     box = shallowRef(null),
     draft = shallowRef(null),
@@ -117,6 +119,7 @@ export function useOutlineBoard(ctx) {
     if (!tool.value) return ''
     const band = tool.value !== 'container'
     const name = band ? (tool.value === 'row' ? '横栏' : '纵栏') : '容器'
+    if (source.value && !box.value) return '拖出容器，松手后连接原来的分支'
     if (!box.value) return band ? '拖出' + name + '范围' : '拖出容器 · 框住卡片收纳，连同栏头一起框可打包'
     const p = draft.value
     const rect = p?.rect || box.value
@@ -169,17 +172,19 @@ export function useOutlineBoard(ctx) {
     })
   }
   function clear() {
+    source.value = null
     tool.value = ''
     box.value = null
     draft.value = null
     multiPick.value = null
   }
-  function begin(kind) {
+  function begin(kind, from = null) {
     const cancel = tool.value === kind
     clear()
     if (cancel || (kind !== 'container' && !features.value.bands)) return
     if (disabled.value) return warn('当前大纲布局不可编辑')
     ctx.resetSelection()
+    source.value = from
     tool.value = kind
     if (kind !== 'container') activeMiniId.value = null
   }
@@ -271,6 +276,7 @@ export function useOutlineBoard(ctx) {
   function group(selection, options = {}) {
     if (disabled.value || !selection) return
     if (selection.kind === 'area') {
+      if (source.value) return warn('分支只能连到故事节点，请避开栏头重新画框')
       if (!features.value.areas) return warn('当前预览阶段未启用区域打包')
       const prev = current.value
       const next = packArea(prev, { ...selection, cards: cards.value, projection: areas.value }, '新区域')
@@ -291,6 +297,20 @@ export function useOutlineBoard(ctx) {
     if (!result) return warn('无法收纳这些模块，请检查选区与所属层级')
     const { container, expanded } = result
     if (!selection.nodeIds.length && !container.parentId) result.board = membership(container, selection.rect)
+    if (source.value) {
+      // 在副本上同时准备宿主连接点和分支。取消绘制、无效端点或跨窗冲突均不留半条线。
+      const linked = relationTransaction(
+        [...live.value, container],
+        { type: 'connect', source: source.value, target: { nodeId: container.id } },
+        { uid: ctx.uid }
+      )
+      if (!linked.ok) return warn(linked.error)
+      const id = source.value.nodeId || source.value.ownerId
+      const row = linked.nodes.find((n) => n.id === id)
+      const patch = result.nodePatch.find((n) => n.id === id)
+      if (patch) patch.rels = row.rels
+      else result.nodePatch.push({ id, rels: row.rels })
+    }
     if (!commit(result)) return
     clear()
     ctx.resetSelection()

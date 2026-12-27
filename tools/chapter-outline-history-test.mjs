@@ -472,7 +472,7 @@ test('幻流撤销先中止手势，再恢复历史。应用 AI 结果期间不�
   const calls = []
   const work = { aiApplying: true, olnodeUndo: () => calls.push('undo'), olnodeRedo: () => calls.push('redo') }
   const { applyCanvasHistory } = isolate('components/skins/latent/outline/OutlineCanvas.vue', ['applyCanvasHistory'], {
-    work, composition:{clear:noop}, boardPreview:{}, cancelGesture: () => calls.push('cancel'), placement: { cancel: noop },
+    work, historyDisabled:{}, composition:{clear:noop}, boardPreview:{}, cancelGesture: () => calls.push('cancel'), placement: { cancel: noop },
     closeFloaters: noop, picked: new Set(), drawerId: {}, selectedEdgeKey: {}, selectedJunctionKey: {}, flowMode: {}
   })
   applyCanvasHistory('undo')

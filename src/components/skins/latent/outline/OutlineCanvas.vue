@@ -91,7 +91,7 @@ const focused = computed(() => reading.value && outlineWorkspace.focused.value)
 const toolbarRoot = ref(null)
 const toolSize = reactive({width: 800, height: 680})
 const toolbar = computed(() => outlineToolbarLayout({...toolSize, focus: focused.value, capabilities:features.value}))
-const historyDisabled = computed(() => !work.work || work.aiApplying || !!outlineWorkspace?.activeDrawer.value ||
+const historyDisabled = computed(() => !work.work || work.aiApplying || work.olBoardReadOnly || ui.readMode || ui.autosave?.restoring || !!longEditor?.active.value || !!outlineWorkspace?.activeDrawer.value ||
   !!editText.value || wrapOpen.value || !!connecting.value || !!edgeEdit.value)
 const focusButton = ref(null)
 const exitButton = ref(null)
@@ -2050,7 +2050,7 @@ function createAt(kind) {
   addNodeAt(kind, { x: st.px, y: st.py }, kind === 'note' ? { title: '新便签' } : {})
 }
 function applyCanvasHistory(direction) {
-  if (work.aiApplying) return
+  if (work.aiApplying || historyDisabled.value) return
   placement.cancel()
   cancelGesture?.()
   composition.clear()
@@ -2148,10 +2148,11 @@ function onKey(e) {
     return
   }
   if (e.key === 'Delete' || e.key === 'Backspace') {
-    if (editTitle.value || editText.value || edgeEdit.value || tagPop.value || connecting.value || citePick.value || branchDropMenu.value) return
+    if (inlineBlocked() || editTitle.value || editText.value || edgeEdit.value || tagPop.value || connecting.value || citePick.value || branchDropMenu.value) return
     if (selectedJunction.value) { e.preventDefault(); removeSelectedJunction(); return }
     if (selectedEdge.value) {e.preventDefault();deleteSelectedEdge();return}
     if (work.selOlnodeId && visibleIdSet.value.has(work.selOlnodeId)) {
+      if (!canMoveCard(nodeById(work.selOlnodeId))) return
       e.preventDefault()
       work.olnodeRemove(work.selOlnodeId)
       work.selOlnodeId = null
@@ -2734,6 +2735,7 @@ function createBranchDropNode(kind) {
   const st = branchDropMenu.value
   branchDropMenu.value = null
   if (!st) return
+  if (kind==='container' && features.value.containers) return composition.begin(kind,st.source)
   const fields = kind === 'note' ? { title: '新便签' } : {}
   const row = addNodeAt(kind, { x: st.px, y: st.py }, fields)
   if (!row) return
