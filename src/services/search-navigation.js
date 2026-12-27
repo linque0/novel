@@ -9,7 +9,8 @@ export function unavailableReason(target, panel, locked) {
   if (target.readOnly) return '旧版大纲仅供查阅。'
   const type = target.kind === 'chapter' ? 'chapter' : target.type
   if (panel && panel !== type) return '此独立窗口仅可旁查该资料，请回主窗口编辑。'
-  if (locked?.(type, selectionFields[target.kind] ? target.id : '')) return '目标正在其他窗口编辑，请到该窗口继续。'
+  if (locked?.(type, selectionFields[target.kind] ? target.id : '') ||
+      (target.kind === 'olnode' && locked?.(type, target.id))) return '目标正在其他窗口编辑，请到该窗口继续。'
   return ''
 }
 
@@ -67,9 +68,13 @@ export async function openReference(work, ui, target, {
       current = refresh()
     }
     const pendingChapter = source === 'chapters' && autosave.hasPending('chapters', chapter)
-    if (ui.autosave.saving || pendingChapter || source === 'characters' || source === 'snippets') {
+    const outlineId = source === 'chapters' ? work.olnodeByRef?.(chapter)?.id : work.selOlnodeId
+    const pendingOutline = (source === 'outline' || source === 'chapters') &&
+      ((source === 'outline' && ui.autosave.error) || (outlineId && autosave.hasPending('olnodes', outlineId)))
+    if (ui.autosave.saving || pendingChapter || pendingOutline || source === 'characters' || source === 'snippets') {
       const saved = await autosave.flushStrict()
       if (!active() || work.selChapterId !== chapter) return false
+      if (source === 'outline' && work.selOlnodeId !== outlineId) return false
       if (!autosave.isCurrent(saved)) return reject('有新的修改，请重新切换。')
       current = refresh()
     }

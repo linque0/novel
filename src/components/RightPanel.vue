@@ -6,6 +6,8 @@ import { NButton, NTag, NPopconfirm } from 'naive-ui'
 import OIcon from './OIcon.vue'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
+import { useOutlineEditor } from './skins/latent/outline/useOutlineEditor'
+import OutlineLongEditor from './skins/latent/outline/OutlineLongEditor.vue'
 import { pickFiles, arrayBufferToBlob, imageMime, IMAGE_EXTS } from '../services/fileio'
 import { stripTags } from '../services/wordcount'
 import { primaryRole } from '../services/character-tags'
@@ -83,21 +85,20 @@ function pruneOrphans() {
 }
 const fmtTime = (t) => new Date(t || Date.now()).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
-const outline = computed(() => (ch.value ? work.olnodeByRef(ch.value.id) : null))
-function onSpeedNote(e) {
-  if (!ch.value) return
-  // 8.8.2-G1 懒挂载：首次输入才创建章节锚点节点
-  const n = work.ensureChapterAnchor(ch.value.id)
-  if (!n) return
-  work.olnodeSetRich(n.id, e.target.value, null)
-}
-
-const gotoOutlineEditor = () => {
-  if (!outline.value) return
-  work.tab = 'outline'
-  work.outlineView = 'text'
-  work.selOlnodeId = outline.value.id
-}
+const editor = useOutlineEditor()
+const longEditor = ref(null)
+const outline = computed(() => {
+  const n = ch.value && work.olnodeByRef(ch.value.id)
+  return n && editor.find(n.id) === n ? n : null
+})
+const outlineBlocked = computed(() => editor.reason(outline.value))
+// 捕获本次渲染对应的章节和节点。首次输入之后仍复用同一个 textarea，避免中断组字。
+const onSpeedNote = computed(() => {
+  const chapter = ch.value, node = outline.value
+  return event => {
+    if (!editor.quick(chapter, node, event.target.value)) event.target.value = node?.text || ''
+  }
+})
 
 const presentChars = computed(() => {
   if (!ch.value) return []
@@ -227,15 +228,23 @@ watch(
     <div class="rp-section">
       <div class="rp-title">
         本章大纲
-        <NButton v-if="outline" size="tiny" @click="gotoOutlineEditor">去编辑</NButton>
+        <NButton v-if="outline" size="tiny" @click="longEditor?.open(outline.id)">{{ outlineBlocked ? '查看长文' : '编辑长文' }}</NButton>
       </div>
       <textarea
+        :key="ch.workId + ':' + ch.id"
         class="rp-textarea"
         style="min-height: 80px"
+        :readonly="!!outlineBlocked || outline?.html != null"
+        aria-label="本章大纲速记"
         :value="outline?.text || ''"
         placeholder="本章要点速记（输入即挂到大纲画布）"
-        @input="onSpeedNote"
+        :onInput="onSpeedNote"
       ></textarea>
+      <p v-if="outlineBlocked || outline?.html != null" role="status" style="font-size: 12px; color: var(--text-dim)">
+        {{ outlineBlocked || '含富文本，请在「编辑长文」中修改以保留格式。' }}
+      </p>
+      <p v-if="ui.autosave.error" role="alert">{{ ui.autosave.error }}</p>
+      <OutlineLongEditor ref="longEditor" origin="正文" />
     </div>
 
     <div class="rp-section">
