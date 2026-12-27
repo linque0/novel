@@ -43,3 +43,8 @@ tools/_book-*
 
 # 大体积设计母版与验收录屏归档：本地保留可查，不入库（需要历史版本见 tag pre-cleanup-20261112）
 docs/archive/
+
+# Dev 一键启动器编译产物与运行日志（源码与脚本入库，exe 本机生成）
+dev-launcher/*.exe
+dev-launcher/*.pdb
+dev-launcher/*.log

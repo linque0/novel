@@ -7,6 +7,7 @@
   "main": "electron/main.js",
   "scripts": {
     "dev": "concurrently -k -s first \"vite --host 127.0.0.1 --port 5173 --strictPort\" \"wait-on tcp:127.0.0.1:5173 && cross-env NOVEL_STUDIO_DEV=1 electron . --profile=dev --remote-debugging-port=9222\"",
+    "dev:launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File dev-launcher/setup.ps1",
     "build": "vite build",
     "build:web-demo": "cross-env VITE_WEB_DEMO=true vite build",
     "build:plugin": "vite build --config vite.config.plugin.mjs",
@@ -114,6 +115,7 @@
     }
   },
   "dependencies": {
+    "@dagrejs/dagre": "^3.1.5",
     "@tiptap/extension-color": "^2.27.2",
     "@tiptap/extension-highlight": "^2.27.2",
     "@tiptap/extension-link": "^2.27.2",
