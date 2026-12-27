@@ -8,7 +8,8 @@ import {putRow} from '../db/repo'
 import {SOURCE_TABLES} from './project/normalize.js'
 import {autosave} from './autosave'
 import {countWords} from './wordcount.js'
-import {createSnippetHistory,fingerprint,matchesSnippetContent,snippetContentFingerprint} from './snippet-history.js'
+import {createSnippetHistory,fingerprint,matchesSnippetContent,matchesSnippetDraft,snippetDraftBase} from './snippet-history.js'
+import {editorDrafts,publishAssets} from './editor-drafts.js'
 import {joinContent,splitNote,normalizeTags,normalizeLinks,normalizeImages,normalizeWebLinks,pickSnipCardColor,SNIP_CARD_COLORS,tagsAfterGroupMove} from '../components/skins/latent/snippets/snippet-model.js'
 
 const clone=value=>JSON.parse(JSON.stringify(value)),kindTable={chapter:'chapters',mubu:'mubu',character:'characters',snippet:'snippets'}
@@ -24,9 +25,9 @@ function hasReference(row,table,target){
  return !!kind&&[kind+':'+id,kind+'%3A'+encodeURIComponent(id)].some(token=>text.includes('data-dl-target="'+token+'"')||text.includes("data-dl-target='"+token+"'")||text.includes('[['+token+']]'))
 }
 /** All rows and source notifications commit together; expected data excludes save timestamps only. */
-async function applyChanges(workId,changes,{created=[]}={}){
+async function applyChanges(repo,workId,changes,{created=[],context}={}){
  const tables=[...new Set([...SOURCE_TABLES,'appconfig','wordlog'])]
- await db.transaction('rw',tables.map(t=>db.table(t)),async()=>{
+ return db.transaction('rw',tables.map(t=>db.table(t)),async()=>{
   const w=await db.works.get(workId);if(!w||w.deletedAt)throw conflict('作品已不可用。')
   const projected=new Map()
   for(const c of changes){
@@ -53,10 +54,13 @@ async function applyChanges(workId,changes,{created=[]}={}){
     }
    }
   }
+  const submitted=context?.submitted&&changes.find(c=>c.table==='snippets')
+  const assets=submitted?await repo.finishSnippet(workId,submitted.after,context):[]
   for(const c of changes){
    if(c.scope==='order'){const current=await db.appconfig.get(c.id);await db.appconfig.put({key:c.id,value:{...(current?.value||{}),order:c.after.order}})}
    else await putRow(c.table,clone(c.after),{recordWordDelta:c.table==='chapters',inTransaction:true})
   }
+  return assets
  })
 }
 const instances=new WeakMap()
@@ -64,9 +68,10 @@ export function snippetCommandsFor(work,ui){
  if(instances.has(work))return instances.get(work)
  const listeners=new Set(),update=()=>listeners.forEach(fn=>fn())
  const history=createSnippetHistory({
-  before:async()=>{await autosave.flushAll();if(ui.autosave.error||ui.autosave.pending)throw Error('已有修改尚未保存，请先重试保存。');if(!await ui.flushSnipPersistence())throw Error('草稿或界面状态尚未保存，请先重试。')},
-  apply:applyChanges,changed:update,
-  committed:async(workId,pending)=>{
+  before:()=>autosave.flushStrict(),
+  apply:(...args)=>applyChanges(editorDrafts(ui).repo,...args),changed:update,
+  committed:async(workId,pending,assets)=>{
+   publishAssets(work,assets)
    for(const c of pending.changes){
     if(c.scope==='order'){ui.saveSnipState({order:c.after.order,sort:pending.phase==='undo'?pending.entry.context?.beforeSort||'manual':pending.entry.context?.afterSort||'manual'},workId);continue}
     if(work.work?.id!==workId)continue
@@ -78,12 +83,13 @@ export function snippetCommandsFor(work,ui){
    if(pending.phase==='execute'){
     const ctx=pending.entry.context||{}
     const session=ui.getSnipSession(workId)
-    if(ctx.clearDraftId){
-     const current=session.drafts.edit[ctx.clearDraftId],source=pending.changes.find(c=>c.table==='snippets'&&c.id===ctx.clearDraftId)?.after
-     if(!current||current.title===ctx.submitted?.title&&current.body===ctx.submitted?.body)ui.setSnipDraft(ctx.clearDraftId,null,workId)
-     else if(source)ui.setSnipDraft(ctx.clearDraftId,{...current,base:snippetContentFingerprint(source)},workId)
-    }
-    if(ctx.clearQuick&&session.drafts.quick===ctx.quickContent)ui.saveSnipDrafts({quick:''},workId)
+    if(ctx.submitted){
+     const accepted=ui.confirmSnipDraft(workId,ctx.clearDraftId,ctx.submitted,ctx.quickContent)
+     if(!accepted&&ctx.clearDraftId){
+      const current=session.drafts.edit[ctx.clearDraftId],source=pending.changes.find(c=>c.table==='snippets'&&c.id===ctx.clearDraftId)?.after
+      if(current&&source)ui.setSnipDraft(ctx.clearDraftId,{...current,base:snippetDraftBase(source)},workId)
+     }
+    }else if(ctx.clearQuick&&session.drafts.quick===ctx.quickContent)ui.saveSnipDrafts({quick:''},workId)
    }
    update()
   }
@@ -108,11 +114,12 @@ export function snippetCommandsFor(work,ui){
     ...(webLinks.length?{webLinks}:{}),
     createdAt:t,updatedAt:t,deletedAt:null
    }
-   return {changes:[change('snippets',null,row)],createdIds:[row.id],result:{id:row.id},context:{clearQuick:true,quickContent}}
+   return {changes:[change('snippets',null,row)],createdIds:[row.id],result:{id:row.id},context:{clearQuick:true,quickContent,submitted:extras.submitted}}
   })},
-  patch(id,patch,{expected,expectedContent,clearDraft=false,submitted}={}){return run(async workId=>{
+  patch(id,patch,{expected,expectedContent,expectedDraft,clearDraft=false,submitted}={}){return run(async workId=>{
    const before=await readNote(id,workId)
-   if((expected&&fingerprint(before)!==expected)||(expectedContent&&!matchesSnippetContent(before,expectedContent)))throw conflict('原片段已变化，草稿已保留，请核对后重新保存。')
+   if((expected&&fingerprint(before)!==expected)||(expectedContent&&!matchesSnippetContent(before,expectedContent))||
+      (expectedDraft&&(before.deletedAt||!matchesSnippetDraft(before,expectedDraft))))throw conflict('原片段已变化，草稿已保留，请核对后重新保存。')
    const after={...clone(before),...(typeof patch==='function'?patch(clone(before)):patch)}
    return {changes:fingerprint(before)===fingerprint(after)?[]:[change('snippets',before,after)],result:{id},context:clearDraft?{clearDraftId:id,submitted}:{}}
   })},

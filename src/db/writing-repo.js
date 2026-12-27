@@ -4,6 +4,27 @@
  */
 import { db } from './database.js'
 const versions=new Map(),queues=new Map()
+
+// 行内浅眠没有 writing-session，每个未完成的候选独立保存。
+export async function pendingShallowDrafts(workId) {
+  const rows = await db.airuns.where('[workId+type]').equals([workId, 'shallow-pending']).sortBy('updatedAt')
+  return rows.reverse()
+}
+
+export async function saveShallowCheckpoint(draft, { remove = false } = {}) {
+  const { card, checkpointVersion = 0 } = draft
+  const id = 'shallow-pending:' + card.id
+  const saved = remove ? null : JSON.parse(JSON.stringify({ ...draft, error:'', applying:false, checkpointVersion:checkpointVersion + 1 }))
+  await db.transaction('rw', db.airuns, async () => {
+    const row = await db.airuns.get(id)
+    if ((row?.draft.checkpointVersion ?? 0) !== checkpointVersion) {
+      throw new Error('另一窗口已处理这份候选，请重新打开待审稿。')
+    }
+    if (remove) await db.airuns.delete(id)
+    else await db.airuns.put({ id, workId:card.workId, type:'shallow-pending', updatedAt:Date.now(), draft:saved })
+  })
+  draft.checkpointVersion = saved?.checkpointVersion ?? 0
+}
 /** 读取指定作品最近的正文创作会话并记录当前持久化版本。 */
 export async function loadWritingSession(workId) {
   const rows=await db.airuns.where('workId').equals(workId).filter(r=>r.type==='writing-session').toArray()

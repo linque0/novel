@@ -1,12 +1,18 @@
-import { memoryJob, recoverMemoryJob } from '../services/ai/memory-queue-core.js'
+import Dexie from 'dexie'
+import { memoryJob } from '../services/ai/memory-queue-core.js'
+import { createBackupRepository } from './backup-repo.js'
 import { db, uid, now, todayStr } from './database'
+import { createTrashRepository } from './trash-repo.js'
+import { catalog } from '../services/recycle-core.js'
+import { revisionBody, revisionFormat } from '../services/chapter-history.js'
 import { htmlToMd, htmlToPlain } from '../services/importers'
-import { suspendProjection, resumeProjection } from './project-repo.js'
 import { readWritingPosition } from '../services/writing-position.js'
 import { resolveWritingChapter } from '../services/writing-position-core.js'
 import { starterLoreEntries } from '../services/lore-entries.js'
 /* 写作统计的纯计算口径（隐现皮肤用；旧皮肤 StatsModal 不受影响） */
 import { STATS_TABLES, buildWritingStats, statsDates } from '../services/writing-stats-core.js'
+
+export const trashRepo = createTrashRepository(db, uid, now)
 
 /**
  * Repository 层：所有 Dexie 访问集中在此。
@@ -201,13 +207,43 @@ export async function readWritingStatsRevision(id, workId, chapterId) {
 
 /* ---- 版本快照 ---- */
 
-export async function addRevision(entityType, entityId, content) {
-  await db.revisions.add({ id: uid(), entityType, entityId, content, createdAt: now() })
-  const all = await db.revisions.where('[entityType+entityId]').equals([entityType, entityId]).toArray()
-  if (all.length > 30) {
-    all.sort((a, b) => a.createdAt - b.createdAt)
-    await db.revisions.bulkDelete(all.slice(0, all.length - 30).map((r) => r.id))
+async function appendRevision(entityType, entityId, content, fmt, beforeRestore = false) {
+  const previous = await listRevisions(entityType, entityId)
+  const snapshot = {
+    id: uid(), entityType, entityId, content, fmt: revisionFormat({ content, fmt }),
+    createdAt: Math.max(now(), (previous[0]?.createdAt || 0) + 1),
+    ...(beforeRestore ? { beforeRestore: true } : {})
   }
+  await db.revisions.add(snapshot)
+  if (previous.length >= 30) await db.revisions.bulkDelete(previous.slice(29).map(r => r.id))
+  return snapshot
+}
+
+export function addRevision(entityType, entityId, content, fmt) {
+  return db.transaction('rw', db.revisions, () => appendRevision(entityType, entityId, content, fmt))
+}
+
+// 只替换正文。快照、历史裁剪、正文和字数流水一同提交，失败时整笔回滚。
+export function restoreChapterRevision(expected, revisionId, assertCurrent) {
+  const { id, workId, content, fmt } = expected
+  return db.transaction('rw', db.chapters, db.revisions, db.wordlog, async () => {
+    const current = await db.chapters.get(id)
+    const revision = await db.revisions.get(revisionId)
+    if (!current || current.deletedAt || current.workId !== workId ||
+        !revision || revision.entityType !== 'chapter' || revision.entityId !== id) {
+      throw new Error('此版本已不存在或不属于当前章节')
+    }
+    if (current.content !== content || current.fmt !== fmt) {
+      throw new Error('章节内容已变化，请重新打开章节后再试')
+    }
+    const body = revisionBody(revision)
+    const snapshot = await appendRevision('chapter', id, content, fmt, true)
+    const restored = { ...current, ...body, updatedAt: now() }
+    await db.chapters.put(restored)
+    await addWordLog(workId, id, body.wordCount - revisionBody(current).wordCount)
+    assertCurrent()
+    return { ...body, updatedAt: restored.updatedAt, snapshot }
+  })
 }
 
 export async function listRevisions(entityType, entityId) {
@@ -217,8 +253,8 @@ export async function listRevisions(entityType, entityId) {
 
 /* ---- 资产 ---- */
 
-export async function addAssetRow(workId, name, mime, blob) {
-  const row = { id: uid(), workId, name, mime, size: blob.size, blob, createdAt: now(), deletedAt: null }
+export async function addAssetRow(workId, name, mime, blob, id = uid()) {
+  const row = { id, workId, name, mime, size: blob.size, blob, createdAt: now(), deletedAt: null }
   await db.assets.add(row)
   const { blob: _b, ...meta } = row
   return meta
@@ -246,62 +282,39 @@ export async function addLink(entityType, entityId, assetId, sortOrder = 0) {
   return row
 }
 
+export function removeRelationRow(workId, id) {
+  return db.transaction('rw', db.relations, async () => {
+    const row = await db.relations.get(id)
+    if (!row || row.workId !== workId) throw new Error('关系已变化，请重新核对')
+    await db.relations.delete(id)
+  })
+}
+
 export async function removeLink(linkId) {
   await db.links.delete(linkId)
 }
 
 /* ---- 备份 / 恢复 ---- */
 
-export async function exportBackupJson() {
-  const tables = ['works', 'volumes', 'chapters', 'outlines', 'characters', 'relations', 'lorecats', 'lore', 'mubu', 'lorelinks', 'snippets', 'links', 'wordlog', 'appconfig', 'bookmarks', 'olnodes', 'annotations', 'aisum', 'aikb', 'aikbmeta', 'airuns', 'aidecisions', 'aistyle', 'aikbvec', 'aipresets', 'aipresetstate']
-  const dump = { version: 1, exportedAt: now(), assets: [], data: {} }
-  for (const t of tables) {
-    const rows = await db.table(t).toArray()
-    /* 密钥绝不进备份 JSON（方案 §三/§六.4）：appconfig 的 ai.credential / ai.cred.<供应商id>（safeStorage 密文）
-       导出时按 ai.cred 前缀整体剔除，恢复备份后需在模型设置重新配置 API 密钥 */
-    dump.data[t] = t === 'appconfig' ? rows.filter((r) => !String(r?.key || '').startsWith('ai.cred')) : t === 'aikbvec' ? rows.map((r) => ({ ...r, vec: Array.from(new Float32Array(r.vec)) })) : t === 'airuns' ? rows.map((r) => (recoverMemoryJob({ ...r, owner: null, leaseUntil: 0, status: r.status === 'running' ? (r.type==='memory-queue'?'interrupted':'paused') : r.status }))) : rows
-  }
-  const assetRows = await db.assets.toArray()
-  for (const a of assetRows) {
-    const base64 = a.blob ? await blobToDataUrl(a.blob) : null
-    const {blob,...meta}=a
-    dump.assets.push({ ...meta, dataUrl: base64 })
-  }
-  return JSON.stringify(dump)
-}
+/* v2 清单含 revisions、分卷及恢复信息、草稿（appconfig / airuns）、附件及关联。
+   读模型索引仅重建。同步层的本地队列与元信息不在清单中。 */
+export { BACKUP_VERSION, MANIFEST as BACKUP_MANIFEST } from './backup-format.js'
+const backups = createBackupRepository(db, blobToDataUrl, promise => Dexie.waitFor(promise))
+export const readBackupCounts = backups.counts
+export const captureRestoreSource = backups.capture
+export const importBackupJson = backups.replace
+export const recordBackupTime = at => db.appconfig.put({ key: 'settings:lastBackupAt', value: at })
 
-export async function importBackupJson(text) {
-  const dump = JSON.parse(text)
-  if (!dump || !dump.data) throw new Error('备份文件格式不正确')
-  // Validate before clearing; old backups may omit new AI tables.
-  for (const [t, rows] of Object.entries(dump.data)) {
-    if (!db.tables.some((table) => table.name === t) || !Array.isArray(rows)) throw new Error('备份包含未知数据表或无效条目：' + t)
-  }
-  const assets = []
-  for (const a of dump.assets || []) {
-    const { dataUrl, ...meta } = a
-    if (dataUrl && !/^data:/.test(dataUrl)) throw new Error('备份资源必须为内嵌数据')
-    const blob = dataUrl ? await (await fetch(dataUrl)).blob() : null
-    assets.push({ ...meta, blob })
-  }
-  window.dispatchEvent(new CustomEvent('memory-queue-cancel'))
-  suspendProjection()
-  try { await db.transaction('rw', db.tables, async () => {
-    for (const table of db.tables) await table.clear()
-    for (const [t, rows] of Object.entries(dump.data)) {
-      const restored = t === 'aikbvec' ? rows.map((r) => ({ ...r, vec: new Float32Array(r.vec || []).buffer })) : t === 'airuns' ? rows.map((r) => (recoverMemoryJob({ ...r, owner: null, leaseUntil: 0, status: r.status === 'running' ? (r.type==='memory-queue'?'interrupted':'paused') : r.status }))) : t === 'appconfig' ? rows.filter((r) => !String(r?.key || '').startsWith('ai.cred')) : rows
-      if (restored.length) await db.table(t).bulkPut(restored)
-    }
-    if (assets.length) await db.assets.bulkPut(assets)
-  }) } finally { resumeProjection() }
-  return true
+export async function exportBackupJson() {
+  return (await captureRestoreSource()).json
 }
 
 export function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const r = new FileReader()
     r.onload = () => resolve(r.result)
-    r.onerror = reject
+    r.onerror = () => reject(r.error || new Error('读取附件失败。'))
+    r.onabort = () => reject(new Error('附件读取已中断。'))
     r.readAsDataURL(blob)
   })
 }
@@ -310,19 +323,12 @@ export function blobToDataUrl(blob) {
 
 /** 组装导出章节序列：按卷排序，可选 onlyIds 过滤（v1.0.4 按章节勾选导出）；返回 [{ vol, ch }] */
 export function collectExportChapters(volumes, chapters, onlyIds) {
-  const keep = (c) => !c.deletedAt && (!onlyIds || onlyIds.has(c.id))
-  const vols = volumes.filter((v) => !v.deletedAt).sort((a, b) => a.sortOrder - b.sortOrder)
+  const { ordered, groups } = catalog({ volumes, chapters })
   const out = []
-  const used = new Set()
-  for (const v of vols) {
-    const chs = chapters.filter((c) => keep(c) && c.volumeId === v.id).sort((a, b) => a.sortOrder - b.sortOrder)
-    for (const c of chs) {
-      used.add(c.id)
-      out.push({ vol: v, ch: c })
+  for (const vol of [...ordered, null]) {
+    for (const ch of groups.get(vol?.id ?? null)) {
+      if (!onlyIds || onlyIds.has(ch.id)) out.push({ vol, ch })
     }
-  }
-  for (const c of chapters.filter((x) => keep(x) && !used.has(x.id)).sort((a, b) => a.sortOrder - b.sortOrder)) {
-    out.push({ vol: null, ch: c })
   }
   return out
 }

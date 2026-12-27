@@ -1,213 +1,268 @@
-/* 作品库同步层（M3）：把 Dexie 变成作品库的投影。
- * - 本地写：Dexie 事务提交后由 database.js 的 tap 交给我们 → 批量 submit 到库
- * - 远端写：轮询 pull → 在 pauseWriteTap 保护下 bulkPut 进 Dexie（避免回环）
- * - 冲突：库为准，重拉该批；本地待提交队列有界（默认 200），溢出丢最旧
- * 只在主进程提供 window.native.library* 时启用，否则整层静默不装。 */
-import { db, setWriteTap, pauseWriteTap, resumeWriteTap } from '../db/database'
-import { libraryAvailable, librarySnapshot, libraryPull, librarySubmit } from './library'
-import {
-  MAX_PENDING, applyRevisions, boundQueue, buildOps, groupByTable,
-  remoteLibraryOps, revKey, revisionsFromJSON, revisionsToJSON,
-} from './library-ops'
+// Rebuild the view from the library only after protecting locally changed rows.
+// Writes to source tables create their outbox pointers inside the original transaction.
+import { reactive } from 'vue'
+import { db, setWriteTap } from '../db/database.js'
+import { applyLibraryRows, chooseVersion, claimBatch, journalStats, listConflicts,
+  reconcileUnbound, recoverLegacyRows, restoreDestination, selectDestination, settleBatch } from '../db/library-journal.js'
+import { libraryAvailable, libraryStatus, librarySnapshot, libraryPull, librarySubmit } from './library.js'
+import { isSecretRow, isSyncable, revisionsFromJSON } from './library-ops.js'
+import { checkReceipt, inspectConflict } from './library-recovery.js'
+import { withEditors } from './library-editors.js'
 
-const REV_KEY = 'ns.library.revisions.v1'
 const PULL_MS = 1500
+const legacy = (() => {
+  try { return revisionsFromJSON(globalThis.localStorage?.getItem('ns.library.revisions.v1')) }
+  catch { return new Map() }
+})()
+export const librarySyncState = reactive({ enabled: false, pending: 0, conflicts: 0, error: '' })
 
 let installed = false
-let lastSeq = 0
-let pending = []
-let revisions = new Map()
-let flushing = null
-let pullTimer = null
-let applying = 0
-let conflicts = 0
+let restoring = false
+let running = null
+let tick = null
+let target = ''
+let cursor = null
+let wake = false
+let restoreSeq = null
 
-function log(...args) {
-  console.info('[library]', ...args)
-}
-
-function loadRevisions() {
+async function bounded(promise) {
+  let timer
   try {
-    revisions = revisionsFromJSON(globalThis.localStorage?.getItem(REV_KEY))
-  } catch {
-    revisions = new Map()
-  }
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('作品库响应超时，待同步内容已保留')), 15000)
+    })])
+  } finally { clearTimeout(timer) }
 }
 
-function saveRevisions() {
-  try {
-    globalThis.localStorage?.setItem(REV_KEY, revisionsToJSON(revisions))
-  } catch {
-    /* 存不下不影响内存态 */
-  }
+async function localRow(table, row) {
+  if (table !== 'assets' || !row?.dataUrl) return row
+  if (!row.dataUrl.startsWith('data:')) throw new Error('作品库中的附件格式不正确')
+  const { dataUrl, ...metadata } = row
+  return { ...metadata, blob: await (await fetch(dataUrl)).blob() }
 }
-
-function pause() {
-  applying += 1
-  pauseWriteTap()
-}
-
-function resume() {
-  applying = Math.max(0, applying - 1)
-  resumeWriteTap()
-}
-
-/** 本地变更 → 待提交队列 */
-function onLocalWrite(changes) {
-  if (applying > 0) return
-  const ops = buildOps(changes, revisions)
-  if (!ops.length) return
-  pending = boundQueue([...pending, ...ops], MAX_PENDING)
-  void flush()
-}
-
-async function flush() {
-  if (flushing || !pending.length || !libraryAvailable()) return
-  flushing = (async () => {
-    const batch = pending.splice(0, 50)
-    const requestId = 'desk-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
-    try {
-      const result = await librarySubmit({ requestId, ops: batch, actor: { kind: 'human' } })
-      applyRevisions(revisions, result?.revisions)
-      saveRevisions()
-      conflicts = 0
-      if (result?.replayed) log('重复提交已被幂等吞掉', requestId)
-    } catch (error) {
-      if (error?.code === 'CONFLICT') {
-        conflicts += 1
-        if (conflicts > 2) {
-          log('同一批连续冲突，改为以库为准丢弃本地这批改动', error.message)
-          conflicts = 0
-          await pullOnce()
-        } else {
-          log('本地与库版本冲突，刷新版本后重放这批改动', error.message)
-          await refreshRevisions()
-          const retried = batch.map((op) => ({ ...op, baseRevision: revisions.get(revKey(op.table, op.id)) ?? 0 }))
-          pending = boundQueue([...retried, ...pending], MAX_PENDING)
-          setTimeout(() => void flush(), 300)
-        }
-      } else {
-        log('提交失败，回队重试', error?.code || error?.message)
-        pending = boundQueue([...batch, ...pending], MAX_PENDING)
-        setTimeout(() => void flush(), 2000)
-      }
-    }
-  })().finally(() => {
-    flushing = null
-    if (pending.length) setTimeout(() => void flush(), 200)
+async function wireOp({ table, id, baseRevision, kind, row }) {
+  const op = { table, id, baseRevision, kind }
+  if (kind === 'delete') return op
+  if (table !== 'assets' || !row.blob) return { ...op, row }
+  const { blob, ...metadata } = row
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.onabort = () => reject(new Error('读取附件中断'))
+    reader.readAsDataURL(blob)
   })
+  return { ...op, row: { ...metadata, dataUrl } }
 }
 
-/** 库里的附件是 dataUrl（JSON 存不了 Blob），写回 Dexie 前转回 Blob。 */
-async function toLocalRow(table, row) {
-  if (table !== 'assets' || !row) return row
-  const { dataUrl, ...meta } = row
-  if (!dataUrl) return meta
-  try {
-    const blob = await (await fetch(dataUrl)).blob()
-    return { ...meta, blob }
-  } catch {
-    return meta
+function snapshotChanges(snapshot) {
+  const changes = []
+  for (const [key, revision] of Object.entries(snapshot.deletions || {})) {
+    const split = key.indexOf(':')
+    if (split > 0) changes.push({ table: key.slice(0, split), id: key.slice(split + 1), kind: 'delete', revision })
   }
-}
-
-/** 把库里的 op 应用到 Dexie（暂停 tap 防回环） */
-async function applyRemote(ops) {
-  const { puts, dels } = groupByTable(ops)
-  if (!puts.size && !dels.size) return
-  pause()
-  try {
-    for (const [table] of puts) {
-      const rows = []
-      for (const row of puts.get(table)) rows.push(await toLocalRow(table, row))
-      await db.table(table).bulkPut(rows)
+  for (const [table, rows] of Object.entries(snapshot.data || {})) {
+    if (!isSyncable(table)) continue
+    for (const row of rows || []) {
+      const id = table === 'appconfig' ? row?.key : row?.id
+      if (id) changes.push({ table, id, kind: 'put', row, revision: snapshot.revisions?.[table + ':' + id] })
     }
-    for (const [table] of dels) {
-      await db.table(table).bulkDelete(dels.get(table))
-    }
-  } finally {
-    resume()
   }
+  return changes
 }
 
-/** 只刷新版本基线（用于冲突后重放），不动 Dexie。 */
-async function refreshRevisions() {
+async function refresh(dir, initial = cursor == null) {
+  const result = await bounded(initial ? librarySnapshot({ dir }) : libraryPull(cursor, { dir }))
+  if (!result || !Number.isSafeInteger(result.seq)) throw new Error('未收到有效的作品库版本')
+  const latest = new Map()
+  for (const op of initial ? snapshotChanges(result) : result.ops || []) {
+    const { table, id, kind, row } = op
+    if (!isSyncable(table) || !id || isSecretRow(table, row) ||
+        (table === 'appconfig' && /^(ai\.cred|ns\.recovery\.)/.test(id))) continue
+    if (kind !== 'delete' && (!row || (table === 'appconfig' ? row.key : row.id) !== id)) continue
+    latest.set(table + ':' + id, op)
+  }
+  if (initial) {
+    await reconcileUnbound(latest, dir)
+    await recoverLegacyRows(result, latest, dir, legacy)
+  }
+  if (latest.size) {
+    const entries = await Promise.all([...latest.values()].map(async op =>
+      ({ ...op, wireRow: op.row, row: await localRow(op.table, op.row) })))
+    if (!await withEditors(active => applyLibraryRows(entries, dir, active))) return false
+  }
+  cursor = result.seq
+  return true
+}
+
+async function submit(batch) {
+  const ops = await Promise.all(batch.entries.map(wireOp))
   try {
-    const snapshot = await librarySnapshot()
-    for (const [key, revision] of Object.entries(snapshot?.revisions || {})) {
-      if (Number.isSafeInteger(revision)) revisions.set(key, revision)
+    const reply = await bounded(librarySubmit({ dir: batch.dir, requestId: batch.requestId, ops, actor: { kind: 'human' } }))
+    await settleBatch(batch, checkReceipt(batch, reply))
+    if (reply.replayed && Number.isSafeInteger(reply.seq)) {
+      cursor = Math.min(cursor ?? reply.seq, reply.seq)
+      wake = true
     }
-    saveRevisions()
-    lastSeq = Number(snapshot?.seq) || lastSeq
   } catch (error) {
-    log('刷新版本基线失败', error?.code || error?.message)
+    if (error.code !== 'CONFLICT' || !error.conflict) throw error
+    const i = ops.findIndex(op => op.table === error.conflict.table && op.id === error.conflict.id)
+    if (i < 0) throw error
+    const { same, revision, remote } = inspectConflict(ops[i], error.conflict)
+    const entry = batch.entries[i]
+    // A rejected batch changed nothing. Confirm only an identical row, or
+    // hold the differing pair for review. Other entries remain queued.
+    if (same) await settleBatch(batch, [{ ...entry, revision }])
+    else await settleBatch(batch, [], { key: entry.key, revision, remote })
   }
 }
 
-async function pullOnce() {
-  if (!libraryAvailable()) return
-  try {
-    const result = await libraryPull(lastSeq)
-    lastSeq = Number(result?.seq) || lastSeq
-    const fresh = remoteLibraryOps(result?.ops, revisions)
-    for (const op of result?.ops || []) applyRevisions(revisions, [{ table: op.table, id: op.id, revision: op.revision }])
-    saveRevisions()
-    if (fresh.length) await applyRemote(fresh)
-  } catch (error) {
-    log('拉取失败', error?.code || error?.message)
-  }
+function withWriter(fn) {
+  // The persisted request + compare-and-set in settleBatch also protect
+  // hosts without a Web Locks provider against duplicate responses.
+  return globalThis.navigator?.locks?.request
+    ? navigator.locks.request('reverie:sync:' + db.name, fn)
+    : fn()
 }
 
-function schedulePull() {
-  clearTimeout(pullTimer)
-  pullTimer = setTimeout(async () => {
-    await pullOnce()
-    schedulePull()
-  }, PULL_MS)
+async function updateStats() {
+  const stats = await journalStats()
+  Object.assign(librarySyncState, stats)
+  return stats
 }
 
-/** 首次 hydrate：库有数据就以库为准灌进 Dexie（本地未提交的改动排在后面）。 */
-async function hydrate() {
-  const snapshot = await librarySnapshot()
-  const tables = Object.keys(snapshot?.data || {})
-  const rows = tables.reduce((sum, table) => sum + (snapshot.data[table]?.length || 0), 0)
-  if (!rows) {
-    log('作品库为空：保持本地数据，等作者迁移或首次写入')
-    return { rows: 0 }
-  }
-  pause()
-  try {
-    for (const table of tables) {
-      const list = snapshot.data[table] || []
-      if (!list.length) continue
-      const rows = []
-      for (const row of list) rows.push(await toLocalRow(table, row))
-      await db.table(table).bulkPut(rows)
+// Only reads the local queue. A manual save must not wait on the file service.
+export async function refreshSyncStatus() {
+  try { return await updateStats() }
+  catch { librarySyncState.error = '无法读取本机同步状态' }
+}
+
+async function pump(pull) {
+  if (!installed || restoring) return
+  if (running) { wake = true; return running }
+  running = withWriter(async () => {
+    if (restoring) return
+    const status = await bounded(libraryStatus())
+    if (!status?.dir) throw new Error('作品库目录不可用')
+    if (target !== status.dir || cursor == null) {
+      await selectDestination(status.dir)
+      target = status.dir
+      cursor = null
     }
-  } finally {
-    resume()
-  }
-  // 版本基线：snapshot.revisions 形如 { 'chapters:c1': 3 }
-  for (const [key, revision] of Object.entries(snapshot.revisions || {})) {
-    if (Number.isSafeInteger(revision)) revisions.set(key, revision)
-  }
-  lastSeq = Number(snapshot?.seq) || 0
-  saveRevisions()
-  log('hydrate 完成：' + rows + ' 行')
-  return { rows }
+    if (cursor == null || pull) {
+      const complete = await refresh(target)
+      if (!complete) wake = true
+    }
+    // Yield the writer periodically so other windows can check their state.
+    for (let n = 0; n < 8 && !restoring; n++) {
+      const batch = await claimBatch(target, legacy)
+      if (!batch) break
+      await submit(batch)
+      if (n === 7) wake = true
+    }
+    librarySyncState.error = ''
+  }).catch(error => {
+    librarySyncState.error = error?.message || '作品库暂时不可用'
+    wake = false
+  }).finally(async () => {
+    await refreshSyncStatus()
+    running = null
+    if (wake && !restoring) { wake = false; schedule(100) }
+    else schedule(PULL_MS)
+  })
+  return running
+}
+
+function schedule(delay) {
+  clearTimeout(tick)
+  if (installed && !restoring) tick = setTimeout(() => void pump(true), delay)
 }
 
 export async function installLibrarySync() {
-  if (installed) return { enabled: false, reason: 'already' }
-  if (!libraryAvailable()) {
-    log('主进程未提供作品库通道：同步层不启用')
-    return { enabled: false, reason: 'no-native' }
-  }
+  if (installed || !libraryAvailable()) return { enabled: false, reason: installed ? 'already' : 'no-native' }
   installed = true
-  loadRevisions()
-  await hydrate()
-  setWriteTap(onLocalWrite)
-  schedulePull()
-  log('同步层已启用（本地写 → 库；库 → Dexie 每 ' + PULL_MS + 'ms）')
-  return { enabled: true, pending: pending.length, seq: lastSeq }
+  librarySyncState.enabled = true
+  setWriteTap(() => {
+    if (restoring) return
+    void refreshSyncStatus()
+    schedule(100)
+  })
+  target = await restoreDestination()
+  await updateStats()
+  // An unavailable library must not indefinitely block opening local manuscripts.
+  let timeout
+  try {
+    await Promise.race([pump(true), new Promise(resolve => { timeout = setTimeout(resolve, 2500) })])
+  } finally { clearTimeout(timeout) }
+  return { enabled: true, pending: librarySyncState.pending, seq: cursor }
+}
+
+export async function flushLibraryNow() { return pump(true) }
+export { listConflicts }
+export async function resolveLibraryConflict(item, choice) {
+  if (restoring) throw new Error('正在恢复备份，请稍后再试')
+  await withWriter(async () => {
+    if (restoring) throw new Error('正在恢复备份，请稍后再试')
+    const status = await bounded(libraryStatus())
+    if (!target || status.dir !== target || item.dir !== target) throw new Error('作品库位置已变动，请重新核对')
+    const snapshot = await bounded(librarySnapshot({ dir: target }))
+    if (!Array.isArray(snapshot.data?.[item.table])) throw new Error('无法核对最新版本')
+    const current = snapshot.data[item.table].find(row => row.id === item.entityId) || null
+    const revision = current ? snapshot.revisions?.[item.key] : 0
+    const match = inspectConflict({ table: item.table, id: item.entityId, row: item.remote, kind: item.remote ? 'put' : 'delete' },
+      { table: item.table, id: item.entityId, current, currentRevision: revision })
+    if (!match.same || revision !== item.revision) {
+      await applyLibraryRows([{ table: item.table, id: item.entityId, revision, kind: current ? 'put' : 'delete',
+        row: await localRow(item.table, current), wireRow: current }], target)
+      throw new Error('作品库版本已变化，请重新核对')
+    }
+    const value = await localRow(item.table, current)
+    if (item.table === 'assets' && value && !(value.blob instanceof Blob) && choice === 'library') {
+      throw new Error('作品库中的附件不完整，已保留本机版本')
+    }
+    await withEditors(active => {
+      const owner = item.table === 'works' ? item.entityId : item.local?.workId || item.remote?.workId
+      if (active.has('*') || active.has(owner) || (!owner && active.size)) throw new Error('请先关闭正在编辑这部作品的窗口')
+      return chooseVersion(item, choice, value)
+    })
+    await updateStats()
+  })
+  schedule(0)
+}
+
+export async function prepareLibraryRestore() {
+  if (!installed) return
+  restoring = true
+  clearTimeout(tick)
+  try {
+    if (running) await running
+    await withWriter(async () => {
+      if (!restoring || !target || (await bounded(libraryStatus())).dir !== target) throw new Error('无法确认作品库状态，已保留原稿')
+      // Do not replace a library whose contents are absent from the preview.
+      // Include any remote-only entities in the protected copy and delete set.
+      const complete = await refresh(target, true)
+      const state = await updateStats()
+      if (!complete || state.pending || state.conflicts) throw new Error('还有未同步修改或版本冲突，请先处理再恢复备份')
+      if (!restoring) throw new Error('恢复请求已过期')
+      restoreSeq = cursor
+    })
+  } catch (error) {
+    restoring = false
+    schedule(0)
+    throw error
+  }
+}
+
+export async function finishLibraryRestore(committed) {
+  if (!installed) return
+  restoreSeq = null
+  if (committed) cursor = null
+  restoring = false
+  schedule(0)
+}
+
+export function verifyLibraryRestore(status) {
+  if (restoring && restoreSeq !== null && (status.dir !== target || status.seq !== restoreSeq)) {
+    throw new Error('预检后作品库已有新修改，请重新核对后再恢复')
+  }
 }

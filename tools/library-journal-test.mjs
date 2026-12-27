@@ -1,0 +1,322 @@
+// node --experimental-vm-modules tools/library-journal-test.mjs
+// Exercise the actual transaction hooks and repository against memory maps.
+// No application, database connection, disk writes or library RPCs.
+import { readFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
+import vm from 'node:vm'
+import test from 'node:test'
+import * as rules from '../src/services/library-recovery.js'
+
+const clone = structuredClone
+async function fixture() {
+  const context = vm.createContext({ Blob, crypto: globalThis.crypto, window: { native: { libraryStatus: () => ({ dir:'lib' }) } },
+    setTimeout: () => 1, clearTimeout() {} })
+  const sources = ['chapters','assets']
+  let n = 0, mw
+  const tables = new Map()
+  function table(name) {
+    if (tables.has(name)) return tables.get(name)
+    const rows = new Map()
+    const put = row => rows.set(row.key ?? row.id, clone(row))
+    const get = key => clone(rows.get(key))
+    const api = {
+      rows, put, get, bulkGet: keys => keys.map(get), bulkPut: data => data.forEach(put),
+      delete: key => rows.delete(key), bulkDelete: keys => keys.forEach(key=>rows.delete(key)),
+      count: () => rows.size, update: (key, delta) => put({...get(key), ...delta}),
+      toArray: () => [...rows.values()].map(r=>clone(r)),
+      where: field => ({ equals: val => {
+        let result=api.toArray().filter(r=>r[field]===val)
+        const chain = {count:()=>result.length, limit:count=>{result=result.slice(0,count);return chain}, toArray:()=>result}
+        return chain
+      } })
+    }
+    tables.set(name,api)
+    return api
+  }
+  const db = {
+    table, libraryOutbox: table('libraryOutbox'), libraryMeta: table('libraryMeta'),
+    version: () => ({ stores: s => assert.equal(s.libraryOutbox, 'key,state') }),
+    use: m => { mw = m },
+    transaction: (_mode,_stores,run) => run({ idbtrans: {} })
+  }
+  const modules = new Map()
+  async function load(path, mocks) {
+    const script = new vm.SourceTextModule(readFileSync(new URL('../src/db/'+path,import.meta.url),'utf8'),{context})
+    await script.link(async spec => {
+      if (modules.has(spec)) return modules.get(spec)
+      const values = mocks[spec]
+      assert.ok(values, spec)
+      return new vm.SyntheticModule(Object.keys(values),function(){
+        for (const key of Object.keys(values)) this.setExport(key,values[key])
+      },{context})
+    })
+    await script.evaluate()
+    return script
+  }
+  const project = { SOURCE_TABLES: sources }
+  const hook = await load('outbox.js', { '../services/project/normalize.js':project })
+  modules.set('./outbox.js',hook)
+  const api = (await load('library-journal.js', {
+    './database.js': { db, uid:()=>String(++n) },
+    '../services/project/normalize.js': project,
+    '../services/library-recovery.js':rules
+  })).namespace
+  hook.namespace.installOutbox(db)
+  const core = mw.create({transaction:(stores,mode)=>({stores,mode})})
+  const tx = {idbtrans:{objectStore:table}}
+  function edit(id, content) {
+    const row = {id,content}
+    table('chapters').put(row)
+    hook.namespace.journalLocal(tx,'chapters',row,'put','edit'+ ++n)
+  }
+  async function start(bridge, editing = new Set()) {
+    const service = (await load('../services/library-sync.js', {
+      vue: { reactive: v => v }, '../db/database.js': { db, setWriteTap() {} },
+      '../db/library-journal.js': api, './library.js': { libraryAvailable: () => true, ...bridge },
+      './library-ops.js': { isSyncable: t => sources.includes(t), isSecretRow: () => false, revisionsFromJSON: () => new Map() },
+      './library-editors.js': { withEditors: run => run(editing) }, './library-recovery.js': rules
+    })).namespace
+    await service.installLibrarySync()
+    return service
+  }
+  return { db, hook:hook.namespace, api, core, edit, start, load }
+}
+
+test('同步重放已不存在的作品删除时跳过通知，同批真实删除仍记账', async () => {
+  const { db, hook, load } = await fixture()
+  const hooks = {}
+  class MemoryDexie {
+    version() { return { stores: () => ({ upgrade() {} }) } }
+    use() {}
+    table() { return { hook: (type, fn) => { hooks[type] = fn } } }
+  }
+  const changes = []
+  await load('database.js', {
+    dexie: { default: MemoryDexie },
+    '../services/project/normalize.js': { SOURCE_TABLES: ['works'] },
+    '../services/project/events.js': { notifySourceChanged: (_, row) => changes.push(row.id) }
+  })
+  function transaction() {
+    return { idbtrans: { objectStore: db.table }, on(event, cb) { this[event] = cb } }
+  }
+  function remove(tx, key, previous) {
+    const ctx = {}
+    hooks.deleting.call(ctx, key, previous, tx)
+    ctx.onsuccess?.(key)
+  }
+  const incoming = transaction()
+  hook.markLibraryRead(incoming)
+  remove(incoming, 'gone', undefined)
+  assert.equal(incoming.complete, undefined)
+  remove(incoming, 'remote', { id: 'remote' })
+  await incoming.complete()
+  assert.deepEqual(changes, ['remote'])
+  assert.equal(db.libraryOutbox.count(), 0)
+
+  const local = transaction()
+  remove(local, 'gone', undefined)
+  remove(local, 'here', { id: 'here' })
+  await local.complete()
+  assert.deepEqual(changes, ['remote', 'here'])
+  assert.equal(db.libraryOutbox.count(), 1)
+  assert.equal(db.libraryOutbox.get('works:here').kind, 'delete')
+})
+
+test('源表和待同步记录共用事务，读操作与远端导入不回写，日志失败中止事务',async()=>{
+  const {core,hook}=await fixture()
+  assert.deepEqual([...core.transaction(['chapters'],'readwrite').stores], ['chapters','libraryOutbox'])
+  assert.deepEqual([...core.transaction(['chapters'],'readonly').stores], ['chapters'])
+  assert.deepEqual([...core.transaction(['revisions'],'readwrite').stores], ['revisions'])
+  let aborted = false
+  const tx = {idbtrans:{abort(){aborted=true},objectStore(){throw Error('full')}}}
+  assert.throws(()=>hook.journalLocal(tx,'chapters',{id:'A'},'put','x'),/full/)
+  assert.ok(aborted)
+  hook.markLibraryRead(tx)
+  hook.journalLocal(tx,'chapters',{id:'A'},'put','y')
+})
+
+test('旧快照不覆盖最后一句，回执丢失复用同批次，后续输入继续排队',async()=>{
+  const {api,edit,db}=await fixture()
+  await api.selectDestination('lib')
+  const remote={table:'chapters',id:'A',kind:'put',row:{id:'A',content:'前文'},revision:3}
+  await api.applyLibraryRows([remote],'lib')
+  edit('A','最后一句')
+  const batch=await api.claimBatch('lib',new Map())
+  assert.equal(batch.entries[0].baseRevision,3)
+  await api.applyLibraryRows([{...remote,revision:4}],'lib')
+  assert.equal(db.table('chapters').get('A').content,'最后一句')
+  edit('A','又写了一句')
+  const retry=await api.claimBatch('lib',new Map())
+  assert.equal(retry.requestId,batch.requestId)
+  assert.equal(retry.entries[0].row.content,'最后一句')
+  assert.ok(await api.settleBatch(batch,[{...batch.entries[0],revision:4}]))
+  assert.equal(await api.settleBatch(retry,[]),false)
+  const later=await api.claimBatch('lib',new Map())
+  assert.equal(later.entries[0].row.content,'又写了一句')
+  assert.equal(later.entries[0].baseRevision,4)
+  assert.notEqual(later.requestId,batch.requestId)
+  await assert.rejects(api.selectDestination('other'),/其他作品库/)
+})
+
+test('差异保留两版，作者选择时防止覆盖清单打开后的输入',async()=>{
+  const {api,edit,db}=await fixture()
+  await api.selectDestination('lib')
+  edit('B','新稿')
+  const batch=await api.claimBatch('lib',new Map())
+  await api.settleBatch(batch,[],{key:'chapters:B',remote:{id:'B',content:'另一稿'},revision:8})
+  const [before]=await api.listConflicts()
+  assert.equal(before.local.content,'新稿')
+  assert.equal(before.remote.content,'另一稿')
+  edit('B','后续内容')
+  await assert.rejects(api.chooseVersion(before,'library',before.remote),/版本已变动/)
+  await api.claimBatch('lib',new Map())
+  const [current]=await api.listConflicts()
+  await api.chooseVersion(current,'local')
+  assert.equal((await api.claimBatch('lib',new Map())).entries[0].baseRevision,8)
+  assert.equal(db.table('chapters').get('B').content,'后续内容')
+})
+
+test('首次连接只去除内容完全一致的记录，有差异时不提交',async()=>{
+  const {api,edit}=await fixture()
+  edit('A','相同')
+  edit('B','不同')
+  const remote = new Map(['A','B'].map(id=>['chapters:'+id,{revision:3,row:{id,content:'相同'}}]))
+  await api.reconcileUnbound(remote,'lib')
+  const stats=await api.journalStats()
+  assert.equal(stats.pending,1)
+  assert.equal(stats.conflicts,1)
+  assert.equal((await api.listConflicts())[0].entityId,'B')
+})
+
+test('超过 200 项分批确认，可恢复未完批次',async()=>{
+  const {api,edit}=await fixture()
+  await api.selectDestination('lib')
+  for(let i=0;i<235;i++)edit(String(i),'一')
+  const sizes=[]
+  for(let i=0;i<6;i++){
+    const batch=await api.claimBatch('lib',new Map())
+    if(!batch)break
+    sizes.push(batch.entries.length)
+    await api.settleBatch(batch,batch.entries.map(e=>({...e,revision:1})))
+  }
+  assert.deepEqual(sizes,[50,50,50,50,35])
+  assert.equal((await api.journalStats()).pending,0)
+})
+
+test('升级没有回执的旧稿与作品库不同时保留两份，相同内容只记基线',async()=>{
+  const {api,db}=await fixture()
+  for(const id of ['a','b'])db.table('chapters').put({id,content:'本机末句'})
+  await api.applyLibraryRows(['a','b'].map(id=>({id,table:'chapters',kind:'put',revision:6,
+    row:{id,content:id==='a'?'外部末句':'本机末句'}})), 'lib')
+  assert.equal(db.table('chapters').get('a').content,'本机末句')
+  assert.equal((await api.listConflicts()).length,1)
+  assert.equal(db.libraryMeta.get('chapters:b').revision,6)
+})
+
+test('打开中的作品收到改写或删除，保留原稿并要求核对，更新后旧选择失效',async()=>{
+  const {api,db,edit}=await fixture()
+  await api.selectDestination('lib')
+  const row={id:'a',workId:'w',content:'原稿'}
+  const op={id:'a',table:'chapters',kind:'put',revision:2,row}
+  await api.applyLibraryRows([op],'lib')
+  await api.applyLibraryRows([{...op,row:{...row,content:'远端修改'},revision:3}],'lib',new Set(['w']))
+  assert.equal(db.table('chapters').get('a').content,'原稿')
+  edit('a','作者仍在写')
+  assert.equal(await api.claimBatch('lib',new Map()),null)
+  const [before]=await api.listConflicts()
+  assert.equal(before.remote.content,'远端修改')
+  await api.applyLibraryRows([{...op,kind:'delete',revision:4,row:null}],'lib')
+  await assert.rejects(api.chooseVersion(before,'local'),/版本已变动/)
+  const [after]=await api.listConflicts()
+  assert.equal(after.remote,null)
+  assert.equal(after.local.content,'作者仍在写')
+})
+
+test('未确认的批次不推进已核对的序号，旧回执结算后补收外部新改动',async()=>{
+  const {api,db,edit}=await fixture()
+  await api.selectDestination('lib')
+  edit('a','稿一')
+  const batch=await api.claimBatch('lib',new Map())
+  const remote=[{id:'a',table:'chapters',kind:'put',revision:2,row:{id:'a',content:'稿二'}}]
+  assert.equal(await api.applyLibraryRows(remote,'lib'),false)
+  await api.settleBatch(batch,[{...batch.entries[0],revision:1}])
+  assert.equal(await api.applyLibraryRows(remote,'lib'),true)
+  assert.equal(db.table('chapters').get('a').content,'稿二')
+})
+
+test('完整同步流程经历离线、重启、写入成功丢回执和再次启动，接收后续修改',async()=>{
+  const {db,edit,api,start}=await fixture()
+  await api.selectDestination('lib')
+  await api.applyLibraryRows([{id:'a',table:'chapters',revision:1,kind:'put',row:{id:'a',content:'旧稿'}}],'lib')
+  edit('a','本机尾句')
+  let online=false, seq=1, content='旧稿'
+  const calls=[]
+  const bridge={
+    libraryStatus(){ if(!online) throw Error('目录不可用');return {seq,dir:'lib'} },
+    librarySnapshot:()=>({seq,data:{chapters:[{id:'a',content}]},revisions:{'chapters:a':seq}}),
+    libraryPull:after=>({seq,ops:seq>after?[{id:'a',kind:'put',table:'chapters',row:{id:'a',content},revision:seq}]:[]}),
+    librarySubmit({requestId,ops}){
+      calls.push(requestId)
+      assert.equal(ops[0].row.content,'本机尾句')
+      assert.equal(ops[0].baseRevision,1)
+      if(calls.length===1){seq=2;content=ops[0].row.content;throw Error('回执中断')}
+      return {replayed:true,seq:2,revisions:[{id:'a',table:'chapters',kind:'put',revision:2}]}
+    }
+  }
+  const first=await start(bridge)
+  assert.equal(first.librarySyncState.pending,1)
+  const restart=await start(bridge)
+  assert.match(restart.librarySyncState.error,/目录不可用/)
+  assert.equal(calls.length,0)
+  online=true
+  await restart.flushLibraryNow()
+  assert.equal(db.table('chapters').get('a').content,'本机尾句')
+  assert.equal(restart.librarySyncState.pending,1)
+  seq=3;content='在另一台设备续写'
+  const third=await start(bridge)
+  await third.flushLibraryNow()
+  assert.equal(third.librarySyncState.pending,0)
+  assert.equal(calls.length,2)
+  assert.equal(calls[0],calls[1])
+  assert.equal(db.table('chapters').get('a').content,content)
+})
+
+test('初次升级补写同一本书中遗漏的本机新章节，离线删除不复活，不跨库搬书',async()=>{
+  const {db,api,start}=await fixture()
+  await api.selectDestination('lib')
+  const chapter={id:'deleted',workId:'w',content:'对方删除'}
+  await api.applyLibraryRows([{id:chapter.id,table:'chapters',kind:'put',revision:3,row:chapter}], 'lib')
+  db.table('chapters').put({id:'lost',workId:'w',content:'升级前未同步'})
+  db.table('chapters').put({id:'other',workId:'x',content:'另一本书'})
+  const uploaded=[]
+  await start({
+    libraryStatus:()=>({dir:'lib',seq:4}),
+    librarySnapshot:()=>({seq:4,data:{works:[{id:'w'}],chapters:[]},deletions:{'chapters:deleted':4}}),
+    libraryPull:()=>({seq:4,ops:[]}),
+    librarySubmit:({ops})=>{ uploaded.push(...ops);return {seq:5,revisions:ops.map(o=>({...o,revision:1}))} }
+  })
+  assert.equal(db.table('chapters').get('deleted'),undefined)
+  assert.equal(uploaded.length,1)
+  assert.equal(uploaded[0].id,'lost')
+  assert.equal(uploaded[0].baseRevision,0)
+  assert.equal(db.table('chapters').get('other').content,'另一本书')
+})
+
+test('整库替换前补入未拉取条目，确认前序号变化或离线都不能替换',async()=>{
+  const {db,start}=await fixture()
+  let seq=0,online=true
+  const bridge={
+    libraryStatus:()=>{ if(!online)throw Error('已断开');return {dir:'lib',seq} },
+    librarySnapshot:()=>({seq,data:{chapters:seq?[{id:'a',content:'应保护的外来稿'}]:[]},revisions:{'chapters:a':1}}),
+    libraryPull:()=>({seq,ops:[]}),librarySubmit:()=>assert.fail('不应提交')
+  }
+  const sync=await start(bridge)
+  seq=1
+  await sync.prepareLibraryRestore()
+  assert.equal(db.table('chapters').get('a').content,'应保护的外来稿')
+  sync.verifyLibraryRestore({dir:'lib',seq})
+  assert.throws(()=>sync.verifyLibraryRestore({dir:'lib',seq:2}),/新修改/)
+  await sync.finishLibraryRestore(false)
+  online=false
+  await assert.rejects(sync.prepareLibraryRestore(),/已断开/)
+})

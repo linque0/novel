@@ -44,7 +44,8 @@ const exists = async (path) => {
   try {
     await access(path);
     return true;
-  } catch {
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
     return false;
   }
 };
@@ -52,7 +53,9 @@ const exists = async (path) => {
 async function readJson(path, fallback) {
   try {
     return JSON.parse(await readFile(path, 'utf8'));
-  } catch {
+  } catch (error) {
+    // A damaged record or an inaccessible directory cannot be treated as a new entity.
+    if (error.code !== 'ENOENT') throw error;
     return fallback;
   }
 }
@@ -172,20 +175,25 @@ export class Library {
     return file;
   }
 
-  async listEntities(table) {
+  async listEntities(table, deletions) {
     assertTable(table);
     const folder = join(this.dir, 'entities', table);
     let names = [];
     try {
       names = await readdir(folder);
-    } catch {
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
       return [];
     }
     const rows = [];
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
       const file = await readJson(join(folder, name), null);
-      if (file && !file.deleted && file.row) rows.push(file);
+      if (!file?.id || file.table !== table || !Number.isSafeInteger(file.revision) || file.revision < 1 ||
+          (!file.deleted && !file.row)) fail('INVALID_ENTITY', '作品库记录不完整：' + table);
+      if (file.deleted) {
+        if (deletions) deletions[table + ':' + file.id] = file.revision;
+      } else rows.push(file);
     }
     return rows;
   }
@@ -223,7 +231,8 @@ export class Library {
           if (row === null) continue;
           if (!row || typeof row !== 'object') fail('INVALID_INPUT', 'op.row 必须是对象');
         }
-        prepared.push({ table, id, kind, row: raw?.row, nextRevision: currentRevision + 1 });
+        // A tombstone accepts base 0 for recreation, but its counter must never be reused.
+        prepared.push({ table, id, kind, row: raw?.row, nextRevision: (current?.revision || 0) + 1 });
       }
 
       const index = await this.index();
@@ -277,7 +286,7 @@ export class Library {
     let seq = afterSeq;
     for (const entry of wanted) {
       const file = await readJson(join(this.journalDir(), String(entry).padStart(9, '0') + '.json'), null);
-      if (!file) continue;
+      if (!file || file.seq !== entry) fail('MISSING_ENTRY', '作品库日志不完整，请稍后再试');
       seq = file.seq;
       ops.push(...(file.ops || []));
     }
@@ -287,23 +296,24 @@ export class Library {
   /** 导出与桌面版 exportBackupJson 同形状的 dump（不含密钥）。 */
   async snapshot() {
     await this.init();
-    const data = {};
-    const revisions = {};
-    for (const table of SYNC_TABLES) {
-      const files = await this.listEntities(table);
-      data[table] = files.map((file) => file.row);
-      for (const file of files) revisions[table + ':' + file.id] = file.revision;
+    const release = await acquireLock(this.dir);
+    try {
+      const data = {}, revisions = {}, deletions = {};
+      const index = await this.index();
+      for (const table of SYNC_TABLES) {
+        const files = await this.listEntities(table, deletions);
+        data[table] = files.map(file => file.row);
+        for (const file of files) revisions[table + ':' + file.id] = file.revision;
+      }
+      if ((await this.index()).seq !== index.seq) fail('BUSY', '读取期间作品库已改变，请重试');
+      return {
+        version: 1, exportedAt: new Date().toISOString(),
+        layout: index.layout || LAYOUT, seq: index.seq || 0,
+        assets: [], data, revisions, deletions,
+      };
+    } finally {
+      await release();
     }
-    const index = await this.index();
-    return {
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      layout: index.layout || LAYOUT,
-      seq: index.seq || 0,
-      assets: [],
-      data,
-      revisions,
-    };
   }
 
   /* —— 审稿记录（可复核的结构化意见，落库目录，不进同步集合）—— */
@@ -396,11 +406,13 @@ export class Library {
         for (const row of rows) {
           const clean = stripSecrets(table, row);
           if (!clean || !clean.id) continue;
+          const previous = await readJson(this.entityPath(table, clean.id), null);
+          const revision = (previous?.revision || 0) + 1;
           await writeJsonAtomic(this.entityPath(table, clean.id), {
-            id: clean.id, table, revision: 1, updatedAt: at, row: clean,
+            id: clean.id, table, revision, updatedAt: at, row: clean,
           });
-          revisions.push({ table, id: clean.id, revision: 1, kind: 'put' });
-          if (table === 'works') index.works[clean.id] = { id: clean.id, title: clean.title || '', updatedAt: at, revision: 1 };
+          revisions.push({ table, id: clean.id, revision, kind: 'put' });
+          if (table === 'works') index.works[clean.id] = { id: clean.id, title: clean.title || '', updatedAt: at, revision };
         }
       }
       index.seq = seq;

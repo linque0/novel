@@ -37,7 +37,9 @@ export async function libraryVerify(options = {}) {
 }
 
 export async function libraryPull(after = 0, options = {}) {
-  return unwrap(await bridge().libraryPull({ ...options, after }))
+  const native = bridge()
+  // The host bridge takes a numeric cursor. Electron receives a named IPC payload.
+  return unwrap(await native.libraryPull(native.isElectron === false ? after : { ...options, after }))
 }
 
 export async function librarySnapshot(options = {}) {
@@ -50,6 +52,7 @@ export async function librarySubmit(payload) {
   if (!result?.conflict) return result
   const error = new Error('作品库版本冲突')
   error.code = 'CONFLICT'
+  error.conflict = result.conflict
   throw error
 }
 

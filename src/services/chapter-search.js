@@ -172,7 +172,8 @@ export function searchChapters({
   query = '',
   aliasSuggestion = null,
   includeAliases = false,
-  bookmarkedIds = null
+  bookmarkedIds = null,
+  includeOccurrences = false
 } = {}) {
   const cleanQuery = String(query || '').trim()
   const tokens = parseChapterQuery(cleanQuery)
@@ -233,6 +234,7 @@ export function searchChapters({
       titleHit,
       volumeHit,
       bodyHitCount,
+      ...(includeOccurrences ? { occurrences } : {}),
       excerpts: buildExcerpts(plain, occurrences, 2)
     })
   }

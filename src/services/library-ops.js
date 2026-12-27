@@ -74,10 +74,9 @@ export function groupByTable(ops) {
   return { puts, dels }
 }
 
-/** 有界队列：保留最新的 limit 条（旧的高风险，丢了让库为准）。 */
-export function boundQueue(queue, limit = MAX_PENDING) {
-  if (!Array.isArray(queue)) return []
-  return queue.length <= limit ? queue : queue.slice(queue.length - limit)
+/** 兼容旧调用。只限制单次提交量，不能截断未收到回执的修改。 */
+export function boundQueue(queue) {
+  return Array.isArray(queue) ? queue : []
 }
 
 export function revisionsToJSON(revisions) {

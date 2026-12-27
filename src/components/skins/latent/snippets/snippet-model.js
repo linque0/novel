@@ -368,16 +368,64 @@ export function normalizeSnipState(raw) {
   }
 }
 
-/** 草稿归一：quick 是随手记输入，edit 按条 id 存未提交的 {title, body}。 */
+// 老草稿没有附件字段，缺省时沿用正式片段，不能把缺省当作主动清空。
+export function normalizeSnippetDraft(value) {
+  if (typeof value === 'string') return splitNote({ content: value })
+  if (!value || typeof value !== 'object') return null
+  const draft = { title: str(value.title), body: str(value.body) }
+  for (const k of ['base', 'newUrl', 'newUrlTitle', 'editingLinkId', 'editLinkUrl', 'editLinkTitle', 'recoveredUrl', 'recoveredTitle', 'tagText']) {
+    if (value[k] && typeof value[k] === 'string') draft[k] = value[k]
+  }
+  if (Array.isArray(value.images)) draft.images = normalizeImages(value.images).filter(image => !/^(blob|data):/i.test(image.assetId))
+  if (Array.isArray(value.webLinks)) draft.webLinks = normalizeWebLinks(value.webLinks)
+  if (Array.isArray(value.tags)) draft.tags = normalizeTags(value.tags)
+  if (Object.hasOwn(SNIP_CARD_COLORS, value.cardColor)) draft.cardColor = value.cardColor
+  if (Array.isArray(value.tempIds)) draft.tempIds = value.tempIds.filter(id => typeof id === 'string' && id.startsWith('draft-'))
+  return draft
+}
+
+export function snippetFields(note) {
+  return {
+    title: str(note?.title), body: str(note?.body),
+    images: normalizeImages(note?.images), webLinks: normalizeWebLinks(note?.webLinks),
+    tags: normalizeTags(note?.tags),
+    cardColor: Object.hasOwn(SNIP_CARD_COLORS, note?.cardColor) ? note.cardColor : 'default'
+  }
+}
+
+/** 核对冲突后，未改过的字段接收当前版本，避免只改了正文却把对方的配图或标签还原。 */
+export function reconcileSnippetDraft(draft, note) {
+  const result = { ...draft }
+  let source
+  try { source = JSON.parse(draft.base) } catch { return result }
+  if (source?.draftVersion !== 2) return result
+  const old = snippetFields({ ...source, ...splitNote(source) })
+  const current = snippetFields(note)
+  for (const key of Object.keys(current)) {
+    if (!Object.hasOwn(draft, key) || JSON.stringify(draft[key]) === JSON.stringify(old[key])) result[key] = current[key]
+  }
+  if (result.editingLinkId && !result.webLinks.some(item => item.id === result.editingLinkId)) {
+    const occupied = !!(result.newUrl || result.newUrlTitle)
+    result[occupied ? 'recoveredUrl' : 'newUrl'] = result.editLinkUrl || ''
+    result[occupied ? 'recoveredTitle' : 'newUrlTitle'] = result.editLinkTitle || ''
+    delete result.editingLinkId
+    delete result.editLinkUrl
+    delete result.editLinkTitle
+  }
+  return result
+}
+
+/** quick 保留旧版随手记，compose 单独保留新建表单，edit 按片段 ID 隔离。 */
 export function normalizeDrafts(raw) {
-  const v = raw && typeof raw === 'object' ? raw : {}
+  const v = typeof raw === 'string' ? { quick: raw } : raw || {}
   const edit = {}
   const src = v.edit && typeof v.edit === 'object' ? v.edit : {}
   for (const [id, draft] of Object.entries(src)) {
-    if (!id || !draft || typeof draft !== 'object') continue
-    edit[id] = { title: str(draft.title), body: str(draft.body), ...(typeof draft.base === "string" ? {base:draft.base} : {}) }
+    const value = normalizeSnippetDraft(draft)
+    if (id && value) edit[id] = value
   }
-  return { quick: str(v.quick), edit }
+  const compose = normalizeSnippetDraft(v.compose)
+  return { quick: str(v.quick), edit, ...(compose ? { compose } : {}) }
 }
 
 /** 关联目标可用性：渲染名由调用方查表，查不到就是「目标已不可用」（设计稿 preview 口径）。 */

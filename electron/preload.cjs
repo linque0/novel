@@ -6,6 +6,14 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('native', {
   isElectron: true,
+  hasOverlayTitlebar: process.platform === 'win32',
+  setTitleBarOverlay: (opts) => ipcRenderer.invoke('window:set-titlebar-overlay', opts),
+  isFullScreen: () => ipcRenderer.invoke('window:is-fullscreen'),
+  onFullScreenChange: (cb) => {
+    const handler = (_e, flag) => cb(Boolean(flag))
+    ipcRenderer.on('window:fullscreen', handler)
+    return () => ipcRenderer.removeListener('window:fullscreen', handler)
+  },
   updates: {
     state: () => ipcRenderer.invoke('update:state'),
     check: startup => ipcRenderer.invoke('update:check', startup === true),
@@ -22,6 +30,7 @@ contextBridge.exposeInMainWorld('native', {
   pickFiles: (opts) => ipcRenderer.invoke('import:pick', opts),
   docxToHtml: (arrayBuffer) => ipcRenderer.invoke('docx:toHtml', { data: arrayBuffer }),
   saveFile: (payload) => ipcRenderer.invoke('export:save', payload),
+  saveManuscript: (payload) => ipcRenderer.invoke('export:save', { ...payload, manuscript: true }),
   clipboardReadText: () => ipcRenderer.invoke('clip:readText'),
   clipboardWriteText: (text) => ipcRenderer.invoke('clip:writeText', text),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
@@ -53,6 +62,7 @@ contextBridge.exposeInMainWorld('native', {
   revealLibraryFolder: () => ipcRenderer.invoke('library:reveal'),
   /* 功能面板多窗口（9.2-W5） */
   panelOpen: (spec) => ipcRenderer.invoke('panel:open', spec),
+  flushForBackup: () => ipcRenderer.invoke('backup:flush'),
   panelReady: () => ipcRenderer.invoke('panel:ready'),
   panelList: () => ipcRenderer.invoke('panel:list'),
   panelFocus: (key) => ipcRenderer.invoke('panel:focus', key),
@@ -64,7 +74,21 @@ contextBridge.exposeInMainWorld('native', {
     ipcRenderer.on('panel:event', handler)
     return () => ipcRenderer.removeListener('panel:event', handler)
   },
-  /* 应用级事件广播（跨窗口：prefs-changed / works-changed / db-restore-begin / db-restored） */
+  restorePrepare: target => ipcRenderer.invoke('restore:prepare', target),
+  restoreCheck: token => ipcRenderer.invoke('restore:check', token),
+  restoreFinish: (token, committed) => ipcRenderer.invoke('restore:finish', token, committed),
+  restoreSaveCopy: (token, json) => ipcRenderer.invoke('restore:save-copy', token, json),
+  onRestoreRequest: callback => {
+    const handler = async (_event, message) => {
+      const reply = { token: message.token, phase: message.phase, ok: false }
+      try { reply.ok = await callback(message) === true }
+      catch (error) { reply.message = String(error?.message || '窗口无法确认保存。') }
+      ipcRenderer.send('restore:ack', reply)
+    }
+    ipcRenderer.on('restore:request', handler)
+    return () => ipcRenderer.removeListener('restore:request', handler)
+  },
+  /* 应用级事件广播（跨窗口：prefs-changed / works-changed） */
   appBroadcast: (payload) => ipcRenderer.invoke('app:broadcast', payload),
   appOnEvent: (cb) => {
     const handler = (_e, payload) => cb(payload)

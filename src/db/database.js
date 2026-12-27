@@ -1,10 +1,11 @@
 /**
  * Dexie（IndexedDB）数据库定义与全局变更监听底座：
- * - 维护 v1~v12 增量表结构（作品实体、大纲节点、幕布设定、批注、AI 知识库与读模型投影）；
+ * - 维护 v1~v13 增量表结构（作品实体、历史、读模型与待同步记录）；
  * - 按宿主隔离库名（桌面版 novel-studio / DSH 插件 novel-studio@dsh）；
  * - 挂载 SOURCE_TABLES 事务级写钩子，统一驱动 AI 投影标脏与跨端作品库同步 tap。
  */
 import Dexie from 'dexie'
+import { installOutbox, journalLocal } from './outbox.js'
 import { SOURCE_TABLES } from '../services/project/normalize.js'
 import { notifySourceChanged } from '../services/project/events.js'
 
@@ -186,6 +187,7 @@ db.version(11).stores({
 // v12：条目级「关联关系」（关系链接）——设定↔设定 / 设定↔人物 的类型化关系，
 // 单向存储（from→to + label/reverseLabel）双向展示；由 SOURCE_TABLES 接入 AI 投影与变更通知。
 db.version(12).stores({ lorelinks: 'id, workId' })
+installOutbox(db)
 
 // Covers direct deletes/imports and all source writes, not just autosave's list.
 /* 写入出口（M3）：作品库同步层注册一个 tap，拿到每次事务提交后的变更集。
@@ -225,6 +227,7 @@ async function notifyCommitted(changes) {
   }
 }
 function trackSource(transaction,table,row,kind='put') {
+  journalLocal(transaction, table, row, kind, uid())
   if(!transaction._bookSourceChanges) {
     transaction._bookSourceChanges=new Map()
     transaction.on('complete',()=>notifyCommitted(transaction._bookSourceChanges).catch(console.error))
@@ -239,7 +242,11 @@ for (const table of SOURCE_TABLES) {
       trackSource(transaction, table, saved)
     }
   })
-  db.table(table).hook('deleting', function (_key, row, transaction) { this.onsuccess = () => trackSource(transaction,table,row,'delete') })
+  db.table(table).hook('deleting', function (_key, row, transaction) {
+    // 作品库重放删除时，Dexie 也会为本机已不存在的键触发钩子。此时没有变更要登记。
+    if (row == null) return
+    this.onsuccess = () => trackSource(transaction, table, row, 'delete')
+  })
 }
 
 export const uid = () =>

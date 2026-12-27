@@ -2,12 +2,13 @@
  * - panel:open 打开（或聚焦已存在的）模块面板窗口，URL 注入 ?panel=<type>:<workId>:<entityId>
  * - 实体/模块级锁表：同作品同实体全应用仅一个可写面板；锁变更经 panel:event 广播到所有窗口
  * - 面板几何按类型记忆（userData/panel-geometry.json），恢复时夹取到可见屏内
- * - 生命周期：面板关闭前走 __flushNow 优雅保存并释放锁；主窗口关闭级联关闭全部面板
+ * - 生命周期：关闭或移交前逐窗保存并复核；窗口实际关闭后才释放锁
  */
-const { BrowserWindow, ipcMain, screen, app, shell } = require('electron')
+const { BrowserWindow, ipcMain, screen, app, shell, autoUpdater } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const { windowIconPath } = require('./window-icon.cjs')
+const { overlayWindowOptions, attachWindowChrome } = require('./window-chrome.cjs')
 const {panelLockKey,panelLocksConflict}=require('./panel-locks.cjs')
 
 const isDev = !!process.env.NOVEL_STUDIO_DEV || process.argv.includes('--dev')
@@ -28,7 +29,82 @@ const PANEL_META = {
 let mainWindow = null
 const panels = [] // { win, key, spec }
 const locks = new Map() // key -> panelKey
-let preparationSequence=0
+let preparationSequence = 0
+let checking = false
+const closing = new Set()
+const liveWindows = () => BrowserWindow.getAllWindows().filter(w => !w.isDestroyed())
+const busy = () => checking || closing.size > 0
+
+// 主窗和独立窗共用两次确认。较早完成的窗口保持冻结，直至所有窗口通过版本复核。
+async function withSavedWindows(windows, kind, workId, commit, receive = null) {
+  if (busy() || !windows.length) return { ok: false, reason: 'save-busy' }
+  checking = true
+  const token = String(++preparationSequence)
+  const request = async (win, action, value = '') => {
+    const args = JSON.stringify([action, token, kind, workId, value])
+    return win.webContents.executeJavaScript(`window.__saveBarrier?.(...${args})`, true)
+  }
+  let timer, message = '', committed = false
+  const timeoutError = new Error('等待窗口保存超时，请检查各窗口后重试')
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(timeoutError), 15000)
+  })
+  try {
+    for (const action of ['prepare', 'verify']) {
+      // 所有旧写入都已结束，此时让接收方读取新章，再复核所有窗口的版本。
+      if (action === 'verify' && receive) {
+        const loaded = await Promise.race([request(receive.win, 'receive', receive.id), deadline])
+        if (loaded !== true) throw new Error('未能读取最新正文')
+      }
+      const checks = windows.map(async win => {
+        if (await request(win, action) !== true) throw new Error('仍有窗口未确认保存，请检查后重试')
+      })
+      await Promise.race([Promise.all(checks), deadline])
+    }
+    if (windows.some(win => win.isDestroyed()) ||
+        (windows.includes(mainWindow) && liveWindows().some(win => !windows.includes(win)))) {
+      throw new Error('窗口发生变化，请重试')
+    }
+    const result = commit()
+    committed = result.ok
+    return result
+  } catch (error) {
+    message = error === timeoutError ? timeoutError.message : '仍有窗口未确认保存，请检查后重试'
+    return { ok: false, reason: 'save-failed' }
+  } finally {
+    clearTimeout(timer)
+    if (!committed || kind !== 'close') {
+      if (kind === 'close') for (const win of windows) closing.delete(win)
+      // 不等待已无响应的渲染进程。恢复请求带令牌，晚到的结果不能批准新一轮操作。
+      for (const win of windows) if (!win.isDestroyed()) request(win, 'resume', message).catch(() => {})
+    }
+    checking = false
+  }
+}
+
+function requestClose(win) {
+  const windows = win === mainWindow ? liveWindows() : [win]
+  return withSavedWindows(windows, 'close', '', () => {
+    for (const target of windows) closing.add(target)
+    for (const target of windows) if (target !== win) target.close()
+    win.close()
+    return { ok: true }
+  })
+}
+
+function guardClose(win, beforeClose) {
+  win.on('close', event => {
+    if (closing.has(win) || quittingForUpdate) {
+      beforeClose?.()
+      return
+    }
+    event.preventDefault()
+    void requestClose(win)
+  })
+  win.on('closed', () => closing.delete(win))
+}
+
+let quittingForUpdate = false
 
 function lockKeyOf(spec) {
   return panelLockKey(spec)
@@ -87,6 +163,38 @@ function sendAnalysisEntry(record, entry) {
   record.win.webContents.send('panel:event', { kind: 'writing-analysis-entry', entry })
 }
 
+// 讨论输入和选段只交给同书的浅眠窗口。先按发送者核对作品，再由主进程选择唯一接收窗。
+function routeDiscussion(sender, data, mainWorkId) {
+  const { workId, text, target } = data || {}
+  const { key, id, chapterId, selection } = target || {}
+  if (!workId || typeof workId !== 'string' || typeof text !== 'string' || !id || typeof id !== 'string' ||
+      !['chapterId', 'loreId', 'outlineId', 'characterId', 'snippetId'].includes(key) ||
+      (chapterId !== null && typeof chapterId !== 'string') ||
+      (key === 'chapterId' && (chapterId !== id || typeof selection !== 'string'))) return { ok: false }
+
+  if (sender === mainWindow?.webContents) {
+    if (workId !== mainWorkId) return { ok: false }
+  } else {
+    const source = panels.find(p => !p.win.isDestroyed() && p.win.webContents === sender)
+    if (source?.spec.workId !== workId ||
+        !['chapter', 'outline', 'lore', 'characters', 'snippets'].includes(source.spec.type)) return { ok: false }
+  }
+  const panel = panels.find(p => p.spec.type === 'ai' && p.spec.workId === workId && !p.win.isDestroyed())
+  const win = panel?.win || (mainWorkId === workId && mainWindow)
+  if (!win || win.isDestroyed()) return { ok: false }
+  const message = {
+    kind: 'ai-discussion-prepare',
+    data: { destination: panel ? 'ai' : 'main', workId, text,
+      target: { key, id, chapterId, selection: key === 'chapterId' ? selection : '' } }
+  }
+  // 锁先于作品载入生效。窗口启动期间后一次准备取代前一次，关闭即随窗口释放。
+  if (panel && !panel.discussionReady) panel.pendingDiscussion = message
+  else win.webContents.send('app:event', message)
+  if (win.isMinimized()) win.restore()
+  win.focus()
+  return { ok: true }
+}
+
 function openPanel(spec) {
   const meta = PANEL_META[spec.type]
   if (!meta || !spec.workId) return { ok: false, reason: 'bad-spec' }
@@ -126,9 +234,10 @@ function openPanel(spec) {
     minWidth: meta.minW || 800,
     minHeight: meta.minH || 500,
     frame: meta.frame !== false,
+    ...(meta.frame === false ? {} : overlayWindowOptions()),
     show: !waitForRenderer,
     icon: windowIconPath(),
-    backgroundColor: '#f6f2e7',
+    backgroundColor: '#171520',
     title: spec.title || `空想书典 · ${meta.label}`,
     autoHideMenuBar: true,
     webPreferences: {
@@ -139,6 +248,7 @@ function openPanel(spec) {
     }
   })
   win.setMenuBarVisibility(false)
+  if (meta.frame !== false) attachWindowChrome(win)
   win.webContents.setWindowOpenHandler(({ url }) => {
     try {
       const parsed = new URL(String(url || ''))
@@ -157,36 +267,7 @@ function openPanel(spec) {
   locks.set(key, key)
   broadcast('panel:event', { kind: 'opened', key, spec, locks: [...locks.keys()] })
 
-  // 关闭前等待渲染进程把脏数据落盘（与主窗口同一策略），随后释放锁并广播
-  win.on('close', (e) => {
-    if (win.__flushed) return
-    e.preventDefault()
-    if(win.__closePending)return
-    win.__closePending=true
-    let aborted=false
-    const failed=()=>{
-      if(aborted||win.isDestroyed())return
-      aborted=true;win.__closePending=false
-      win.webContents.executeJavaScript(`document.body.inert=false;document.documentElement.style.cursor='';window.dispatchEvent(new CustomEvent('agent-window-close-failed',{detail:${JSON.stringify('保存失败，窗口与输入已保留。')}}))`).catch(()=>{})
-    }
-    const done = () => {
-      if (!win || win.__flushed || aborted) return
-      win.__flushed = true
-      saveGeom(spec.type, win.getBounds())
-      win.close()
-    }
-    const t = setTimeout(spec.type==='agent'?failed:done, spec.type==='agent'?15000:1500)
-    win.webContents
-      .executeJavaScript(spec.type==='agent'?"(async()=>{document.body.inert=true;document.documentElement.style.cursor='progress';await window.__flushNow?.()})()":'window.__flushNow ? window.__flushNow() : 0', true)
-      .then(() => {
-        clearTimeout(t)
-        done()
-      })
-      .catch(() => {
-        clearTimeout(t)
-        if(spec.type==='agent')failed();else done()
-      })
-  })
+  guardClose(win, () => saveGeom(spec.type, win.getBounds()))
   win.on('closed', () => {
     const i = panels.indexOf(record)
     if (i >= 0) panels.splice(i, 1)
@@ -201,8 +282,23 @@ function openPanel(spec) {
 
 /* ---------- IPC ---------- */
 function init({ blockOpening = () => false } = {}) {
+  // 仅安装器在既有更新保存屏障通过后发出此事件，普通退出仍需逐窗确认。
+  autoUpdater.on('before-quit-for-update', () => { quittingForUpdate = true })
+  app.on('before-quit', event => {
+    if (quittingForUpdate || !mainWindow || mainWindow.isDestroyed() || closing.has(mainWindow)) return
+    event.preventDefault()
+    void requestClose(mainWindow)
+  })
   ipcMain.handle('panel:ready', (e) => {
     const p = panels.find(p => !p.win.isDestroyed() && p.win.webContents === e.sender)
+    if (p?.spec.type === 'ai') {
+      p.discussionReady = true
+      if (p.pendingDiscussion) {
+        p.win.webContents.send('app:event', p.pendingDiscussion)
+        delete p.pendingDiscussion
+      }
+      return { ok: true }
+    }
     if (!p || PANEL_META[p.spec.type]?.frame !== false) return { ok: false }
     if (!p.ready) {
       p.ready = true
@@ -214,29 +310,27 @@ function init({ blockOpening = () => false } = {}) {
     }
     return { ok: true }
   })
+  ipcMain.handle('backup:flush', ({ sender }) => {
+    const windows = liveWindows()
+    if (!windows.some(w => w.webContents === sender)) return { ok: false }
+    return withSavedWindows(windows, 'backup', '', () => ({ ok: true }))
+  })
   ipcMain.handle('panel:open', async (_e, spec) => {
     if (blockOpening()) return { ok: false, reason: 'update-installing' }
+    if (busy()) return { ok: false, reason: 'save-busy' }
     if (!spec || typeof spec !== 'object') return { ok: false, reason: 'bad-spec' }
-    const prepared=[],token=String(++preparationSequence)
-    const finishPreparation=()=>Promise.all(prepared.filter(w=>!w.isDestroyed()).map(w=>w.webContents.executeJavaScript(`window.dispatchEvent(new CustomEvent('chapter-edit-handoff',{detail:{token:${JSON.stringify(token)},pending:false}}))`).catch(()=>{})))
-    if(['agent','chapter'].includes(spec.type)&&spec.workId){
-      // Flush the previous editor before publishing the exclusive lock, including opens from the AI panel.
-      const workId=JSON.stringify(String(spec.workId))
-      try{
-        await Promise.all(BrowserWindow.getAllWindows().filter(w=>!w.isDestroyed()).map(w=>{
-          prepared.push(w)
-          return w.webContents.executeJavaScript(`(async()=>{if(window.__ns?.getWork?.()?.work?.id!==${workId})return;window.dispatchEvent(new CustomEvent('chapter-edit-handoff',{detail:{token:${JSON.stringify(token)},pending:true}}));await (window.__prepareForPanel?window.__prepareForPanel():window.__flushNow?.())})()`,true)
-        }))
-      }catch{await finishPreparation();return {ok:false,reason:'save-failed'}}
-    }
-    try{
-      if (blockOpening()) return { ok: false, reason: 'update-installing' }
-      return openPanel({
+    const target = {
       type: String(spec.type || ''),
       workId: String(spec.workId || ''),
       entityId: spec.entityId ? String(spec.entityId) : '',
       title: spec.title ? String(spec.title).slice(0, 80) : ''
-    })}finally{await finishPreparation()}
+    }
+    if (!target.workId || locks.has(lockKeyOf(target)) ||
+        !['agent', 'chapter', 'characters', 'snippets', 'lore', 'outline'].includes(target.type)) {
+      return openPanel(target)
+    }
+    return withSavedWindows(liveWindows(), 'handoff', target.workId, () =>
+      blockOpening() ? { ok: false, reason: 'update-installing' } : openPanel(target))
   })
   ipcMain.handle('panel:list', () => ({
     panels: panels.filter((p) => !p.win.isDestroyed()).map((p) => ({ key: p.key, spec: p.spec })),
@@ -252,8 +346,8 @@ function init({ blockOpening = () => false } = {}) {
   })
   ipcMain.handle('panel:close-self', (e) => {
     const w = BrowserWindow.fromWebContents(e.sender)
-    if (w && !w.isDestroyed()) w.close()
-    return { ok: true }
+    if (!w || w.isDestroyed()) return { ok: false, reason: 'not-a-panel' }
+    return requestClose(w)
   })
   ipcMain.handle('panel:minimize-self', (e) => {
     const panel = panels.find(p => p.spec.type === 'writing-analysis' && !p.win.isDestroyed() && p.win.webContents === e.sender)
@@ -268,20 +362,32 @@ function init({ blockOpening = () => false } = {}) {
     const newSpec = { ...p.spec, entityId: entityId ? String(entityId) : '' }
     const newKey = lockKeyOf(newSpec)
     if (newKey === p.key) return { ok: true, unchanged: true }
+    if (busy() || blockOpening()) return { ok: false, reason: 'save-busy' }
     if ([...locks.keys()].some(k=>k!==p.key&&panelLocksConflict(newKey,k))) return { ok: false, reason: 'locked' }
-    const oldKey = p.key
-    if (locks.get(oldKey) === oldKey) locks.delete(oldKey)
-    p.spec = newSpec
-    p.key = newKey
-    locks.set(newKey, newKey)
-    broadcast('panel:event', { kind: 'moved', key: newKey, oldKey, spec: newSpec, locks: [...locks.keys()] })
-    return { ok: true }
+    return withSavedWindows(liveWindows(), 'handoff', newSpec.workId, () => {
+      if (blockOpening()) return { ok: false, reason: 'save-busy' }
+      const oldKey = p.key
+      if (locks.get(oldKey) === oldKey) locks.delete(oldKey)
+      p.spec = newSpec
+      p.key = newKey
+      locks.set(newKey, newKey)
+      broadcast('panel:event', { kind: 'moved', key: newKey, oldKey, spec: newSpec, locks: [...locks.keys()] })
+      return { ok: true }
+    }, newSpec.entityId && ['chapter', 'characters', 'snippets'].includes(newSpec.type)
+      ? { win: w, id: newSpec.type === 'chapter' ? newSpec.entityId : { table: newSpec.type, id: newSpec.entityId } }
+      : null)
   })
-  /* 应用级事件广播（设置窗口等）：任一窗口请求 → app:event 发到全部窗口（含发送者自身，
-   * 各处理端均为幂等操作：重读偏好 / 刷新书架 / 冲刷脏数据 / 整体重载） */
+  /* 应用事件先处理定向交接。偏好、书架等通用通知再广播给所有窗口。 */
+  let mainDiscussionWorkId = null
   ipcMain.handle('app:broadcast', (e, payload) => {
     const kind = typeof payload?.kind === 'string' ? payload.kind.slice(0, 48) : ''
     if (!kind) return { ok: false, reason: 'bad-kind' }
+    if (kind === 'ai-discussion-host') {
+      if (e.sender !== mainWindow?.webContents) return { ok: false }
+      mainDiscussionWorkId = payload.data?.workId || null
+      return { ok: true }
+    }
+    if (kind === 'ai-discussion-prepare') return routeDiscussion(e.sender, payload.data, mainDiscussionWorkId)
     if (kind === 'outline-citation-jump') {
       const source = panels.find((panel) => !panel.win.isDestroyed() && panel.win.webContents === e.sender)
       if (source?.spec.type !== 'outline' || source.spec.workId !== payload?.data?.workId ||
@@ -296,11 +402,9 @@ function init({ blockOpening = () => false } = {}) {
   })
 }
 
-function onMainClosed() {
-  // 级联关闭：每个面板走自己的 close 保存流程
-  for (const p of panels.slice()) {
-    if (!p.win.isDestroyed()) p.win.close()
-  }
+function setMainWindow(win) {
+  mainWindow = win
+  guardClose(win)
 }
 
-module.exports = { init, openPanel, broadcast, onMainClosed, setMainWindow: (w) => (mainWindow = w) }
+module.exports = { init, openPanel, broadcast, setMainWindow, requestClose, busy }

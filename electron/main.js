@@ -10,6 +10,7 @@ const fs = require('fs')
 const panels = require('./panels')
 const { windowIconPath } = require('./window-icon.cjs')
 const { initUpdateIPC } = require('./update-ipc.cjs')
+const { overlayWindowOptions, attachWindowChrome, initWindowChromeIPC } = require('./window-chrome.cjs')
 
 const isDev = !!process.env.NOVEL_STUDIO_DEV || process.argv.includes('--dev')
 
@@ -207,9 +208,10 @@ function createWindow() {
     minWidth: 1080,
     minHeight: 680,
     icon: windowIconPath(),
-    backgroundColor: '#f6f2e7',
+    backgroundColor: '#171520',
     title: '空想书典' + (profileName ? ' · ' + profileName : ''),
     autoHideMenuBar: true,
+    ...overlayWindowOptions(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -218,6 +220,7 @@ function createWindow() {
     }
   })
   win.setMenuBarVisibility(false)
+  attachWindowChrome(win)
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isPublicHttpUrl(url)) shell.openExternal(url)
     return { action: 'deny' }
@@ -238,28 +241,10 @@ function createWindow() {
     win.loadURL('app://local/index.html')
   }
 
-  // 关闭前等待渲染进程把脏数据落盘（最长 1.5s），避免最后 1 秒输入丢失
-  win.on('close', (e) => {
-    if (win.__flushed) return
-    e.preventDefault()
-    const done = () => {
-      if (!win || win.__flushed) return
-      win.__flushed = true
-      win.close()
-    }
-    const t = setTimeout(done, 1500)
-    win.webContents
-      .executeJavaScript('window.__flushNow ? window.__flushNow() : 0', true)
-      .then(() => {
-        clearTimeout(t)
-        done()
-      })
-      .catch(() => {})
-  })
-
+  // 主窗关闭前统一检查所有面板，任何窗口失败都不进入关闭阶段。
+  panels.setMainWindow(win)
   win.on('closed', () => {
     win = null
-    panels.onMainClosed()
   })
 }
 
@@ -290,10 +275,10 @@ function startMain() {
   if (!isDev) {
     protocol.handle('app', serveDist)
   }
-  panels.init({ blockOpening: () => updateInstalling() })
-  updateInstalling = initUpdateIPC({ isDev, getMainWindow: () => win, blocked: () => dataMigrating })
+  panels.init({ blockOpening: () => updateInstalling() || dataMigrating })
+  initWindowChromeIPC({ BrowserWindow, ipcMain })
+  updateInstalling = initUpdateIPC({ isDev, getMainWindow: () => win, blocked: () => dataMigrating || panels.busy() })
   createWindow()
-  panels.setMainWindow(win)
 
   /* 兑现"迁移并清理原位置"：等上一进程完全退出后再删（relaunch 后两个进程会短暂并存） */
   setTimeout(purgePendingOldDirs, 2500)
@@ -355,23 +340,16 @@ ipcMain.handle('docx:toHtml', async (_e, payload) => {
 ipcMain.handle('clip:readText', () => clipboard.readText())
 ipcMain.handle('clip:writeText', (_e, text) => clipboard.writeText(String(text ?? '')))
 
-ipcMain.handle('export:save', async (e, payload) => {  /* v1.0.6：带 dirPath 时跳过对话框直接写入（逐章分批导出仅首次确认位置） */
-  /* v1.0.22 路径加固：dirPath 必须是绝对路径且解析后不含 .. 逃逸；文件名取 basename 防拼接逃逸 */
+const saveManuscript = require('./export-files.cjs').createExportSave(fs.promises, dialog)
+ipcMain.handle('export:save', async (e, payload) => {
+  const parent = BrowserWindow.fromWebContents(e.sender) || win
+  if (payload?.manuscript) return saveManuscript(e.sender, parent, payload)
+  // 旧版逐章直写请求不再接受任意目录。其他保存对话框仍沿用原有行为。
+  if (payload?.dirPath) throw new Error('请重新打开导出窗口并选择目录')
   if (!payload || typeof payload.content !== 'string') return { canceled: true }
-  let filePath
-  if (payload.dirPath) {
-    if (typeof payload.dirPath !== 'string' || !path.isAbsolute(payload.dirPath) || payload.dirPath.includes('\0')) {
-      return { canceled: true }
-    }
-    const dir = path.resolve(payload.dirPath)
-    if (dir.split(path.sep).includes('..')) return { canceled: true }
-    fs.mkdirSync(dir, { recursive: true })
-    filePath = path.join(dir, path.basename(String(payload.defaultName || 'export.txt')))
-  } else {
-    const res = await dialog.showSaveDialog(BrowserWindow.fromWebContents(e.sender) || win, { defaultPath: payload.defaultName || 'export.txt' })
-    if (res.canceled || !res.filePath) return { canceled: true }
-    filePath = res.filePath
-  }
+  const res = await dialog.showSaveDialog(parent, { defaultPath: payload.defaultName || 'export.txt' })
+  if (res.canceled || !res.filePath) return { canceled: true }
+  const filePath = res.filePath
   if (payload.isBase64) {
     fs.writeFileSync(filePath, Buffer.from(payload.content, 'base64'))
   } else {
@@ -402,8 +380,8 @@ ipcMain.handle('credential:get', (_e, cipherB64) => {
 })
 
 /* ---------------- IPC：数据存储位置（自定义数据目录；迁移需关闭应用重启生效） ----------------
- * 流程：data:move 只做校验并回复 ok → 异步执行迁移：关主窗口（走既有 flush 流程）→
- * closed 事件级联关闭全部面板（各自 flush）→ 等窗口全销毁 → 复制旧 userData 到暂存目录 →
+ * 流程：data:move 只做校验并回复 ok → 逐窗确认保存并关闭，未获确认则中止 →
+ * 等窗口全销毁 → 复制旧 userData 到暂存目录 →
  * 换位 + 写/删指针 → relaunch。指针文件在默认 userData（DATA_DIR_FILE），重启后按其重定向。
  * 失败路径：删暂存、错误框提示、不改指针重启 —— 原位置数据完好。 */
 
@@ -507,6 +485,9 @@ function cleanLocation(dir, mode) {
   return { ok: failed === 0, freed: Math.max(0, before - after), removed, failed, removedDir }
 }
 
+const { registerRestoreIpc } = require('./restore-ipc')
+registerRestoreIpc({ ipcMain, BrowserWindow, dialog })
+
 /* 作品库 IPC（M2）：与 DSH 插件共用 packages/novel-core 的存储语义 */
 try {
   const { registerLibraryIpc } = require('./library-ipc')
@@ -587,6 +568,7 @@ ipcMain.handle('data:openOld', async (_e, payload) => {
 
 ipcMain.handle('data:move', (_e, payload) => {
   if (updateInstalling()) return { ok: false, error: '正在准备安装更新，请稍后重试。' }
+  if (dataMigrating || panels.busy()) return { ok: false, error: '窗口正在保存或关闭，请稍后重试。' }
   const current = app.getPath('userData')
   const wantDefault = !payload || typeof payload.dir !== 'string' || !payload.dir.trim()
   /* 旧位置处理：默认保留（记录位置供设置面板清理）；渲染层显式传 false 才当场清理 */
@@ -633,15 +615,24 @@ ipcMain.handle('data:move', (_e, payload) => {
 })
 
 async function performDataMigration({ current, landing, wantDefault, keepOld = true }) {
+  if (dataMigrating || updateInstalling()) return
   dataMigrating = true // 挂起 window-all-closed 的 app.quit，迁移完成后显式 relaunch+exit
   const stage = landing + '.migrating'
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  // 未确认保存时必须在迁移的重启/退出逻辑之前返回，不能强制销毁编辑窗口。
+  if (!win || win.isDestroyed() || !(await panels.requestClose(win)).ok) {
+    dataMigrating = false
+    dialog.showErrorBox('已取消数据迁移', '窗口未能确认保存，请保留原稿并重试。')
+    return
+  }
+  const deadline = Date.now() + 8000
+  while (BrowserWindow.getAllWindows().length && Date.now() < deadline) await sleep(100)
+  if (BrowserWindow.getAllWindows().length) {
+    dataMigrating = false
+    dialog.showErrorBox('已取消数据迁移', '仍有窗口未关闭，数据位置未改变。')
+    return
+  }
   try {
-    /* 1) 关闭主窗口（close 事件先 flush 再关），closed 级联关闭全部面板；限时兜底强杀 */
-    if (win && !win.isDestroyed()) win.close()
-    const deadline = Date.now() + 8000
-    while (BrowserWindow.getAllWindows().length > 0 && Date.now() < deadline) await sleep(100)
-    for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.destroy()
     await sleep(600) // 等渲染/工具进程释放 LevelDB 文件句柄
     console.log('[data] 窗口已全部关闭，开始复制', current, '→', stage)
 

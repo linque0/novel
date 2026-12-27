@@ -51,8 +51,8 @@ check('按表分组：put', grouped.puts.get('chapters').length === 1 && grouped
 check('按表分组：delete', grouped.dels.get('chapters')[0] === 'c2');
 
 const big = Array.from({ length: MAX_PENDING + 50 }, (_, index) => index);
-const trimmed = boundQueue(big);
-check('队列有界且保留最新', trimmed.length === MAX_PENDING && trimmed[trimmed.length - 1] === big[big.length - 1]);
+const queued = boundQueue(big);
+check('队列超过旧上限也不遗失任何未确认项', queued.length === big.length && queued[0] === 0 && queued.at(-1) === big.at(-1));
 
 const roundtrip = revisionsFromJSON(revisionsToJSON(revisions));
 check('版本表可持久化', roundtrip.get(revKey('chapters', 'c1')) === 3);
@@ -68,8 +68,8 @@ for (const [host, envelope] of [
     globalThis.window = { native: { librarySubmit: async () => envelope(saved) } };
     check(host + '保留成功写入的版本号', (await librarySubmit({}))?.revisions?.[0]?.revision === 4);
     globalThis.window.native.librarySubmit = async () => envelope(conflict);
-    const code = await librarySubmit({}).then(() => null, error => error.code);
-    check(host + '版本冲突进入重试分支', code === 'CONFLICT');
+    const err = await librarySubmit({}).then(() => null, error => error);
+    check(host + '保留冲突详情供作者核对', err?.code === 'CONFLICT' && err.conflict?.currentRevision === 4);
   } finally {
     delete globalThis.window;
   }
