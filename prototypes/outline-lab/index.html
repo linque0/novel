@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>照夜令 · 大纲实验室 · 分栏容器</title>
+  <link rel="stylesheet" href="../../src/assets/fonts/fonts.css">
+  <link rel="stylesheet" href="lab.css">
+</head>
+<body>
+<canvas id="flow" aria-hidden="true"></canvas>
+<div id="root" v-cloak>
+<div id="lab" :class="{light:prefs.light, focus:focusMode}" @pointerdown="dismissOutside" @keydown.esc="escape">
+  <header class="app-topbar" v-show="!focusMode" :inert="!!preview">
+    <button class="brand" @click="show('书架')">空想书典<small>幻流</small></button>
+    <nav aria-label="功能模块">
+      <button v-for="m in navigation" :class="{current:m.key==='outline'}" @click="navigate(m.label)">{{m.label}}</button>
+    </nav>
+    <div class="system">
+      <span class="saved" :title="saveLabel"><glyph name="check" :size="14"></glyph>{{saveLabel}}</span>
+      <button class="round" aria-label="搜索" title="跨层搜索 Ctrl+K" @click="searchAll"><glyph name="search"></glyph></button>
+      <button class="round hide-sm" title="故事统计" @click="show('故事统计')"><glyph name="chart"></glyph></button>
+      <button class="round" title="画布设置" @click="show('画布设置')"><glyph name="gear"></glyph></button>
+      <button class="round hide-sm" title="切换明暗主题" @click="prefs.light=!prefs.light"><glyph :name="prefs.light?'moon':'sun'"></glyph></button>
+      <button class="lab-name" title="实验室操作与重置" @click="show('大纲实验室')"><glyph name="flask" :size="17"></glyph><span>大纲实验室 Ⅱ</span></button>
+    </div>
+  </header>
+  <main :class="{dockedLeft:side.left&&pins.left&&!narrow&&!focusMode,dockedRight:side.right&&pins.right&&!narrow&&!focusMode}"
+        :style="{'--left':widths.left+'px','--right':widths.right+'px'}">
+    <aside class="shelf panel" v-if="side.left&&!focusMode" aria-label="故事结构" :inert="!!preview">
+      <div class="pane-head"><glyph name="tree"></glyph><strong>故事结构</strong>
+        <button class="icon" v-if="!narrow" :class="{lit:pins.left}" title="固定或悬浮" @click="pins.left=!pins.left"><glyph name="pin"></glyph></button>
+        <button class="icon" title="收起故事结构" @click="side.left=false"><glyph name="close"></glyph></button>
+      </div>
+      <label class="input-search"><glyph name="search" :size="16"></glyph><input v-model="treeQuery" placeholder="搜索事件、章节、摘要"></label>
+      <div class="tree-scroll">
+        <button class="home" @click="go('')"><glyph name="volume"></glyph>全书情节 <small>{{book.nodes.length}}</small></button>
+        <template v-for="r in treeRows" :key="r.id">
+          <div v-if="r.heading" class="tree-title" :style="{color:r.color}">{{r.heading}}</div>
+          <div v-else class="tree-line" :style="{paddingLeft:Math.min(r.depth,5)*13+'px'}" :class="{active:selected.includes(r.id)}">
+            <button class="icon" v-if="r.kind==='容器'" @click="toggle(treeFold,r.id)" title="展开或收起目录"><glyph :name="treeFold.includes(r.id)?'chevron':'down'" :size="14"></glyph></button>
+            <glyph v-else :name="types[r.kind]" :size="14"></glyph>
+            <button class="tree-link" @click="reveal(r.id)" :title="r.name">{{r.name}}</button>
+            <button v-if="r.kind==='容器'" class="icon" @click="go(r.id)" title="进入容器"><glyph name="enter" :size="14"></glyph></button>
+          </div>
+        </template>
+        <p v-if="!treeRows.length" class="muted">没有匹配的情节</p>
+      </div>
+      <button class="wide" @click="searchAll"><glyph name="search" :size="15"></glyph>跨层搜索 <kbd>Ctrl K</kbd></button>
+      <div v-if="pins.left&&!narrow" class="divider" @pointerdown="resizePane($event,'left')"></div>
+    </aside>
+
+    <section class="work panel">
+      <div class="work-head" v-if="!focusMode||drawingContainer" :class="{guiding:drawingContainer}" :inert="!!preview">
+        <button class="icon" title="故事结构" aria-label="故事结构" :class="{lit:side.left}" @click="openSide('left')"><glyph name="leftPanel"></glyph></button>
+        <h1>照夜令</h1>
+        <div class="crumbs">
+          <template v-for="c in crumbs">
+            <glyph name="chevron" :size="13"></glyph>
+            <button :class="{last:c.id===scope}" @click="go(c.id)">{{c.name}}</button>
+          </template>
+        </div>
+        <div class="selection pack-guide" v-if="drawingContainer" :class="{live:drawReadout}">
+          <glyph :name="drawReadout?.packed?'lanes':'stack'" :size="16"></glyph>
+          <template v-if="drawReadout">
+            <span>{{drawReadout.label}}</span><small>{{drawReadout.size}}</small>
+          </template>
+          <span v-else>{{scope||drawHost?'拖出容器，框住同层模块即可收纳':'拖出容器 · 框住卡片可收纳，连同栏头一起框可打包'}}</span>
+          <button v-if="!drawReadout" @click="clearSelection">取消 <kbd>Esc</kbd></button>
+        </div>
+        <div class="actions">
+          <button class="icon hide-small" :disabled="!undoStack.length" title="撤销 Ctrl+Z" @click="history(-1)"><glyph name="undo"></glyph></button>
+          <button class="icon hide-small" :disabled="!redoStack.length" title="重做 Ctrl+Y" @click="history(1)"><glyph name="redo"></glyph></button>
+          <span class="sep hide-small"></span>
+          <button class="toolbtn" v-if="!scope" @click="manage()" title="分栏管理"><glyph name="lanes" :size="16"></glyph><span>分栏管理</span></button>
+          <button class="toolbtn" title="预览整理布局" @click="previewTidy"><glyph name="tidy" :size="16"></glyph><span>整理</span></button>
+          <button class="toolbtn hide-small" @click="overview" title="收起本层所有容器并总览"><glyph name="fold" :size="16"></glyph>收起总览</button>
+          <button class="toolbtn primary hide-small" @click="place('事件')"><glyph name="plus" :size="16"></glyph>新建事件</button>
+          <button class="icon" aria-label="专注画布" title="专注画布 F" @click="focus"><glyph name="expand"></glyph></button>
+          <button class="icon" :class="{lit:side.right}" title="节点详情" aria-label="节点详情" @click="openSide('right')"><glyph name="rightPanel"></glyph></button>
+        </div>
+      </div>
+      <div class="cross" v-if="scope" :inert="!!preview">
+        <button @click="back"><glyph name="back" :size="15"></glyph>返回上层</button>
+        <button v-for="c in peers" :key="c.peer.id" @click="reveal(c.peer.id)"><span>{{c.incoming?'前接':'后续'}}</span> {{c.peer.name}} <glyph name="enter" :size="12"></glyph></button>
+      </div>
+      <div class="stage" ref="stage" :class="{points:prefs.dots,choosing:multi||placing,framing:drawingContainer,dragging:gesture==='pan',manipulating:!!bandAction}"
+           @wheel.prevent="wheel" @pointerdown.capture="containerDown" @pointerdown="stageDown" @dblclick.self="!drawingContainer&&addAt('事件',world($event))" @contextmenu.prevent="blankMenu">
+        <div ref="world" class="world" :style="{transform:worldTransform}" :inert="!!preview">
+          <template v-if="layout.bands.length">
+            <div v-for="b in layout.bands" :key="b.id" :data-band="b.id"
+              :class="['band',b.axis==='row'?'rail':'pillar',{off:b.off,solo:!b.matrix,picked:bandSelection.includes(b.id)||areaDraft?.bands.includes(b.id),handling:bandAction?.ids.includes(b.id),last:lastBand===b.id}]" :style="bandStyle(b)">
+              <div class="band-label" :class="{floating:labelShift(b)>0,overlap:labelOverlaps(b)}" :title="bandTip(b)"
+                 :style="{transform:(b.axis==='row'?'translateX(':'translateY(')+labelShift(b)+'px)'}"
+                 @pointerenter="!gesture&&(lastBand=b.id)" @pointerdown.stop.prevent="bandDown($event,b)"
+                 @contextmenu.stop.prevent="editBand(b)">
+                <button class="axis-fold" @click.stop="$event.detail===0&&foldBand(b)" :title="(b.off?'展开':'收起')+b.title" :aria-label="(b.off?'展开':'收起')+b.title"><glyph :name="b.off?'chevron':'down'" :size="14"></glyph></button>
+                <button class="axis-name" @click.stop="$event.detail===0&&editBand(b)">
+                  <strong>{{b.title}}</strong><small v-if="b.sub">{{b.sub}}</small>
+                </button>
+              </div>
+              <template v-if="!b.off">
+                <span v-for="dir in handles" :key="dir" :class="['band-edge','edge-'+dir,{resizing:bandAction?.id===b.id&&bandAction.dir===dir}]"
+                  :data-edge="dir" @pointerdown.stop.prevent="bandDown($event,b,dir)" @dblclick.stop
+                  :title="'拖动调整「'+b.title+'」的尺寸'"></span>
+              </template>
+            </div>
+            <div class="drop-cell" v-if="dropZone" :style="boxStyle(dropZone)"></div>
+            <button class="joint hud-source" v-for="p in layout.pins" :key="p.n.id" :style="boxStyle(p)" :class="{intersection:p.both,vertical:p.vertical}"
+              @pointerdown.stop @pointerenter="showPin($event,p)" @pointerleave="hidePin" @focus="showPin($event,p)" @blur="hidePin" @click="revealPin(p)" :aria-label="'展开'+p.members.map(n=>n.name).join('、')">
+              <i v-if="!p.both||p.members.length===1"></i>
+              <span v-if="!p.both" class="joint-name">{{p.members[0].name}}</span>
+              <span v-if="p.members.length>1" class="joint-total">{{p.both?p.members.length:'+'+(p.members.length-1)}}</span>
+            </button>
+          </template>
+          <div v-if="drawing" class="draw-preview" :style="boxStyle(drawing)">{{placing}}</div>
+          <template v-for="g in layout.areas" :key="g.id">
+            <svg v-if="!g.closed" class="area-bound" aria-hidden="true" :data-bound="g.id"
+                 :class="{outlined:g.inset,nested:g.depth>0,litArea:areaFocus===g.id||areaMoving===g.id||editing?.id===g.id||areaDraft?.groups.includes(g.id)}"
+                 :style="boxStyle(g.outline)">
+              <rect class="area-rim" :x="g.rim.x-g.outline.x" :y="g.rim.y-g.outline.y" :width="g.rim.w" :height="g.rim.h" :rx="g.depth?15:19"></rect>
+            </svg>
+            <div :class="['area-label',{packed:g.closed,renaming:editing?.id===g.id,nested:g.depth>0,highlight:areaDraft?.groups.includes(g.id)}]"
+                 :data-area="g.id" :style="boxStyle(g.closed?g.card:g.title)"
+                 @pointerdown.stop="moveArea($event,g)" @contextmenu.stop.prevent="areaMenu($event,g)"
+                 @pointerenter="areaFocus=g.id;hoverId=g.id" @pointerleave="areaFocus='';hoverId=''">
+              <div class="area-top">
+                <button class="area-toggle" :title="(g.closed?'展开':'收起')+g.name" :aria-label="(g.closed?'展开':'收起')+g.name" @pointerdown.stop @click.stop="toggleArea(g)">
+                  <glyph :name="g.closed?'chevron':'down'" :size="15"></glyph>
+                </button>
+                <input v-if="editing?.id===g.id" class="inline area-name" aria-label="区域名称" v-model="editing.value" @pointerdown.stop @click.stop @dblclick.stop @keydown.stop="nameKey" @blur="commitInline">
+                <template v-else>
+                  <glyph v-if="g.closed||g.name.length<4" class="area-symbol" name="stack" :size="15"></glyph>
+                  <strong :title="g.name+' · 单击改名，拖动整体移动'" tabindex="0" role="button" @keydown.enter.stop.prevent="editArea(g)">{{g.name}}</strong>
+                  <button class="area-more" :aria-label="g.name+'的更多操作'" title="更多操作" @pointerdown.stop @click.stop="areaMenu($event,g)"><glyph name="more" :size="14"></glyph></button>
+                </template>
+              </div>
+              <template v-if="g.closed">
+                <small>{{areaStats(g)}}</small>
+                <div class="area-story">{{areaDesc(g)}}</div>
+              </template>
+            </div>
+          </template>
+          <svg class="wires" width="1" height="1">
+            <defs>
+              <clipPath v-for="r in layout.rects.filter(r=>r.open)" :id="'clip-'+r.n.id"><rect v-bind="{x:r.inside.vp.x,y:r.inside.vp.y,width:r.inside.vp.w,height:r.inside.vp.h}"></rect></clipPath>
+              <marker v-for="(color,k) in colors" :id="'tip-'+k" markerWidth="10" markerHeight="10" refX="1" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+                <path d="M0 0 L9 4 L0 8 L2 4Z" :fill="color"></path>
+              </marker>
+            </defs>
+            <g v-for="g in graph.lines" :key="g.id" :data-inside="g.clip||null" :clip-path="g.clip?'url(#clip-'+g.clip+')':null" :class="['wire',{bright:highlight(g),dim:hoverId&&!highlight(g)}]" :style="{color:g.color}">
+              <path :d="g.d" stroke="currentColor" fill="none" :stroke-dasharray="g.dash" :marker-end="'url(#tip-'+g.edge.type+')'"></path>
+              <path class="hit" :d="g.d" fill="none" stroke="transparent" stroke-width="15" @pointerdown.stop @click.stop="inspectLine(g)" @contextmenu.stop.prevent="inspectLine(g)"></path>
+              <circle v-if="g.a.n.id!==g.edge.a" :cx="g.p.x" :cy="g.p.y" r="3.5" fill="#37313a" stroke="currentColor"></circle>
+            </g>
+            <path v-if="linkDraft" :d="linkDraft" stroke="#fff" stroke-width="2" stroke-dasharray="6 5" fill="none"></path>
+          </svg>
+          <button class="line-label" :data-inside="g.clip||null" v-for="g in graph.lines.filter(l=>l.label&&l.showLabel)" :style="{left:g.mid.x+'px',top:g.mid.y+'px',color:g.color}" @pointerdown.stop @click.stop="inspectLine(g)">{{g.label}}</button>
+          <article v-for="r in layout.rects.filter(r=>r.visible!==false)" :key="r.n.id" :data-id="r.n.id" :data-inside="r.insideId||null" tabindex="0"
+            class="node" :class="[types[r.n.kind],{chosen:selected.includes(r.n.id)||areaDraft?.nodes.includes(r.n.id),open:r.open,mini:r.mini,tiny:r.w/(r.z||1)<145,stack:r.n.kind==='容器'&&!r.open,engaged:activeMini===r.n.id&&r.open,locked:r.n.fixed,travelling:movingMember(r.n)||r.insideId&&movingMember(get(r.insideId))}]"
+            :style="[miniBox(r),cardText(r),{'--tint':layout.byId.get(r.n.rowId)?.color||book.tracks[r.n.lane].color}]" :aria-label="r.n.kind+' '+r.n.name"
+            @pointerenter="hoverId=r.n.id" @pointerleave="hoverId=''" @pointerdown.stop="nodeDown($event,r)" @contextmenu.stop.prevent="nodeMenu($event,r.n)"
+            @dblclick.stop="editField(r.n,'text',$event)" @keydown.enter.self.prevent="inspect(r.n.id)">
+            <div class="node-head">
+              <span><glyph :name="r.n.kind==='容器'?'stack':types[r.n.kind]" :size="14"></glyph>{{r.n.kind}}<glyph name="pin" v-if="r.n.fixed" :size="12"></glyph></span>
+              <template v-if="r.n.kind==='容器'">
+                <div v-if="r.open" class="mini-controls">
+                  <button title="缩小内部画布" @pointerdown.stop @dblclick.stop @click.stop="miniZoom(r,.85)"><glyph name="minus" :size="13"></glyph></button>
+                  <button title="适应内部内容" @pointerdown.stop @dblclick.stop @click.stop="miniZoom(r,0)">{{Math.round(r.inside.cam.z*100)}}%</button>
+                  <button title="放大内部画布" @pointerdown.stop @dblclick.stop @click.stop="miniZoom(r,1.18)"><glyph name="plus" :size="13"></glyph></button>
+                </div>
+                <button v-if="!r.mini" class="toggle" @pointerdown.stop @dblclick.stop @click.stop="fold(r.n.id)" :title="r.open?'收起容器':'就地展开'">{{r.open?'收起':'展开'}} <glyph :name="r.open?'minus':'plus'" :size="12"></glyph></button>
+                <button class="enter" @pointerdown.stop @dblclick.stop @click.stop="go(r.n.id)" title="进入容器" :aria-label="'进入'+r.n.name"><glyph name="enter" :size="15"></glyph></button>
+              </template>
+              <button v-else class="edit" @pointerdown.stop @dblclick.stop @click.stop="inspect(r.n.id)" title="查看详情"><glyph name="more" :size="16"></glyph></button>
+            </div>
+            <input v-if="editing?.id===r.n.id&&editing.key==='name'" class="inline" v-model="editing.value" @pointerdown.stop @dblclick.stop aria-label="模块名称" @blur="commitInline" @keydown.stop="nameKey">
+            <div v-else class="node-title">
+              <h2 @dblclick.stop="editField(r.n,'name',$event)" :title="r.n.name">{{r.n.name}}</h2>
+              <button v-if="r.n.kind==='容器'&&!r.open" class="count hud-source" @pointerdown.stop @dblclick.stop
+                 @pointerenter="hud($event,r.n.name,detailCount(r.n.id).parts)" @pointerleave="popup=null"
+                 @focus="hud($event,r.n.name,detailCount(r.n.id).parts)" @blur="popup=null"
+                 @click.stop="inspect(r.n.id)">{{detailCount(r.n.id).label}}</button>
+            </div>
+            <p v-if="!r.open" :title="summary(r)" @dblclick.stop="editField(r.n,'text',$event)">{{summary(r)}}</p>
+            <div class="inside-chain" v-if="!r.open&&!r.mini&&r.n.kind==='容器'&&r.w>=268&&r.h>=158&&chainOf(r.n.id).length">
+              <template v-for="(c,i) in chainOf(r.n.id)" :key="c.id"><span v-if="i">→</span><b :title="c.name">{{c.name}}</b></template>
+            </div>
+            <div v-if="r.open" class="mini-surface" @pointerdown.stop="miniDown($event,r)" @dblclick.stop="addAt('事件',world($event),r)" @contextmenu.stop.prevent="miniMenu($event,r)">
+              <span v-if="!kids(r.n.id).length">双击添加事件 · 右键选择模块</span>
+              <button v-else-if="!layout.rects.some(c=>c.insideId===r.n.id&&c.visible)" @pointerdown.stop @click="miniZoom(r,0)">找回内部内容</button>
+            </div>
+            <span v-for="dir in dirs" :class="['port',dir]" @pointerdown.stop.prevent="startLink($event,r,dir)" @dblclick.stop title="拖向另一张卡片建立连线"></span>
+            <template v-if="!r.mini&&!r.n.fixed">
+              <span v-for="dir in r.n.kind==='容器'?handles:['se']" :class="['grip','grip-'+dir,{handle:dir==='se'}]" @pointerdown.stop.prevent="resizeNode($event,r,dir)" @dblclick.stop title="拖动调整尺寸"></span>
+            </template>
+          </article>
+          <div v-if="marquee" class="marquee" :class="{range:drawReadout,regional:drawReadout?.packed,invalid:drawReadout&&!drawReadout.valid}" :style="boxStyle(marquee)"></div>
+        </div>
+        <div v-if="bandReadout" class="band-size-readout" :style="bandReadout.style">{{bandReadout.text}}</div>
+        <div ref="effects" class="mini-effects" aria-hidden="true" inert></div>
+        <div v-if="!layout.rects.length&&!layout.bands.length&&!layout.areas.length" class="empty-board"><button class="wide" @pointerdown.stop @click="addAt('事件',centerPoint())">＋ 添加第一个事件</button></div>
+      </div>
+      <button class="exit" v-if="focusMode&&!drawingContainer" @click="focus"><glyph name="expand"></glyph>退出专注</button>
+      <div class="selection" v-if="preview">
+        <span>{{preview.changes?'整理预览 · '+preview.changes+' 项移动':'当前布局已对齐'}}</span><button @click="cancelPreview">{{preview.changes?'取消':'返回'}}</button><button v-if="preview.changes" class="primary" @click="applyPreview">应用</button>
+      </div>
+      <div class="selection" v-else-if="bandTargets.length||areaSelection?.groups.length">
+        <span>已选 {{bandTargets.length}} 条分栏</span>
+        <button class="primary" @click="packSelection()">打包分栏 <kbd>Ctrl G</kbd></button>
+        <button @click="clearSelection">取消</button>
+      </div>
+      <div class="selection" v-else-if="multi || selected.length>1">
+        <span>{{selected.length?'已选 '+selected.length+' 项':'框选同层事件'}}</span>
+        <button :disabled="selected.length<2" @click="group(false)">建立容器 <kbd>Ctrl G</kbd></button>
+        <button :disabled="selected.length<2" @click="group(true)">命名并收起</button><button @click="clearSelection">取消</button>
+      </div>
+      <div class="selection" v-else-if="placing&&!drawingContainer">{{['横栏','纵栏'].includes(placing)?'拖出范围或单击放置':'点击空白处放置'}}{{placing}}<button @click="placing=''">取消</button></div>
+      <div class="selection" v-else-if="current&&current.kind==='容器'&&!side.right">
+        <button @click="go(current.id)">进入容器 <glyph name="enter" :size="14"></glyph></button>
+        <button @click="inspect(current.id)">详情</button>
+        <button @click="askDissolve">解散 <kbd>Ctrl ⇧ G</kbd></button>
+        <button class="icon" @click="clearSelection"><glyph name="close"></glyph></button>
+      </div>
+      <footer :inert="!!preview">
+        <div class="legend"><span><i></i>因果</span><span><i></i>伏笔</span><span><i></i>冲突</span><span><i></i>关联</span></div>
+        <div class="dock">
+          <button @click="clearSelection" :class="{active:!multi&&!placing}" title="选择 · 拖动空白处平移"><glyph name="pointer"></glyph>选择</button>
+          <button @click="toggleMulti" :class="{active:multi}" title="多选 · 框选或点选"><glyph name="select"></glyph>多选</button>
+          <span class="sep"></span>
+          <button v-for="(icon,kind) in types" @click="place(kind)" :class="{active:placing===kind}" :title="kind==='容器'?'拖出容器范围，框住分栏可打包':'放置'+kind" :aria-label="kind"><glyph :name="icon"></glyph>{{kind}}</button>
+          <button v-if="!scope" class="add-band" @click.stop="bandMenu" :class="{active:menu?.bands}" title="添加或管理分栏"><glyph name="lanes"></glyph>分栏</button>
+        </div>
+        <div class="zoom">
+          <button title="缩小" @click="zoomAt(.88)"><glyph name="minus" :size="15"></glyph></button>
+          <button title="恢复 100%" @click="zoomAt(1/view.z)">{{Math.round(view.z*100)}}%</button>
+          <button title="放大" @click="zoomAt(1.14)"><glyph name="plus" :size="15"></glyph></button>
+          <span class="sep"></span>
+          <button @click="fitAll(true)" title="适应当前层"><glyph name="expand" :size="15"></glyph><span>适应当前层</span></button>
+        </div>
+      </footer>
+    </section>
+    <aside class="detail panel" v-if="side.right&&!focusMode" aria-label="节点详情" :inert="!!preview">
+      <div class="pane-head"><glyph :name="current?types[current.kind]:'rightPanel'"></glyph><strong>{{current?.kind||'节点'}}详情</strong>
+        <button class="icon" v-if="!narrow" :class="{lit:pins.right}" title="固定或悬浮" @click="pins.right=!pins.right"><glyph name="pin"></glyph></button>
+        <button class="icon" title="收起节点详情" @click="side.right=false"><glyph name="close"></glyph></button>
+      </div>
+      <template v-if="current">
+        <div class="read" :key="current.id">
+          <button class="path" @click="go(current.parent)">{{pathOf(current)}}</button>
+          <input class="title-input" :value="current.name" @change="setField(current,'name',$event.target.value)" aria-label="标题">
+          <h3>{{current.kind==='容器'?'故事摘要':'情节梗概'}}</h3>
+          <button v-if="current.html" class="prose formatted" @click="write(current.id)" title="展开编辑，保留文本格式">{{current.text||'展开编辑'}}</button>
+          <textarea v-else class="prose" :value="current.text" rows="4" placeholder="写下这一幕发生的事…" @change="setField(current,'text',$event.target.value)" aria-label="故事摘要"></textarea>
+          <template v-if="current.kind==='容器'">
+            <div class="group-btn"><button class="toolbtn" @click="fold(current.id)">{{opened.includes(current.id)?'收起内容':'就地展开'}}</button><button class="toolbtn" @click="go(current.id)">进入容器 ↗</button></div>
+            <h3>内部情节 <small>{{kids(current.id).length}}</small></h3>
+            <button v-for="n in kids(current.id)" class="row" @click="reveal(n.id)"><glyph :name="types[n.kind]" :size="14"></glyph>{{n.name}}<glyph name="chevron" :size="13"></glyph></button>
+          </template>
+          <template v-if="!current.parent">
+            <h3>分栏归属</h3>
+            <button class="wide" @click="assignment(current)"><glyph name="lanes" :size="14"></glyph>{{[rawBand(current.rowId)?.title,rawBand(current.colId)?.title].filter(Boolean).join(' × ')||'自由画布'}} · 调整</button>
+          </template>
+          <h3>关联章节</h3>
+          <select class="field" :value="current.col" @change="setField(current,'col',+$event.target.value)">
+            <option value="-1">未分章</option>
+            <option v-for="(c,i) in book.chapters" :value="i">第{{numbers[i]}}章 · {{c.name}}</option>
+          </select>
+          <h3>故事关系 <small>{{connected.length}}</small></h3>
+          <button v-for="rel in connected" class="row" @click="reveal(rel.id)"><small :style="{color:colors[rel.type]}">{{rel.type}} {{rel.dir}}</small>{{get(rel.id)?.name}}<glyph name="chevron" :size="13"></glyph></button>
+          <p class="muted" v-if="!connected.length">拖动卡片边缘的端口来连线</p>
+          <button class="wide" @click="setField(current,'fixed',!current.fixed)"><glyph name="pin" :size="15"></glyph>{{current.fixed?'取消固定':'固定位置'}}</button>
+          <button class="wide" v-if="current.kind==='容器'" @click="askDissolve">解散容器</button>
+        </div>
+        <button class="wide primary" @click="write(current.id)"><glyph name="text" :size="16"></glyph>展开编辑</button>
+      </template>
+      <div v-else class="nothing"><glyph name="event" :size="34"></glyph><h2>选择一段情节</h2>在这里查看摘要、章节与故事关系</div>
+      <div v-if="pins.right&&!narrow" class="divider" @pointerdown="resizePane($event,'right')"></div>
+    </aside>
+  </main>
+  <div v-if="menu" class="menu panel" :style="{left:menu.x+'px',top:menu.y+'px'}">
+    <template v-if="menu.area">
+      <button @click="editArea(menu.area)">重命名</button>
+      <button @click="unpack(menu.area.id)" title="保留内部内容及连线">解除打包</button>
+    </template>
+    <template v-else-if="menu.bands">
+      <button v-for="(icon,k) in {横栏:'rowIcon',纵栏:'colIcon'}" @click="startBand(k)"><glyph :name="icon" :size="16"></glyph>新建{{k}}</button>
+      <button @click="manage()"><glyph name="gear" :size="16"></glyph>分栏管理</button>
+      <button @click="toggleLanes();menu=null">{{prefs.lanes?'隐藏':'显示'}}分栏</button>
+    </template>
+    <template v-else-if="menu.node">
+      <button v-if="!menu.node.parent" @click="assignment(menu.node)"><glyph name="lanes" :size="16"></glyph>分栏归属</button>
+      <button @click="inspect(menu.node.id)">查看详情</button>
+      <button @click="write(menu.node.id)">展开编辑</button>
+      <button v-if="menu.node.kind==='容器'" @click="go(menu.node.id)">进入容器</button>
+      <button @click="setField(menu.node,'fixed',!menu.node.fixed);menu=null">{{menu.node.fixed?'取消固定':'固定位置'}}</button>
+      <button v-if="menu.node.kind==='容器'" @click="askDissolve">解散容器 <kbd>Ctrl ⇧ G</kbd></button>
+      <button class="danger" @click="show('移除模块')">移除{{menu.node.kind}}</button>
+    </template>
+    <template v-else>
+      <button v-for="(icon,kind) in types" @click="addAt(kind,menu.at,menu.host)"><glyph :name="icon" :size="15"></glyph>{{kind==='容器'?'框选创建容器':'添加'+kind}}</button>
+      <button v-if="!menu.host&&!scope" @click="manage()">分栏管理</button>
+      <button v-if="!menu.host" @click="toggleMulti">框选多个模块</button>
+    </template>
+  </div>
+  <div class="shade" v-if="modal" @pointerdown.self="closeModal">
+    <section class="dialog panel" role="dialog" aria-modal="true" :aria-label="modal" :class="{writing:modal==='展开编辑',managing:modal==='分栏管理'}">
+      <header class="pane-head"><h2>{{modal}}</h2><button class="icon" @click="closeModal" aria-label="关闭"><glyph name="close"></glyph></button></header>
+      <div class="dialog-body">
+        <template v-if="modal==='分栏管理'">
+          <div class="band-new">
+            <button v-for="(glyph,kind) in {横栏:'rowIcon',纵栏:'colIcon'}" @click="startBand(kind)" class="toolbtn"><glyph :name="glyph" :size="17"></glyph>新建{{kind}}</button>
+          </div>
+          <p class="muted">抓住栏头移动，拖动边缘调整大小。用底部「容器」框住栏头和内容，可打包成一幕或一条故事线。</p>
+          <div v-if="groupList.length" class="area-list">
+            <h3>分栏容器</h3>
+            <div class="area-row" v-for="g in groupList" :style="{paddingLeft:Math.min(g.depth,6)*16+'px'}">
+              <button class="icon" @click="toggleArea(g)" :title="g.closed?'展开':'收起'"><glyph :name="g.closed?'chevron':'down'" :size="14"></glyph></button>
+              <button @click="revealArea(g.id)" title="在画布中定位"><glyph name="stack" :size="15"></glyph>{{g.name}}<small>{{areaStats(g)}}</small></button>
+              <button @click="editArea(g)">改名</button>
+            </div>
+          </div>
+          <div class="matrix-list">
+            <div v-for="(title,axis) in {row:'横栏',col:'纵栏'}">
+              <h3>{{title}}</h3>
+              <div v-for="b in choices(axis)" class="band-item">
+                <button class="icon" :title="folded.includes(b.id)?'展开':'收起'" @click="foldBand(b)"><glyph :name="folded.includes(b.id)?'chevron':'down'" :size="14"></glyph></button>
+                <button class="band-link" @click="editBand(b)"><i :style="{background:b.color}"></i><span>{{b.title}} <small>{{b.sub}}</small></span></button>
+              </div>
+              <button class="wide" @click="startBand(title)"><glyph name="plus" :size="14"></glyph>添加{{title}}</button>
+            </div>
+          </div>
+          <label class="setting">显示分栏<input type="checkbox" v-model="prefs.lanes"></label>
+        </template>
+        <template v-else-if="modal==='横栏设置'||modal==='纵栏设置'">
+          <div class="band-sample" :style="bandStyle({...form,x:0,y:0,w:0,h:0})"><strong>{{form.title}}</strong><small>{{form.sub}}</small></div>
+          <div class="fields">
+            <label>名称<input class="field" v-model="form.title" placeholder="输入任意名称"></label>
+            <label>副标题<input class="field" v-model="form.sub" placeholder="可选"></label>
+          </div>
+          <label>说明<input class="field" v-model="form.note" placeholder="悬停栏名时显示"></label>
+          <div class="fields">
+            <label>字体<select v-model="form.font" class="field"><option value="serif">宋体</option><option value="sans">黑体</option></select></label>
+            <label>字号<input type="number" class="field" min="11" max="36" v-model.number="form.size"></label>
+            <label class="swatch">文字颜色<input type="color" v-model="form.color"></label>
+            <label class="swatch">背景颜色<input type="color" v-model="form.fill"></label>
+            <label class="range">背景不透明度 <input type="range" min="0" max="90" v-model.number="form.opacity"> {{form.opacity}}%</label>
+            <label>边框<select v-model="form.style" class="field"><option value="solid">实线</option><option value="dashed">虚线</option><option value="dotted">点线</option><option value="none">无</option></select></label>
+            <label>粗细<input type="number" class="field" min="0" max="6" v-model.number="form.weight"></label>
+            <label class="swatch">边框颜色<input type="color" v-model="form.stroke"></label>
+            <label class="swatch">圆角<input type="number" class="field" min="0" max="38" v-model.number="form.radius"></label>
+          </div>
+          <div class="dialog-foot"><button class="danger" @click="removeBand(form.id)">移除分栏</button><button class="toolbtn" @click="closeModal">取消</button>
+          <button class="toolbtn primary" @click="commitBand">应用设置</button></div>
+        </template>
+        <template v-else-if="modal==='分栏归属'">
+          <h3>{{get(form.id)?.name}}</h3>
+          <p class="muted">修改归属会影响收展和整理，保留当前坐标及关联章节。</p>
+          <div class="fields">
+            <label v-for="(name,axis) in {row:'横栏',col:'纵栏'}">{{name}}
+              <select class="field" v-model="form[axis+'Id']"><option value="">无</option>
+              <option v-for="b in choices(axis)" :value="b.id">{{b.title}}</option></select>
+            </label>
+          </div>
+          <div class="dialog-foot"><button class="toolbtn" @click="form.rowId=form.colId=''">清除归属</button><button class="toolbtn" @click="closeModal">取消</button><button class="toolbtn primary" @click="setAssignment">确认归属</button></div>
+        </template>
+        <template v-else-if="modal==='跨层搜索'">
+          <label class="input-search"><glyph name="search"></glyph><input ref="search" v-model="query" placeholder="搜索标题、正文或容器…"></label>
+          <button v-for="n in results" class="result" @click="reveal(n.id)"><glyph :name="types[n.kind]"></glyph><span>{{n.name}}<small>{{pathOf(n)}} · {{n.kind}}</small></span><glyph name="enter"></glyph></button>
+          <p v-if="!results.length">没有匹配的内容</p>
+        </template>
+        <template v-else-if="modal==='大纲实验室'">
+          <h3>照夜令 · 五章故事演练</h3>
+          <p>沈砚带着父亲留下的半张粮票进京。沿主角线读完五章，再展开「王城伏击」，看密令如何引他追到西仓。</p>
+          <div class="group-btn"><button class="toolbtn primary" @click="reveal('ambush')" v-if="get('ambush')">定位王城伏击</button><button class="toolbtn" @click="show('画布设置')">画布设置</button></div>
+          <dl><template v-for="item in tips"><dt>{{item[0]}}</dt><dd>{{item[1]}}</dd></template></dl>
+          <p class="muted">本页仅操作虚构样书，修改保存在此浏览器。可随时恢复初始故事。</p>
+          <button class="wide" @click="show('恢复初始故事')"><glyph name="undo"></glyph>恢复初始故事</button>
+        </template>
+        <template v-else-if="modal==='画布设置'">
+          <label v-for="item in switches" class="setting">{{item[1]}}<input type="checkbox" v-model="prefs[item[0]]"></label>
+          <button class="wide" @click="overview">收起本层并总览</button>
+          <button class="wide" @click="show('大纲实验室')">操作说明与恢复初始故事</button>
+        </template>
+        <template v-else-if="modal==='展开编辑'">
+          <small>{{pathOf(get(form.id))}}</small>
+          <input class="title-input" v-model="form.name" placeholder="标题" aria-label="编辑标题">
+          <div class="format">
+            <button v-for="cmd in formats" @mousedown.prevent="format(cmd[0])">{{cmd[1]}}</button>
+            <button @mousedown.prevent="format('link')">关系链接</button>
+          </div>
+          <div class="rich" contenteditable="true" role="textbox" aria-label="编辑内容" ref="rich" @paste.prevent="paste" @click="followLink"></div>
+          <div class="dialog-foot"><button class="toolbtn" @click="closeModal">取消</button><button class="toolbtn primary" @click="saveText">保存并返回</button></div>
+        </template>
+        <template v-else-if="modal==='故事关系'">
+          <section v-for="l in lineList" class="rel">
+            <div class="group-btn"><button class="toolbtn" @click="reveal(l.a)">{{get(l.a).name}}</button>→<button class="toolbtn" @click="reveal(l.b)">{{get(l.b).name}}</button></div>
+            <label>关系类型<select class="field" :value="l.type" @change="setField(l,'type',$event.target.value)"><option v-for="(color,k) in colors">{{k}}</option></select></label>
+            <label>线条标签<input class="field" :value="l.label" @change="setField(l,'label',$event.target.value)" maxlength="10"></label>
+            <button class="wide danger" @click="removeEdge(l)">删除这条连线</button>
+          </section>
+        </template>
+        <template v-else-if="modal==='命名并收起'">
+          <input ref="groupName" v-model="form.name" class="field" placeholder="容器名称" @keydown.enter="makeGroup(true)">
+          <textarea class="field" v-model="form.text" rows="3" placeholder="一句话摘要"></textarea>
+          <button class="wide primary" @click="makeGroup(true)">建立并收起</button>
+        </template>
+        <template v-else-if="modal==='解散容器'">
+          <p>将「{{current.name}}」里的 {{kids(current.id).length}} 个直属模块移到上一层，保留嵌套和连线。{{keepNote?'容器自身的内容和关系将留在同名便签中。':''}}</p>
+          <button class="wide primary" @click="dissolve">确认解散</button>
+        </template>
+        <template v-else-if="modal==='移除模块'||modal==='恢复初始故事'">
+          <p v-if="modal==='移除模块'">移除「{{current.name}}」{{desc(current.id).length?'和其中的 '+desc(current.id).length+' 个模块':''}}及相关连线？</p>
+          <p v-else>恢复五章故事、布局和浏览设置？本次实验的修改将被重置。</p>
+          <div class="dialog-foot"><button class="toolbtn" @click="closeModal">取消</button><button class="toolbtn primary" @click="confirmAction">确认{{modal}}</button></div>
+        </template>
+        <template v-else-if="modal==='正文'">
+          <div class="chapter-tabs"><button v-for="(c,i) in book.chapters" :class="{lit:chapter===i}" @click="chapter=i">第{{numbers[i]}}章</button></div>
+          <h2>{{book.chapters[chapter].name}}</h2><p class="excerpt">{{book.chapters[chapter].body}}</p>
+          <h3>本章大纲</h3>
+          <button class="row" v-for="n in book.nodes.filter(n=>n.col===chapter)" @click="reveal(n.id)">{{n.name}}<small>{{n.kind}}</small></button>
+        </template>
+        <template v-else-if="modal==='故事统计'">
+          <h3>照夜令 · {{book.chapters.length}} 章 · {{book.edges.length}} 条关系</h3>
+          <div v-for="(icon,k) in types" class="row"><glyph :name="icon"></glyph>{{k}}<b>{{book.nodes.filter(n=>n.kind===k).length}}</b></div>
+        </template>
+        <template v-else-if="modal==='书架'">
+          <h2>照夜令</h2><p>一封遗书，两张残票，五章风雪。跟随沈砚、陆衡和顾棠的三条线索，重查北境赈粮失踪案。</p>
+          <button class="wide primary" @click="closeModal">继续编排大纲</button>
+        </template>
+        <template v-else>
+          <div v-for="item in archive" class="archive"><h3>{{item.name}}</h3><p>{{item.about||item.text}}</p><button class="toolbtn" v-if="item.target" @click="reveal(item.target)">定位相关情节 ↗</button></div>
+          <p v-if="!archive.length">暂无条目</p>
+        </template>
+      </div>
+    </section>
+  </div>
+  <div v-if="popup?.paths" class="path-pop" role="tooltip" @pointerenter="keepPin" @pointerleave="hidePin" :style="{left:popup.x+'px',top:(popup.above?popup.top:popup.y)+'px',width:popup.width+'px',maxHeight:popup.maxH+'px',transform:popup.above?'translateY(-100%)':''}">
+    <div class="path-heading"><glyph name="lanes" :size="15"></glyph>{{popup.title}}<small>单击节点展开</small></div>
+    <div v-for="path in popup.paths" :key="path.id" class="path-grid">
+      <div class="path-side incoming">
+        <div v-for="edge in path.prev" :key="edge.id" class="path-step" :style="{'--edge':colors[edge.type]}">
+          <span>{{edge.peer}}</span><div class="path-arrow"><small>{{edge.type}}</small><i></i><em v-if="edge.via">{{edge.via}}</em></div>
+        </div>
+        <small v-if="!path.prev.length">起点</small>
+      </div>
+      <strong>{{path.title}}</strong>
+      <div class="path-side outgoing">
+        <div v-for="edge in path.next" :key="edge.id" class="path-step" :style="{'--edge':colors[edge.type]}">
+          <div class="path-arrow"><small>{{edge.type}}</small><i></i><em v-if="edge.via">{{edge.via}}</em></div><span>{{edge.peer}}</span>
+        </div>
+        <small v-if="!path.next.length">终点</small>
+      </div>
+    </div>
+  </div>
+  <div v-else-if="popup" role="tooltip" class="hud" :style="{left:popup.x+'px',top:(popup.above?popup.top:popup.y)+'px',transform:popup.above?'translateY(-100%)':''}"><strong>{{popup.title}}</strong><div v-for="line in popup.lines">{{line}}</div></div>
+  <div v-if="toast" class="toast" role="status">{{toast}}</div>
+</div>
+</div>
+<script src="../../node_modules/vue/dist/vue.global.prod.js"></script>
+<script type="module" src="lab.js"></script>
+</body>
+</html>
