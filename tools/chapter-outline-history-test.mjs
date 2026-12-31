@@ -445,6 +445,7 @@ for (const linked of [false, true]) {
 function canvasTools() {
   return {
     quickPanel:{value:null}, hand:{value:false}, handDragging:{value:false},
+    sketchActive:{value:false},sketchLayer:{value:null},
     cancelGesture:null, arrange:{key:()=>false}, canvasToolShortcut
   }
 }
@@ -481,6 +482,7 @@ test('幻流撤销先中止手势，再恢复历史。应用 AI 结果期间不�
   const calls = []
   const work = { aiApplying: true, olnodeUndo: () => calls.push('undo'), olnodeRedo: () => calls.push('redo') }
   const { applyCanvasHistory } = isolate('components/skins/latent/outline/OutlineCanvas.vue', ['applyCanvasHistory'], {
+    ...canvasTools(),
     work, historyDisabled:{}, composition:{clear:noop}, boardPreview:{}, cancelGesture: () => calls.push('cancel'), placement: { cancel: noop },
     closeFloaters: noop, picked: new Set(), drawerId: {}, selectedEdgeKey: {}, selectedJunctionKey: {}, flowMode: {}
   })
@@ -556,6 +558,13 @@ test('速查、抓手和多选交互期间，快捷键不误操作原单选卡',
   tools.handDragging.value=true
   press('ArrowLeft')
   tools.handDragging.value=false
+  tools.sketchActive.value=true
+  const strokes=[]
+  tools.sketchLayer.value={shortcut:e=>{strokes.push(e.key);return false}}
+  press('Delete')
+  press('ArrowDown')
+  assert.deepEqual(strokes,['Delete','ArrowDown'])
+  tools.sketchActive.value=false
   press('ArrowRight')
   assert.deepEqual(calls,['ArrowRight'])
 })

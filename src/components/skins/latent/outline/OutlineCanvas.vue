@@ -4,11 +4,21 @@
 <script setup>
 import { translationGroup } from '../../../outline/outline-scope.js'
 import OutlineQuickPanel from './OutlineQuickPanel.vue'
-import OutlineIdeas from './OutlineIdeas.vue'
+import { visibleBandRect } from './outline-bands.js'
+import { defineAsyncComponent } from 'vue'
+const OutlineExport = defineAsyncComponent(()=>import('./OutlineExport.vue'))
+const OutlineIdeas = defineAsyncComponent(()=>import('./OutlineIdeas.vue'))
+const OutlineCitation = defineAsyncComponent(()=>import('./OutlineCitation.vue'))
+import { citationSummary, visibleCardSummary } from './outline-citation.js'
 import OutlineFrames from './OutlineFrames.vue'
 import { frameAt, frameCamera, useOutlineFrames } from './useOutlineFrames.js'
-import OutlineStoryTemplates from './OutlineStoryTemplates.vue'
+const OutlineStoryTemplates = defineAsyncComponent(()=>import('./OutlineStoryTemplates.vue'))
+const OutlineCanvasImages = defineAsyncComponent(()=>import('./OutlineCanvasImages.vue'))
+import OutlineCover from './OutlineCover.vue'
+import { coverOf } from './outline-cover.js'
 import OutlineTrace from './OutlineTrace.vue'
+import OutlineSketch from './OutlineSketch.vue'
+import { projectSketches, sketchBounds } from './outline-sketch.js'
 import { useOutlineTrace } from './useOutlineTrace.js'
 import { canvasToolShortcut, miniWheelAction, repeatableTool, zoomAtCenter } from './outline-tool-actions.js'
 import { nearPointer, canPlaceDraft } from './outline-placement.js'
@@ -22,7 +32,7 @@ import { normalizeCanvasOpacity } from '../../../../services/canvas-appearance.j
 import { computed, ref, shallowRef, reactive, watch, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, inject } from 'vue'
 import { useWorkStore } from '../../../../stores/work'
 import { usePanZoom, arrowHeadDir } from '../../../../services/graphview'
-import { parseTokens, findByTitle, targetById, parseTarget, jumpTo, KIND_LABEL } from '../../../../services/doublelinks'
+import { parseTokens, findByTitle, targetById, parseTarget, previewFor, jumpTo, KIND_LABEL } from '../../../../services/doublelinks'
 import {
   relayoutAll, effSize, freeSpotFor,
   relColor, cycleArrow, nextShape, SHAPE_LABEL,
@@ -131,6 +141,7 @@ watch(focused, async (focus) => {
   if (!focus) focusOrigin = null
 }, {flush:'sync'})
 function selectTool(kind) {
+  sketchActive.value=false
   if (repeatableTool(kind) && placementDraft.value?.kind === kind) {
     repeatPlacement.value = !repeatPlacement.value
     return
@@ -146,14 +157,20 @@ const moreActions = computed(() => [
     {label:'整理', key:'tidy', disabled:scopeEmpty.value},
     {label:'收起总览', key:'overview', disabled:bookEmpty.value}
   ] : []),
-  {label:'剧情结构模板',key:'templates'},
   {label:'搜索全部层级',key:'search'},
   {label:'取景框',key:'frames'},
   ...(frames.canBack ? [{label:'返回上个视角　Alt + ←',key:'back'}] : []),
   ...(frames.canForward ? [{label:'前进　Alt + →',key:'forward'}] : []),
-  {label:'快捷键速查　?',key:'help'},
+  {type:'divider',key:'story-tools'},
   {label:'剧情推演',key:'ideas',disabled:!canStartIdeas.value},
   {label:'剧情追踪',key:'trace',disabled:bookEmpty.value},
+  {label:'剧情结构模板',key:'templates'},
+  {type:'divider',key:'art-tools'},
+  {label:'添加参考图',key:'image'},
+  {label:sketchActive.value?'退出草图批注':'草图批注',key:'sketch'},
+  {label:'导出画布…',key:'export'},
+  {type:'divider',key:'view-tools'},
+  {label:'快捷键速查　?',key:'help'},
   {label:'画布设置',key:'settings'}
 ])
 const quickPanel = shallowRef(null)
@@ -175,6 +192,9 @@ function openChapters(mini = null) {
   quickPanel.value = {mode:'chapters',owner:work.work?.id,scope:scopeId.value,mini}
 }
 function runMoreAction(key) {
+  if (key === 'export') return openCanvasExport()
+  if (key==='sketch') return toggleSketch()
+  sketchActive.value=false
   if (key==='ideas') return openIdeas(work.selOlnodeId)
   if (key === 'frames' && !frameBlocked()) {
     placement.cancel()
@@ -182,6 +202,7 @@ function runMoreAction(key) {
   }
   if (key === 'back' || key === 'forward') frames.travel(key)
   if (key === 'templates') openStories()
+  if (key === 'image') openCanvasImages()
   if (key === 'trace') {
     placement.cancel()
     trace.open()
@@ -411,6 +432,27 @@ const bandCards = computed(() => boardCards.value.map(c =>
   areaProjection.value.hiddenIds.has(c.id) ? {...c, areaHidden:true} : c))
 const visNodes = computed(() => scene.value.layer)
 const miniItems = computed(() => scene.value.mini.items)
+const sketchActive=ref(false), sketchLayer=ref(null)
+const sketchPositions=computed(()=>new Map(visNodes.value.map(n=>[n.id,rectOf(n)])))
+const sketchNames=computed(()=>sketchActive.value ? visNodes.value.map(n=>({id:n.id,title:labelOf(n)})) : [])
+const projectedSketches=computed(()=>{
+  if (!reading.value || work.canvasPrefs.sketchHidden || !board.value.sketches?.length) return []
+  const rows=board.value.sketches
+  return projectSketches(rows,scopeId.value,rows.some(row=>row.anchorId)?sketchPositions.value:null)
+})
+function toggleSketch() {
+  if (sketchActive.value) {sketchActive.value=false;return}
+  if (cancelGesture || quickPanel.value || editText.value || branchDropMenu.value || longEditor?.active.value) return
+  if (viewMulti.value) toggleMulti()
+  placement.cancel()
+  composition.clear()
+  closeFloaters()
+  trace.close()
+  ideaOwner.value=''
+  activeMiniId.value=null
+  selectedEdgeKey.value=selectedJunctionKey.value=null
+  sketchActive.value=true
+}
 const scopeEmpty = computed(() => !visNodes.value.length && !miniItems.value.length &&
   !boardData.bands.value.length && !areaProjection.value.areas.length)
 const miniViews = computed(() => {
@@ -1588,6 +1630,7 @@ const bounds = computed(() => {
     y1 = Math.max(y1, r.y + r.h)
   }
   for (const rect of boardData.bounds.value) eat(rect)
+  for (const row of projectedSketches.value) eat(sketchBounds(row))
   for (const n of visNodes.value) eat(rectOf(n))
   for (const item of miniItems.value) if (!item.local) eat(rectOf(item.node) || item.rect)
   for (const s of sats.value) eat({ x: s.x, y: s.y, w: 150, h: 22 })
@@ -1731,6 +1774,47 @@ const scopeColor = computed(() => {
   return n?.color || '#6e8c79'
 })
 const scopeKey = (id) => id || 'root'
+// 只在作者请求预览时投影当前层，使用现有路由和小画布裁剪框，不重新编排或展开任何节点。
+function openCanvasExport() {
+  if (quickPanel.value || frameBlocked()) return
+  placement.cancel()
+  const owner=work.work, scope=scopeId.value, viewport=viewportSize()
+  const view=frameAt(owner.id,scope,{tx:tx.value,ty:ty.value,zoom:zoom.value},viewport)
+  if (!view) return
+  const clips=new Map(miniGroups.value.map(g=>[g.id,g.rect]))
+  const flatten=(node,clipId=null)=>{
+    const expanded=node.kind==='container' && isExpanded(node.id)
+    return {id:node.id,kind:node.kind,shape:node.shape,color:node.color,expanded,
+      rect:rectOf(node),clipId,clip:clips.get(clipId),cover:coverOf(node),title:labelOf(node),
+        summary:visibleCardSummary(node,expanded,{container:containerSummary,card:cardSummary,plain:plainText,sub:subOf})}
+  }
+  const nodes=[...visNodes.value.map(n=>flatten(n)),...miniItems.value.map(m=>flatten(m.node,m.clipId))]
+  const groups=new Map(edges.value.map(e=>[e.key,{
+    fromId:e.fromId,toId:e.toId,clip:clips.get(e.clipId),heads:[],junctions:[],
+    a:e.a,b:e.b,pts:e.pts,c1:e.c1,c2:e.c2,d:e.dTrim||e.d,mid:e.mid,label:e.label,
+    color:e.color,width:relEdgeWidth(e.rel),dashed:e.dashed,blocked:e.status==='blocked'
+  }]))
+  const decor=edgeDecor.value
+  decor.origins.forEach((edge,i)=>groups.get(edge.key)?.heads.push(decor.heads[i]))
+  for (const j of junctionItems.value) groups.get(j.edgeKey)?.junctions.push(j)
+  const folded=new Set(foldedBands.value)
+  const blocks=[
+    ...areaProjection.value.areas.map(a=>({rect:a.frame,title:a.title})),
+    ...boardData.bands.value.map(b=>({rect:visibleBandRect(b,folded.has(b.id)),title:b.title,color:b.style?.stroke})),
+    ...boardData.cells.value.pins.map(p=>({rect:p,title:String(p.members.length),pin:true}))
+  ]
+  const selected=viewMulti.value?[...picked]:[work.selOlnodeId]
+  const selection=new Set(selected.filter(id=>id && scene.value.visibleIds.has(id)))
+  const request={
+    mode:'export',title:owner.title+'-'+scopeTitle.value,
+    current:()=>work.work===owner && scopeId.value===scope && quickPanel.value===request,
+    scene:{view,viewport,nodes,blocks,edges:[...groups.values()],selection,
+      proxies:[...scene.value.proxies.keys()],frames:frames.saved.filter(f=>f.scopeId===scope),
+      multi:viewMulti.value,dark:document.body.dataset.nsPanelTheme!=='light',
+      dots:dotsVisible.value,sketches:projectedSketches.value,hasImages:nodes.some(n=>n.cover)}
+  }
+  quickPanel.value=request
+}
 let navigationRevision = 0
 function frameBlocked() {
   return !canvasEl.value || !work.work || work.aiApplying || ui.autosave?.restoring ||
@@ -2296,6 +2380,7 @@ const embeddedText = computed(()=>{
   return reading.value && Array.isArray(scope?.textboxes) ? scope.textboxes : []
 })
 function onWheelC(e) {
+  if (sketchActive.value && sketchLayer.value?.busy()) return
   if (marquee.value || drawBox.value || boardPreview.value || handDragging.value) return
   const view = miniViews.value.get(activeMiniId.value)
   if (view && miniContains(view.rect, canvasPt(e))) {
@@ -2312,10 +2397,13 @@ function createAt(kind) {
   const st = blankCtx.value
   blankCtx.value = null
   if (!st) return
+  if (kind==='sketch') return toggleSketch()
+  if (kind==='image') return openCanvasImages(null,{point:{x:st.px,y:st.py}})
   if (features.value.containers && kind==='container') return composition.begin(kind)
   addNodeAt(kind, { x: st.px, y: st.py }, kind === 'note' ? { title: '新便签' } : {})
 }
 function applyCanvasHistory(direction) {
+  if (sketchActive.value && sketchLayer.value?.busy()) {sketchLayer.value.cancel();return}
   if (work.aiApplying || historyDisabled.value) return
   placement.cancel()
   cancelGesture?.()
@@ -2378,6 +2466,15 @@ function onKey(e) {
       !document.querySelector('.n-modal,.n-dropdown-menu,.oc-modal-backdrop')) {
     e.preventDefault()
     toggleFocus()
+    return
+  }
+  if (sketchActive.value) {
+    // Delete 和方向键不能穿透草图作用到上次选中的事件。
+    if (!sketchLayer.value?.shortcut(e) && (e.ctrlKey||e.metaKey) &&
+        ['y','z'].includes(e.key.toLowerCase()) && !e.target?.closest?.('input,textarea,[contenteditable=true]')) {
+      e.preventDefault()
+      applyCanvasHistory(e.key.toLowerCase()==='z' && !e.shiftKey?'undo':'redo')
+    }
     return
   }
   if (e.key === 'Escape') {
@@ -2489,6 +2586,19 @@ function applyColor(c) {
   if (ctxMenu.value) work.olnodeSetColor(ctxMenu.value.nodeId, c)
 }
 const ctxNode = computed(() => (ctxMenu.value ? nodeById(ctxMenu.value.nodeId) : null))
+function moduleAction(action) {
+  const n=ctxNode.value
+  ctxMenu.value=null
+  if(!n || !canMoveCard(n)||boardDisabled.value)return
+  if(action==='convert'&&n.kind==='note'&&!n.readerCover?.reference) {
+    if(!work.olnodeApplyBoard(boardData.current.value,[{id:n.id,kind:'event',status:n.status||'planned'}]))
+      window.$msg?.warning('卡片已变化，未转换')
+  } else if(action==='split'&&n.text)openStories(false,n.text)
+  else if(action==='reference'&&n.kind==='cite'){
+    const owner=work.work,board=boardData.current.value
+    quickPanel.value={mode:'reference',node:n,board,valid:()=>owner===work.work&&boardData.current.value===board&&canMoveCard(n)&&!boardDisabled.value}
+  }
+}
 function ctxAct(kind) {
   const n = ctxNode.value
   if (!n) return
@@ -3315,10 +3425,26 @@ function labelOf(n) {
   if (n.kind === 'cite') {
     const parsed = parseTarget(n.refId)
     const t = parsed ? targetById(parsed.kind, parsed.id) : null
-    return n.title || t?.title || '引用卡'
+    return (n.citeDisplay?.follow && t?.title) || n.title || t?.title || '引用卡'
   }
   const first = (n.text || '').split('\n').find((x) => x.trim())
   return n.title || (first || '').trim().slice(0, 40) || '（空模块）'
+}
+// 按来源缓存响应式摘要，拖动或缩放时不重复解析富文本。
+const citeSummaries = new Map()
+watch(()=>work.work?.id,()=>citeSummaries.clear())
+function cardSummary(n){
+  if(n.kind==='volume')return subOf(n)
+  if(n.kind!=='cite')return plainText(n).trim()
+  return citationSummary(n,()=>plainText(n).trim(),()=>liveSummary(n),()=>subOf(n))
+}
+function liveSummary(n) {
+  if(!citeSummaries.has(n.refId)){
+    if(citeSummaries.size>=160)citeSummaries.delete(citeSummaries.keys().next().value)
+    const target=parseTarget(n.refId)
+    citeSummaries.set(n.refId,computed(()=>previewFor(target)?.body?.slice(0,280)||'来源暂不可用'))
+  }
+  return citeSummaries.get(n.refId).value
 }
 function subOf(n) {
   if (n.kind === 'anchor') {
@@ -3566,6 +3692,9 @@ function confirmPlacement(event) {
 }
 const placement = useOutlinePlacement({ canvasPoint: canvasPt, nodeSize: newNodeSize, snap, create: createPlacedNode })
 const { draft: placementDraft, ghost: placementGhost } = placement
+watch([quickPanel,drawTool,placementDraft,viewMulti],values=>{
+  if (values.some(Boolean)) sketchActive.value=false
+})
 watch(placementDraft, draft => { if (!draft) repeatPlacement.value = false })
 const placementTool = computed(() => ADD_TOOLS.find(tool => tool.kind === placementDraft.value?.kind))
 function startPlacement(kind, fields = {}) {
@@ -3585,6 +3714,7 @@ function startPlacement(kind, fields = {}) {
   placement.start({ ...newNodeFields(kind), ...fields })
 }
 watch([scopeId, () => work.work?.id], () => {
+  sketchActive.value=false
   placement.cancel()
   releaseHand()
   quickPanel.value=null
@@ -3627,7 +3757,66 @@ function onCitePick(t) {
   citePick.value = null
   if (st) work.olnodeSetCite(st.nodeId, t)
 }
-function openStories(save = false) {
+/* 画布插图与参考便签。选择文件或等待图片解码时，继续核对最初的作品、层级和节点。 */
+function openCanvasImages(node = null, { show = false, files, point, host } = {}) {
+  if (!work.work || !canvasEl.value || quickPanel.value || boardPreview.value || cancelGesture ||
+      tidyPreview.value || longEditor?.active.value || editText.value || branchDropMenu.value) return
+  if (node && node !== nodeById(node.id)) return
+  placement.cancel()
+  if (drawTool.value) composition.clear()
+  closeFloaters()
+  ctxMenu.value = blankCtx.value = null
+  const owner = work.work, scope = scopeId.value, current = boardData.current.value
+  const size = viewportSize()
+  const location = point || { x:(size.w/2-tx.value)/zoom.value,y:(size.h/2-ty.value)/zoom.value }
+  const rect = node && rectOf(node)
+  const parentId = host?.id || scope
+  const valid = () => canvasActiveBound && scopeId.value === scope && boardData.current.value === current &&
+    !boardDisabled.value && !boardPreview.value && (!host || nodeById(host.id) === host)
+  function add(readerCover) {
+    if (!valid() || work.work !== owner || !work.olnodeCanWrite(parentId)) return false
+    const occupied = host ? work.olnodes.filter(n=>n.parentId===parentId && !n.deletedAt)
+      .map(n=>({x:n.canvasX ?? 0,y:n.canvasY ?? 0,...sizeOf(n)})) : boardCards.value
+    const size = {w:252,h:176}
+    const spot = host ? freeSpotFor(occupied,size,location.x-size.w/2,location.y-size.h/2)
+      : nearPointer(location,size,occupied,{x:(12-tx.value)/zoom.value,y:(12-ty.value)/zoom.value,
+          w:(viewportSize().w-24)/zoom.value,h:(viewportSize().h-24)/zoom.value})
+    const row = {id:uid(),kind:'note',parentId,readerCover,title:readerCover.alt || '参考图',
+      canvasX:spot.x,canvasY:spot.y,...size}
+    const board = host ? current : composition.membership(row,{...spot,...size})
+    const plan = planLinkedNode(work.olnodes,row,null,{board,uid})
+    if (!plan || !work.olnodeApplyBoard(plan.board,plan.nodePatch)) return false
+    if (viewMulti.value) toggleMulti()
+    work.selOlnodeId = row.id
+    if (host) nextTick(()=>fitMini(host.id))
+    else if (spot.x*zoom.value+tx.value+size.w*zoom.value>viewportSize().w)
+      centerOn(spot.x+size.w/2,spot.y+size.h/2)
+    return true
+  }
+  quickPanel.value = { mode:'images',show,files,node,owner,board:current,scopeId:parentId,valid,add,
+    ratio:rect ? rect.w/rect.h : 252/176,
+    original:node && { parentId:node.parentId,kind:node.kind,title:node.title,text:node.text,html:node.html,readerCover:node.readerCover } }
+}
+function overCanvasImage(event) {
+  if (!event.dataTransfer?.types.includes('Files')) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = boardDisabled.value ? 'none' : 'copy'
+}
+function receiveCanvasImage(event) {
+  if (!event.dataTransfer?.types.includes('Files')) return
+  event.preventDefault()
+  event.stopPropagation()
+  const files = Array.from(event.dataTransfer.files)
+  const id = event.target.closest?.('[data-node-id]')?.dataset.nodeId
+  const hostId = event.target.closest?.('[data-mini-surface]')?.dataset.miniSurface
+  const node = id && nodeById(id)
+  const at = canvasPt(event)
+  if (hostId && node?.id === hostId) {
+    const point = miniLocalPoint(hostId,at)
+    if (point) openCanvasImages(null,{files,point,host:node})
+  } else if (!id || node) openCanvasImages(node || null,{files,point:at})
+}
+function openStories(save = false, seed = '') {
   if (!work.work || !canvasEl.value || cancelGesture || boardPreview.value || tidyPreview.value ||
       editText.value || longEditor?.active.value || branchDropMenu.value || quickPanel.value) return
   placement.cancel()
@@ -3639,7 +3828,7 @@ function openStories(save = false) {
   const geometry = () => boardCards.value.map(({id,x,y,w,h}) => ({id,x,y,w,h}))
   const cards = geometry(), original = JSON.stringify(cards)
   quickPanel.value = {
-    mode:'templates', save, ids:selected, cards, board:current, scopeId:scope, workId:owner.id,
+    mode:'templates', save,seed, ids:selected, cards, board:current, scopeId:scope, workId:owner.id,
     center:{ x:(size.w/2-tx.value)/zoom.value, y:(size.h/2-ty.value)/zoom.value },
     valid:() => work.work === owner && scopeId.value === scope && current === boardData.current.value &&
       !boardDisabled.value && !boardPreview.value && JSON.stringify(geometry()) === original
@@ -3772,6 +3961,7 @@ onActivated(() => {
   bindCanvasActive()
 })
 onDeactivated(() => {
+  sketchActive.value=false
   composition.clear()
   boardPreview.value=null
   cancelTidy()
@@ -3809,7 +3999,10 @@ onBeforeUnmount(() => {
   <div ref="toolbarRoot" class="om-wrap" :style="reading?{'--or-top':toolbar.headHeight+'px','--or-bottom':toolbar.bottomInset+'px'}:null" :class="{ 'oc-reading':reading, 'oc-compact': work.canvasPrefs.density === 'compact', 'oc-root-scope': !scopeId, 'oc-empty-scope': scopeEmpty, 'oc-background-visible': canvasOpacity < 100 }">
 
     <OutlineFrames v-if="reading && (frames.open || frames.active)" :frames="frames" :scope-title="scopeTitle" :node-by-id="nodeById"/>
-    <OutlineStoryTemplates v-if="quickPanel?.mode==='templates'" :request="quickPanel" @inserted="insertedStory" @close="quickPanel=null"/>
+    <OutlineExport v-if="quickPanel?.mode==='export'" :request="quickPanel" @close="quickPanel=null"/>
+    <OutlineCanvasImages v-else-if="quickPanel?.mode==='images'" :request="quickPanel" @close="quickPanel=null"/>
+    <OutlineCitation v-else-if="quickPanel?.mode==='reference'" :request="quickPanel" @close="quickPanel=null"/>
+    <OutlineStoryTemplates v-else-if="quickPanel?.mode==='templates'" :request="quickPanel" @inserted="insertedStory" @close="quickPanel=null"/>
     <OutlineQuickPanel v-else-if="quickPanel" :mode="quickPanel.mode" :chapters="work.liveChapters" :volumes="work.liveVolumes"
       :unified="!!work.canvasPrefs.unifiedWheel" @chapter="pickChapter" @close="quickPanel=null"/>
     <div v-if="tidyPreview" class="or-preview" @mousedown.stop>
@@ -3984,10 +4177,16 @@ onBeforeUnmount(() => {
     <div v-if="outlineWorkspace&&(scopedRelations.external.in.size||scopedRelations.external.out.size)" class="draft-cross-lanes" aria-label="跨层故事关系">
       <template v-for="[direction,label] in [['in','前接'],['out','后续']]" :key="direction"><button v-for="id in [...scopedRelations.external[direction]]" :key="direction+id" type="button" @click="revealNode(id)"><small>{{label}}</small><span>{{nodeById(id)?labelOf(nodeById(id)):'外部情节'}}</span><Glyph name="chevron" :size="11"/></button></template>
     </div>
-    <div ref="canvasEl" :inert="!!tidyPreview" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="capturePlacement" @mousedown="startCanvasGesture" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
+    <div ref="canvasEl" :inert="!!tidyPreview" class="om-canvas oc-canvas" :data-flow-state="flowMode"
+      @dragover.capture="overCanvasImage" @drop.capture="receiveCanvasImage"
+      @mousedown.capture="capturePlacement" @mousedown="startCanvasGesture" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
       <OutlineIdeas v-if="ideaNode && reading" :key="ideaOwner" :owner="ideaOwner" :board="boardData.current.value"
         :disabled="boardDisabled || !canMoveCard(ideaNode)" :rect="rectOf(ideaNode)" :rects="boardCards" :size="newNodeSize({kind:'event'})"
         @close="ideaOwner=''" @created="onIdeaCreated"/>
+      <OutlineSketch v-if="reading && (sketchActive || projectedSketches.length)" ref="sketchLayer"
+        :active="sketchActive" :rows="projectedSketches" :positions="sketchActive ? sketchPositions : null"
+        :scope="scopeId" :zoom="zoom" :tx="tx" :ty="ty" :names="sketchNames" :board="boardData.current.value"
+        :disabled="boardDisabled || !!boardPreview" @pref="setPref" @close="sketchActive=false" />
       <OutlineTrace v-if="tracePanel && !drawTool && !placementDraft && !quickPanel" :panel="tracePanel"
         @change="trace.change" @close="trace.close" @locate="trace.locate" />
       <div v-if="hand || handDragging" class="or-canvas-hand" :class="{dragging:handDragging}"
@@ -4194,13 +4393,15 @@ onBeforeUnmount(() => {
               <polygon :points="shapePoly(n)" />
             </svg>
             <span v-if="n.kind === 'anchor' && chapterOf(n)" class="ol-dot" :data-s="chapterOf(n).status" :title="STATUS_LABEL[chapterOf(n).status]" />
+            <OutlineCover v-if="n.readerCover && editText?.id!==n.id && coverOf(n)" :node="n" :title="cardTitleOf(n)"
+              @show="openCanvasImages(n,{show:true})" @edit="openCanvasImages(n)"/>
             <OutlineCardText
-              v-if="['cite', 'volume', 'event'].includes(n.kind)"
+              v-else-if="['cite', 'volume', 'event'].includes(n.kind)"
               :kind="n.kind"
               :shape="n.shape"
               :rect="rectOf(n)"
               :title="cardTitleOf(n)"
-              :summary="n.kind === 'volume' ? subOf(n) : plainText(n).trim() || (n.kind === 'cite' ? subOf(n) : '')"
+              :summary="cardSummary(n)"
               :status="n.kind === 'event' ? statusLabel(n) : ''"
               :status-color="n.kind === 'event' ? statusColor(n) : ''"
               :taggable="n.kind === 'event'"
@@ -4402,7 +4603,10 @@ onBeforeUnmount(() => {
               @contextmenu.stop.prevent="onNodeCtx($event, item.node)"
             >
               <span v-if="paperFor(item.node)" class="oc-paper" :class="paperClass(item.node)" :style="paperFor(item.node)" aria-hidden="true" />
-              <div class="oc-mini-content" :class="{ 'oc-mini-fitted': ['cite', 'volume', 'event'].includes(item.node.kind) }">
+              <OutlineCover v-if="item.node.readerCover && editText?.id!==item.node.id && coverOf(item.node)"
+                :node="item.node" :title="cardTitleOf(item.node)"
+                @show="openCanvasImages(item.node,{show:true})" @edit="openCanvasImages(item.node)"/>
+              <div v-else class="oc-mini-content" :class="{ 'oc-mini-fitted': ['cite', 'volume', 'event'].includes(item.node.kind) }">
                 <div v-if="!['cite', 'volume', 'event'].includes(item.node.kind)" class="oc-mini-top">
                   <span class="oc-mini-kind">{{ KIND_LABEL_DESIGN[item.node.kind] || '模块' }}</span>
                   <div v-if="item.node.kind === 'note'" class="draft-card-tags">
@@ -4468,7 +4672,7 @@ onBeforeUnmount(() => {
                     :shape="item.node.shape"
                     :rect="item.local || item.rect"
                     :title="cardTitleOf(item.node)"
-                    :summary="item.node.kind === 'volume' ? subOf(item.node) : plainText(item.node).trim() || (item.node.kind === 'cite' ? subOf(item.node) : '')"
+                    :summary="cardSummary(item.node)"
                     :status="item.node.kind === 'event' ? statusLabel(item.node) : ''"
                     :status-color="item.node.kind === 'event' ? statusColor(item.node) : ''"
                     :taggable="item.node.kind === 'event'"
@@ -4915,7 +5119,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="scopeEmpty && !placementDraft && !embeddedText.length" class="oc-empty-state">
+      <div v-if="scopeEmpty && !placementDraft && !embeddedText.length && !sketchActive && !projectedSketches.length" class="oc-empty-state">
         <div class="oc-empty-content" @mousedown.stop>
           <h2>{{ bookEmpty ? '从第一个事件开始' : '当前层还没有模块' }}</h2>
           <p>新建事件后，在画布上点击放置。</p>
@@ -4969,6 +5173,9 @@ onBeforeUnmount(() => {
     <div ref="cardMenu" v-if="ctxMenu" class="oc-ctx or-card-menu" :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }" @mousedown.stop @contextmenu.prevent.stop>
       <div class="oc-ctx-title">{{ ctxNode?.title || KIND_META[ctxNode?.kind]?.label || '模块' }}</div>
       <button v-if="['event','note'].includes(ctxNode?.kind)" class="oc-ctx-item" @click="openIdeas(ctxNode.id)">剧情推演 {{ctxNode.storyIdeas?.length || ''}}</button>
+      <button v-if="ctxNode?.kind==='cite' && ctxNode.refId" class="oc-ctx-item" @click="moduleAction('reference')">引用展示</button>
+      <button v-if="ctxNode?.kind==='note' && !ctxNode.readerCover?.reference" class="oc-ctx-item" @click="moduleAction('convert')">便签转为事件</button>
+      <button v-if="['note','textbox'].includes(ctxNode?.kind) && ctxNode.text?.includes('\n')" class="oc-ctx-item" @click="moduleAction('split')">分行建卡 · 保留原文</button>
       <template v-if="ctxNode && ctxNode.kind === 'container'">
         <div class="oc-ctx-swatches">
           <span v-for="c in PALETTE" :key="c" class="oc-ctx-sw" :style="{ background: c }" :title="c" @click="applyColor(c)" />
@@ -4978,6 +5185,9 @@ onBeforeUnmount(() => {
         </div>
       </template>
       <div class="oc-ctx-actions oc-ctx-ops">
+        <button v-if="reading && ctxNode" type="button" class="oc-ctx-item" @click="openCanvasImages(ctxNode)">
+          <OIcon name="image" :size="13"/>{{ctxNode.kind==='container' ? '容器插图' : '封面与插图'}}
+        </button>
         <button v-if="reading && ctxNode" type="button" class="oc-ctx-item" @click="ctxAct('trace')"><Glyph name="expand" :size="13"/>聚焦此处</button>
         <button v-if="reading && ctxNode?.kind==='event'" type="button" class="oc-ctx-item" @click="ctxAct('foreshadow')"><Glyph name="link" :size="13"/>追踪伏笔</button>
         <button v-if="ctxNode && longEditor && !['anchor','volume'].includes(ctxNode.kind)" class="oc-ctx-item" @click="ctxAct('long')"><OIcon name="edit" :size="13" /> 宽幅编辑</button>
@@ -4997,8 +5207,10 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 画布空白右键：选建模块（连接点必须在连线上右键创建） -->
-    <div v-if="blankCtx" class="oc-ctx oc-blankctx" :style="{ left: blankCtx.x + 'px', top: blankCtx.y + 'px' }" @mousedown.stop>
+    <div v-if="blankCtx" class="oc-ctx oc-blankctx or-blank-menu" :style="{ left: 'clamp(8px,'+blankCtx.x+'px,100vw - 205px)', top: 'clamp(8px,'+blankCtx.y+'px,100vh - 338px)' }" @mousedown.stop>
       <div class="oc-ctx-title">在此处新建模块</div>
+      <button v-if="reading" type="button" class="oc-ctx-item" @click="createAt('sketch')">草图批注</button>
+      <button v-if="reading" type="button" class="oc-ctx-item" @click="createAt('image')">添加参考图</button>
       <button v-for="(m, k) in CREATE_KINDS" :key="k" class="oc-ctx-item" @click="createAt(k)">
         <OIcon :name="m.icon" :size="13" /> {{ m.label }}
       </button>
@@ -5032,6 +5244,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.or-blank-menu { width:190px; max-height:calc(100vh - 18px); overflow:auto }
 .or-card-menu { max-height:calc(100vh - 16px);overflow:auto;max-width:min(310px,92vw) }
 .or-card-menu .oc-ctx-title { white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
 .or-canvas-hand {

@@ -2169,7 +2169,8 @@ export const useWorkStore = defineStore('work', {
       if (rows.some(n => locked(n.parentId)) || [...ids].some(locked) ||
           (ids.size && this.olnodes.some(n => ids.has(n.id) && (n.workId !== this.work.id || locked(n.parentId))))) return true
       if (old === board) return false
-      const scoped = b => [...(b?.bands || []), ...(b?.areas || [])].filter(item => locked(item.scopeId))
+      const scoped = b => [...(b?.bands || []), ...(b?.areas || []), ...(b?.sketches || [])]
+        .filter(item => locked(item.scopeId) || locked(item.anchorId))
       return JSON.stringify(scoped(old)) !== JSON.stringify(scoped(board))
     },
 

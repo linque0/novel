@@ -12,6 +12,7 @@ const suites = [
   'outline-bands', 'outline-board-integration', 'outline-move-level',
   'outline-placement', 'outline-batch', 'outline-guides',
   'outline-trace', 'outline-story-templates', 'outline-ideas',
+  'outline-sketch', 'outline-cover', 'outline-scene-export',
   // 路由和跨模块引用
   'canvas-model', 'canvas-routing', 'canvas-relations', 'canvas-appearance',
   'global-search-preview', 'character-relation',

@@ -10,10 +10,10 @@ const emit = defineEmits(['close','inserted'])
 const work = useWorkStore()
 const data = props.request
 const panel = ref(null)
-const tab = ref(data.save ? 'save' : 'library')
+const tab = ref(data.seed ? 'text' : data.save ? 'save' : 'library')
 const selected = ref(0)
 const name = ref('')
-const text = ref('')
+const text = ref(data.seed || '')
 const message = ref('')
 const removing = ref(false)
 // 仅在第一次打开选区预览时冻结结构，确认保存前再次对照。

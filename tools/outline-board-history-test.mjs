@@ -56,7 +56,7 @@ async function fixture() {
     where(field) { return { equals: value => ({ toArray: async () => copy([...this.rows.values()].filter(r => r[field] === value)) }) } }
   }
   const ui = { autosave: {}, locked: false }
-  const env = { defineStore, db, now: () => 10, uid: () => 'uid', useUiStore: () => ui, isPopped: () => ui.locked,
+  const env = { defineStore, db, now: () => 10, uid: () => 'uid', useUiStore: () => ui, isPopped: (_work,_type,id) => ui.locked || (!!id && id===ui.poppedId),
     relationTransaction, flattenRelations, ...history, ...boardService, window: new EventTarget(), librarySyncState: {}, SOURCE_TABLES: ['olnodes'],
     setTimeout: noop, clearTimeout: noop, captureWritingPositions: noop, flushWritingPositions: noop,
     mergeMemoryIntent: (a, b) => ({ ...a, ...b }), putRow: async (table, row) => { await db[table].put(copy(row)); return row } }
@@ -72,6 +72,40 @@ async function fixture() {
   db.olnodes.rows.set('n', copy(node))
   return { ...env, work, ui, persisted: () => structuredClone([db.olnodes.rows, db.appconfig.rows]) }
 }
+
+test('首次附着批注仅写布局，锁定卡片阻止更改与历史回放，解锁可撤销', async () => {
+  const { work, ui, autosave, readOutlineBundle } = await fixture()
+  const ink = {id:'draw',kind:'arrow',color:'#9db5c1',opacity:1,width:3,points:[[1,2],[3,4]],scopeId:null,anchorId:'n'}
+  const draft = { ...empty(), sketches:[ink] }
+  ui.poppedId='n'
+  assert.equal(work.olnodeApplyBoard(draft),false)
+  assert.equal(work.olUndo.length,0)
+  ui.poppedId=null
+  assert.ok(work.olnodeApplyBoard(draft))
+  await autosave.flushStrict()
+  assert.deepEqual((await readOutlineBundle('w')).olBoard.sketches,[ink])
+  ui.poppedId='n'
+  assert.equal(work.olnodeUndo(),false)
+  assert.equal(work.olUndo.length,1)
+  ui.poppedId=null
+  assert.ok(work.olnodeUndo())
+  await autosave.flushStrict()
+  assert.equal((await readOutlineBundle('w')).olBoard.sketches,undefined)
+  assert.deepEqual(copy(work.olnodes),[node])
+})
+
+test('画笔严格校验，换书重映射挂点，删除卡片保留世界坐标',()=>{
+  const ink={id:'ink',anchorId:'n',scopeId:null,kind:'pen',points:[[10,5],[20,8]],color:'#998899',width:2,opacity:0.5}
+  const draft={...empty(),sketches:[ink]}
+  const remapped=boardService.remapBoard(draft,'book2',new Map([['n','new']]))
+  assert.equal(remapped.sketches[0].anchorId,'new')
+  const result=boardService.validateBoard(draft,'w',[{...node,deletedAt:9}],true)
+  assert.equal(result.sketches[0].anchorId,null)
+  assert.deepEqual(result.sketches[0].points,[[11,5],[21,8]])
+  for(const change of [{points:[[NaN,0]]},{color:'url(x)'},{kind:'html'},{width:0},{anchorId:'wrong'},{scopeId:'bad',anchorId:null},{points:Array(4097).fill([2,4])}]){
+    assert.throws(()=>boardService.checkSketches([{...ink,...change}],'w',[node]))
+  }
+})
 
 test('旧书零写回，纯节点无空记录，旧快照兼容', async () => {
   const { work, db, readBoard, autosave } = await fixture()

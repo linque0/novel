@@ -435,7 +435,7 @@ export function buildOutlineExportSvg({
   return { svg: parts.join(''), bounds }
 }
 
-function uint8ToBase64(bytes) {
+export function uint8ToBase64(bytes) {
   let binary = ''
   const chunk = 0x8000
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -509,7 +509,7 @@ export function buildSinglePagePdf({ jpegBytes, pixelWidth, pixelHeight }) {
   return total
 }
 
-async function svgToCanvas(svg, bounds, { scale = 2, background = '#191624' } = {}) {
+export async function svgToCanvas(svg, bounds, { scale = 2, background = '#191624' } = {}) {
   const maxDim = 8192
   const maxPixels = 36_000_000
   let s = scale

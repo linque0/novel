@@ -36,7 +36,7 @@ async function renderShell(dev, { expanded = false, focused = false, composition
         import {inject} from 'vue'
         export const useWorkStore=()=>inject('work'),useAiStore=()=>({loaded:true}),useUiStore=()=>({})
         export const uid=()=>{throw Error('unexpected write')}
-        export const parseTokens=()=>[],findByTitle=()=>null,targetById=()=>null,parseTarget=()=>null,jumpTo=()=>{},KIND_LABEL={}
+        export const parseTokens=()=>[],findByTitle=()=>null,targetById=()=>null,previewFor=()=>null,parseTarget=()=>null,jumpTo=()=>{},KIND_LABEL={}
         export const NDropdown=(_,ctx)=>ctx.slots.default?.(),NPopover=NDropdown,NSlider=NDropdown
       `
           }))

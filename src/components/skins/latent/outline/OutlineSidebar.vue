@@ -107,7 +107,7 @@ function labelOf(n) {
   if (n.kind === 'cite') {
     const t = /^(\w+):(.+)$/.exec(n.refId || '')
     const target = t ? targetById(t[1], t[2]) : null
-    return n.title || target?.title || '（未选择目标）'
+    return (n.citeDisplay?.follow && target?.title) || n.title || target?.title || '（未选择目标）'
   }
   return n.title || n.text?.trimStart().split('\n', 1)[0].trim().slice(0, 20) || '（空模块）'
 }

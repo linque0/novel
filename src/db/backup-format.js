@@ -1,4 +1,5 @@
 import { hashContent } from '../services/project/text.js'
+import { checkSketches } from '../services/outline-board.js'
 
 /* v1 从初版至 v12 一直沿用同一版本号。最早的完整文件已包含下面这些表和顶层 assets。 */
 const original = [
@@ -100,7 +101,21 @@ function validateRows(data, assets, version) {
       }
     }
   }
+  let sketchOwners
   for (const row of data.appconfig) {
+    if (row.key.startsWith('olboard:v1:') && row.value?.sketches !== undefined) {
+      const workId = row.key.slice('olboard:v1:'.length)
+      requireRow('works', workId)
+      if (row.value.workId !== workId) throw new Error('草图作品归属不一致。')
+      if (!sketchOwners) {
+        sketchOwners = new Map()
+        for (const node of data.olnodes) {
+          if (!sketchOwners.has(node.workId)) sketchOwners.set(node.workId, [])
+          sketchOwners.get(node.workId).push(node)
+        }
+      }
+      checkSketches(row.value.sketches, workId, sketchOwners.get(workId) || [])
+    }
     if (row.key.startsWith('snipdraft:')) {
       const workId = row.key.slice('snipdraft:'.length)
       requireRow('works', workId)
@@ -159,6 +174,10 @@ function validateRows(data, assets, version) {
   for (const table of ['olnodes', 'mubu', 'lorecats']) {
     const visited = new Set()
     for (const row of data[table]) {
+      // 画布封面和独立参考便签可以没有正文插图，原件仍需归属同一作品。
+      if (table === 'olnodes' && row.readerCover?.assetId) {
+        requireRow('assets', row.readerCover.assetId, row.workId)
+      }
       // 插图的 src 可能只是预览。确认备份也包含属于同一作品的原图。
       if (table !== 'lorecats' && typeof row.html === 'string' && row.html.includes('data-reader-asset')) {
         for (const match of row.html.matchAll(/<img\b[^>]*?\sdata-reader-asset=["'](reader-[a-f0-9]{64})["']/gi)) {

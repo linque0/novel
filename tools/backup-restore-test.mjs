@@ -140,6 +140,17 @@ async function scenario(fault) {
   return { repo, storage, candidate, deps, events, json }
 }
 
+test('随作品恢复批注，拒绝跨书锚点、不完整笔迹和外部样式',async()=>{
+  const repo=memoryRepo()
+  const ink={id:'ink',anchorId:null,scopeId:null,kind:'text',points:[[10,5]],text:'标记',width:3,color:'#456acf',opacity:1}
+  repo.rows.appconfig.push({key:'olboard:v1:w',value:{workId,version:1,revision:1,areas:[],bands:[],members:{},sketches:[ink]}})
+  const {json}=await repo.capture()
+  assert.deepEqual(parseBackup(json).data.appconfig.at(-1).value.sketches,[ink])
+  for(const change of [{points:[]},{color:'url(test)'},{anchorId:'outside'}]){
+    assert.throws(()=>parseBackup(modified(json,d=>Object.assign(d.data.appconfig.at(-1).value.sketches[0],change))))
+  }
+})
+
 test('大纲布局随回收作品保留，恢复旧备份清除残留，再恢复新备份不丢扩展字段', async () => {
   const repo = memoryRepo()
   const old = await repo.capture()
@@ -179,6 +190,29 @@ test('大纲、设定插图逐次恢复，保留重复位置和隐藏状态，�
     d.data.works.push({ id: 'other' })
     d.assets[1].workId = 'other'
   })), /关联缺失或跨作品/)
+})
+
+test('独立参考图和卡片封面不依赖正文插图，恢复时核对原图及作品边界', async () => {
+  const repo = memoryRepo()
+  const old = await repo.capture()
+  const assetId = 'reader-' + 'a'.repeat(64)
+  const src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const blob = new Blob([Uint8Array.from(atob(src.split(',')[1]), c => c.charCodeAt(0))], {type:'image/png'})
+  const cover = {src,assetId,zoom:1.3,x:50,y:75}
+  repo.rows.assets.push({id:assetId,workId,mime:blob.type,size:blob.size,blob})
+  repo.rows.olnodes.push({id:'note',workId,kind:'note',readerCover:{...cover,reference:true}},
+    {id:'event',workId,kind:'event',html:'<b>原稿</b>',readerCover:cover})
+  const saved = await repo.capture()
+  await repo.replace(old.json,saved)
+  await repo.replace(saved.json,await repo.capture())
+  assert.deepEqual(repo.rows.olnodes[0].readerCover,{...cover,reference:true})
+  assert.deepEqual(repo.rows.olnodes[1].readerCover,cover)
+  assert.equal(repo.rows.olnodes[1].html,'<b>原稿</b>')
+  assert.throws(()=>parseBackup(modified(saved.json,d=>{d.assets.pop()})),/关联缺失或跨作品/)
+  assert.throws(()=>parseBackup(modified(saved.json,d=>{
+    d.data.works.push({id:'foreign'})
+    d.assets.find(a=>a.id===assetId).workId='foreign'
+  })),/关联缺失或跨作品/)
 })
 
 test('v2 全量清单、草稿、分卷恢复、历史、附件、凭据及本地队列隔离', async () => {

@@ -130,7 +130,15 @@ function copyLayout(board, nodeIds, fresh) {
       for (const key of ['rowId','colId','areaId']) m[key] = remap(m[key])
     }
   }
-  return { ...board, areas: [...board.areas, ...areas], bands: [...board.bands, ...bands], members }
+  const result = { ...board, areas: [...board.areas, ...areas], bands: [...board.bands, ...bands], members }
+  if (board.sketches?.length) {
+    const attached = board.sketches.filter(s => nodeIds.has(s.anchorId) ||
+      (!s.anchorId && nodeIds.has(s.scopeId)))
+    if (attached.length) result.sketches = [...board.sketches, ...attached.map(s=>({
+      ...copy(s), id:fresh(), anchorId:nodeIds.get(s.anchorId) || null, scopeId:nodeIds.get(s.scopeId) ?? s.scopeId
+    }))]
+  }
+  return result
 }
 
 // 先裁掉端点在选区外的连线，再重建保留边与连接点的 ID。内部跨层引用只指向副本。

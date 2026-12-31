@@ -42,6 +42,53 @@ function checkParents(rows, byId, parent) {
   }
 }
 
+const strokeTypes = new Set(['pen','highlighter','line','arrow','rect','ellipse','text'])
+
+// 画笔数据只接受有限坐标和白名单样式。卡片软删除时保留笔迹，避免移除卡片时丢失旁注。
+export function checkSketches(rows, workId, nodes, prune = false) {
+  check(Array.isArray(rows))
+  const index = new Map(nodes.filter(n=>n.workId===workId).map(n=>[n.id,n]))
+  const ids = new Set()
+  const scopeOf = key => key === null || (index.get(key)?.kind === 'container' && !index.get(key).deletedAt)
+  const world = value => Number.isFinite(value) && Math.abs(value) <= 1e9
+  const fallback = key => {
+    const seen = new Set()
+    while (key && !scopeOf(key)) {
+      if(seen.has(key))return null
+      seen.add(key)
+      key = index.get(key)?.parentId
+    }
+    return key || null
+  }
+  return rows.map(row=>{
+    check(record(row) && id(row.id) && !ids.has(row.id) && strokeTypes.has(row.kind) &&
+      (row.anchorId == null || id(row.anchorId)) && (row.scopeId === null || id(row.scopeId)) &&
+      typeof row.color === 'string' && /^#[\da-f]{6}$/i.test(row.color) &&
+      Number.isFinite(row.width) && row.width >= 1 && row.width <= 32 &&
+      Number.isFinite(row.opacity) && row.opacity >= 0.05 && row.opacity <= 1)
+    ids.add(row.id)
+    const points = row.points
+    check(Array.isArray(points) && points.length > 0 && points.length <= 4096 &&
+      points.every(p=>Array.isArray(p) && p.length === 2 && p.every(world)))
+    if (row.kind === 'text') check(points.length === 1 && typeof row.text === 'string' && row.text.length <= 500)
+    else if (row.kind !== 'pen' && row.kind !== 'highlighter') check(points.length === 2)
+    const ref = index.get(row.anchorId)
+    if (row.anchorId && (!ref || ref.deletedAt)) {
+      check(prune)
+      const x = ref?.canvasX ?? 0, y = ref?.canvasY ?? 0
+      check(world(x) && world(y))
+      return {...row,scopeId:fallback(ref ? ref.parentId : row.scopeId),anchorId:null,
+        points:points.map(([u,v])=>[u+x,v+y])}
+    }
+    const scopeId = ref ? ref.parentId || null : row.scopeId
+    if (!scopeOf(scopeId)) {
+      check(prune)
+      return {...row,scopeId:fallback(scopeId)}
+    }
+    return scopeId===row.scopeId ? row : {...row,scopeId}
+  })
+}
+
 // 旧画布可以移动、删除或解散作用层。只在回读和旧动作后过滤过期引用，
 // 新命令不得借过滤吞掉无效输入。保留未识别的业务字段（包括 saved）。
 export function validateBoard(board, workId, nodes, prune = false) {
@@ -90,7 +137,9 @@ export function validateBoard(board, workId, nodes, prune = false) {
     if (valid) members[key] = m
     else check(prune)
   }
-  return { ...board, bands, areas, members }
+  const result = { ...board, bands, areas, members }
+  if (board.sketches !== undefined) result.sketches=checkSketches(board.sketches,workId,nodes,prune)
+  return result
 }
 
 export function sameBoard(a, b) {
@@ -150,6 +199,8 @@ export function planBoardChange({ workId, nodes, board }, intent) {
   if (board && patches.some(n => n.deletedAt || Object.hasOwn(n, 'parentId'))) {
     check(record(draft.members))
     const retained = validateBoard(board, workId, after, true)
+    if (retained.sketches && JSON.stringify(draft.sketches) === JSON.stringify(board.sketches))
+      draft={...draft,sketches:retained.sketches}
     const expired = new Set([...board.bands, ...board.areas].map(item => item.id))
     for (const item of [...retained.bands, ...retained.areas]) expired.delete(item.id)
     const members = { ...draft.members }
@@ -180,6 +231,9 @@ export function remapBoard(board, workId, nodeIds) {
   }
   const scope = item => ({ ...item, scopeId: item.scopeId === null ? null : rekey(item.scopeId) })
   const { bands, areas, members, ...extra } = copy(board)
+  if (extra.sketches) extra.sketches = extra.sketches.map(s=>({
+    ...scope(s), anchorId:s.anchorId ? rekey(s.anchorId) : null
+  }))
   const entries = Object.entries(members).map(([key, value]) => [rekey(key), value])
   check(new Set(entries.map(([key]) => key)).size === entries.length)
   return { ...extra, workId, revision: 0, bands: bands.map(scope), areas: areas.map(scope), members: Object.fromEntries(entries) }
