@@ -1,6 +1,8 @@
 // 纯布局和手势边界，不访问用户作品。
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { reactive } from 'vue'
+import { frameAt, frameCamera, useOutlineFrames } from '../src/components/skins/latent/outline/useOutlineFrames.js'
 import {
   outlineToolbarLayout,
   resizedCamera,
@@ -102,4 +104,71 @@ test('章节选择器按卷、序号与标题搜索全书，不访问章节正�
   assert.equal(findChapterChoices(rows,'终幕 灯塔')[0].id,'c79')
   assert.equal(findChapterChoices(rows,'第112章')[0].id,'c111')
   assert.deepEqual(findChapterChoices(rows,'开篇 灯塔'),[])
+})
+
+function frameFixture() {
+  const warnings=[]
+  const layers=new Map([['layer',{id:'layer',kind:'container'}]])
+  const work=reactive({work:{id:'book'},canvasPrefs:{},saveCanvasPrefs:async()=>{}})
+  let id=0
+  const camera={scopeId:null,x:100,y:200,zoom:.8}
+  const frames=useOutlineFrames({
+    work,uid:()=>String(++id),nodeById:key=>layers.get(key),warn:text=>warnings.push(text),
+    capture:()=>({...camera,workId:work.work.id}),
+    visit:({x,y,zoom,scopeId})=>Object.assign(camera,{x,y,zoom,scopeId}),blocked:()=>false
+  })
+  return {frames,camera,work,warnings,layers}
+}
+
+test('取景框以世界坐标保存，窗口变窄后保留中心与缩放',()=>{
+  const view=frameAt('book','layer',{tx:40,ty:100,zoom:.5},{w:800,h:600})
+  assert.deepEqual(frameCamera(view,{w:400,h:400}),{tx:-160,ty:0,zoom:.5})
+  assert.equal(frameAt('book',null,{tx:40,ty:100,zoom:0},{w:800,h:600}),null)
+})
+
+test('取景框可以命名、调序、跨层复盘、返回起点，浏览历史不写入书签',async()=>{
+  const {frames,camera,work}=frameFixture()
+  assert.ok(await frames.change('save',null,'开篇'))
+  camera.scopeId='layer'
+  camera.x=900
+  assert.ok(await frames.change('save',null,'追逐'))
+  assert.ok(await frames.change('rename','2','终章'))
+  assert.ok(await frames.change('up','2'))
+  assert.deepEqual(frames.saved.map(x=>x.name),['终章','开篇'])
+  camera.x=2700
+  const prefs=JSON.stringify(work.canvasPrefs)
+  frames.play('2')
+  assert.equal(camera.x,900)
+  frames.play(frames.next)
+  assert.equal(camera.scopeId,null)
+  assert.equal(frames.previous,'2')
+  frames.returnToOrigin()
+  assert.equal(camera.x,2700)
+  assert.ok(frames.travel('back'))
+  assert.equal(camera.x,100)
+  assert.ok(frames.travel('forward'))
+  assert.equal(camera.x,2700)
+  assert.equal(JSON.stringify(work.canvasPrefs),prefs)
+  assert.ok(await frames.change('remove','2'))
+  assert.equal(frames.saved.length,1)
+})
+
+test('取景框和历史按作品隔离，失效容器不跳转，写入失败保留旧记录',async()=>{
+  const {frames,camera,work,warnings,layers}=frameFixture()
+  camera.scopeId='layer'
+  await frames.change('save',null,'初始')
+  frames.remember()
+  camera.scopeId=null
+  layers.clear()
+  frames.play('1')
+  assert.equal(camera.scopeId,null)
+  assert.match(warnings[0],/已移除/)
+  work.saveCanvasPrefs=async()=>{throw Error('write failed')}
+  assert.equal(await frames.change('rename','1','不会保存'),false)
+  assert.equal(frames.saved[0].name,'初始')
+  work.work={id:'other'}
+  assert.equal(frames.canBack,false)
+  assert.equal(frames.saved.length,0)
+  assert.equal(await frames.change('save',null,'新作'),false)
+  assert.equal(work.canvasPrefs.frames[0].name,'初始')
 })

@@ -160,7 +160,9 @@ export function planBoardChange({ workId, nodes, board }, intent) {
     draft = { ...draft, bands: draft.bands.filter(keep), areas: draft.areas.filter(keep), members }
   }
   const next = validateBoard(draft, workId, after)
-  const hasLayout = next.bands.length || next.areas.length || Object.keys(next.members).length
+  // 没有分栏的旧作品也可只保存模板或草图。首次编辑前不创建空布局。
+  const hasLayout = next.bands.length || next.areas.length || Object.keys(next.members).length ||
+    next.storyTemplates?.length || next.sketches?.length
   const changed = board ? !sameBoard(validateBoard(board, workId, nodes), next) : !!hasLayout
   if (!changed && !nodePatch.length) return null
   const result = board || hasLayout ? { ...copy(next), revision: expectedRevision + 1 } : null
