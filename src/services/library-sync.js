@@ -2,7 +2,7 @@
 // Writes to source tables create their outbox pointers inside the original transaction.
 import { reactive } from 'vue'
 import { db, setWriteTap } from '../db/database.js'
-import { applyLibraryRows, chooseVersion, claimBatch, journalStats, listConflicts as readConflicts,
+import { applyLibraryRows, chooseVersion, claimBatch, conflictStamp, journalStats, listConflicts as readConflicts,
   reconcileUnbound, recoverLegacyRows, restoreDestination, selectDestination, settleBatch } from '../db/library-journal.js'
 import { libraryAvailable, libraryStatus, librarySnapshot, libraryPull, librarySubmit } from './library.js'
 import { isSecretRow, isSyncable, revisionsFromJSON } from './library-ops.js'
@@ -10,6 +10,7 @@ import { checkReceipt, inspectConflict } from './library-recovery.js'
 import { withEditors } from './library-editors.js'
 
 const PULL_MS = 1500
+const RECHECK_MS = 30000
 const legacy = (() => {
   try { return revisionsFromJSON(globalThis.localStorage?.getItem('ns.library.revisions.v1')) }
   catch { return new Map() }
@@ -22,6 +23,7 @@ let running = null
 let tick = null
 let target = ''
 let cursor = null
+let lastPoll = null
 let wake = false
 let restoreSeq = null
 
@@ -71,7 +73,21 @@ function snapshotChanges(snapshot) {
   return changes
 }
 
+const editorStamp = active => JSON.stringify([...active].sort())
+
+async function unchangedPoll(status) {
+  const last = lastPoll
+  if (!last || status.ready !== true || status.dir !== last.dir || status.seq !== last.seq ||
+      !Number.isSafeInteger(status.seq) || status.seq < 0 || last.cursor !== cursor ||
+      Date.now() < last.at || Date.now() - last.at >= RECHECK_MS) return false
+  if (!last.deferred) return cursor === status.seq
+  // 冲突未解决时始终保留旧游标。新写入、选版、换书或释放编辑锁均要重新核对。
+  if (!last.conflicts || last.conflicts !== await conflictStamp()) return false
+  return withEditors(active => editorStamp(active) === last.editors)
+}
+
 async function refresh(dir, initial = cursor == null) {
+  lastPoll = null
   const result = await bounded(initial ? librarySnapshot({ dir }) : libraryPull(cursor, { dir }))
   if (!result || !Number.isSafeInteger(result.seq)) throw new Error('未收到有效的作品库版本')
   const latest = new Map()
@@ -89,9 +105,19 @@ async function refresh(dir, initial = cursor == null) {
   if (latest.size) {
     const entries = await Promise.all([...latest.values()].map(async op =>
       ({ ...op, wireRow: op.row, row: await localRow(op.table, op.row) })))
-    if (!await withEditors(active => applyLibraryRows(entries, dir, active))) return false
+    let editors
+    const complete = await withEditors(active => {
+      editors = editorStamp(active)
+      return applyLibraryRows(entries, dir, active)
+    })
+    if (!complete) {
+      const conflicts = await conflictStamp()
+      if (conflicts) lastPoll = { dir, cursor, seq: result.seq, deferred: true, editors, conflicts, at: Date.now() }
+      return false
+    }
   }
   cursor = result.seq
+  lastPoll = { dir, cursor, seq: result.seq, deferred: false, at: Date.now() }
   return true
 }
 
@@ -137,20 +163,25 @@ export async function refreshSyncStatus() {
   catch { librarySyncState.error = '无法读取本机同步状态' }
 }
 
-async function pump(pull) {
+async function pump(force = false) {
   if (!installed || restoring) return
-  if (running) { wake = true; return running }
+  if (running) {
+    if (force) { await running; return pump(true) }
+    wake = true
+    return running
+  }
   running = withWriter(async () => {
     if (restoring) return
     const status = await bounded(libraryStatus())
     if (!status?.dir) throw new Error('作品库目录不可用')
-    if (target !== status.dir || cursor == null) {
+    const reuse = !force && target === status.dir && await unchangedPoll(status)
+    if (!reuse && (target !== status.dir || cursor == null)) {
       await selectDestination(status.dir)
       target = status.dir
       cursor = null
     }
-    // 选版前要保留拉取位置。没有新回执时按正常间隔复查，避免反复全量读取冲突作品。
-    const deferred = (cursor == null || pull) && !await refresh(target)
+    // 仅省去重复的远端读取。即使本轮复用，也照常检查并提交本机待同步批次。
+    const deferred = reuse ? lastPoll.deferred : !await refresh(target)
     // Yield the writer periodically so other windows can check their state.
     for (let n = 0; n < 8 && !restoring; n++) {
       const batch = await claimBatch(target, legacy)
@@ -160,6 +191,7 @@ async function pump(pull) {
     }
     librarySyncState.error = ''
   }).catch(error => {
+    lastPoll = null
     librarySyncState.error = error?.message || '作品库暂时不可用'
     wake = false
   }).finally(async () => {
@@ -173,7 +205,7 @@ async function pump(pull) {
 
 function schedule(delay) {
   clearTimeout(tick)
-  if (installed && !restoring) tick = setTimeout(() => void pump(true), delay)
+  if (installed && !restoring) tick = setTimeout(() => void pump(), delay)
 }
 
 export async function installLibrarySync() {
@@ -221,6 +253,7 @@ export async function listConflicts() {
 export async function resolveLibraryConflict(item, choice) {
   if (restoring) throw new Error('正在恢复备份，请稍后再试')
   await withWriter(async () => {
+    lastPoll = null
     if (restoring) throw new Error('正在恢复备份，请稍后再试')
     const status = await bounded(libraryStatus())
     if (!target || status.dir !== target || item.dir !== target) throw new Error('作品库位置已变动，请重新核对')
@@ -286,6 +319,7 @@ export async function prepareLibraryRestore() {
 export async function finishLibraryRestore(committed) {
   if (!installed) return
   restoreSeq = null
+  lastPoll = null
   if (committed) cursor = null
   restoring = false
   schedule(0)

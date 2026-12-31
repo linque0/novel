@@ -2177,7 +2177,10 @@ function drawTopologyLabels(ctx, width, height, work, bodies, bodyById, nodes, s
   const hitTest = (box, other) =>
     box.x1 < other.x2 && box.x2 > other.x1 && box.y1 < other.y2 && box.y2 > other.y1
   const bodyPriority = body => Number(active(body.planet.id)) * 1e6 + (body.planet.total ? 1e3 : 0) + body.planet.total
-  for (const body of [...bodies].sort((a, b) => bodyPriority(b) - bodyPriority(a))) {
+  // 先保留原来所有能放下的星域铭牌。只有未能排入的铭牌，才在第二轮尝试侧面。
+  const labels = [...bodies].sort((a, b) => bodyPriority(b) - bodyPriority(a))
+  const primaryCount = labels.length
+  for (const [index, body] of labels.entries()) {
     const planet = body.planet
     if (planet.parent && !planet.entries.length) continue
     const hi = active(planet.id)
@@ -2217,7 +2220,23 @@ function drawTopologyLabels(ctx, width, height, work, bodies, bodyById, nodes, s
       }
       return box
     }
-    const setCandidates = [
+    const sideCandidate = (right, dirY) => {
+      const sx = point.x + (right ? 1 : -1) * (point.radius + 3)
+      const sy = point.y
+      const kx = right ? sx + diag : sx - diag - ruleW
+      const ky = sy + dirY * diag
+      const ex = kx + ruleW
+      return {
+        sx, sy, kx, ky, ex, left: !right,
+        x: (kx + ex) * .5, y: ky - 2,
+        x1: Math.min(sx, kx) - 4, x2: Math.max(sx, ex) + 6,
+        y1: Math.min(sy, ky - 19), y2: Math.max(sy, ky + (showSub ? 15 : 8))
+      }
+    }
+    const setCandidates = index >= primaryCount ? [
+      sideCandidate(true, preferDirY), sideCandidate(false, preferDirY),
+      sideCandidate(true, -preferDirY), sideCandidate(false, -preferDirY)
+    ] : [
       makeSetCand(preferDirY, 0),
       makeSetCand(-preferDirY, 0),
       makeSetCand(preferDirY, -ruleW * 0.35),
@@ -2241,7 +2260,10 @@ function drawTopologyLabels(ctx, width, height, work, bodies, bodyById, nodes, s
         sy: fb.sy + dy, ky: fb.ky + dy, y: fb.y + dy,
         x1: fb.x1 + dx, x2: fb.x2 + dx, y1: fb.y1 + dy, y2: fb.y2 + dy }
     }
-    if (!chosenSet) continue
+    if (!chosenSet) {
+      if (index < primaryCount) labels.push(body)
+      continue
+    }
     occupied.push(chosenSet)
 
     const { sx, sy, kx, ky, ex } = chosenSet
@@ -2251,8 +2273,8 @@ function drawTopologyLabels(ctx, width, height, work, bodies, bodyById, nodes, s
     ctx.lineWidth = hi ? 1.1 : empty ? .65 : .85
     ctx.beginPath()
     ctx.moveTo(sx, sy)
-    ctx.lineTo(kx, ky)
-    ctx.lineTo(ex, ky)
+    ctx.lineTo(chosenSet.left ? ex : kx, ky)
+    ctx.lineTo(chosenSet.left ? kx : ex, ky)
     ctx.stroke()
 
     ctx.beginPath()

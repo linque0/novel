@@ -99,17 +99,37 @@ export function stepLoreHistory(history, nodes, direction, selection = null) {
   return state
 }
 const key = t => t.kind + ':' + t.id
-export function referenceTargets(source, targets = []) {
+// 批量扫描关系图时复用标题索引。重名不猜测目标，显式 ID 优先。
+export function indexReferenceTargets(targets) {
+  const byKey = new Map(), byTitle = new Map()
+  for (const target of targets) {
+    const title = String(target.title || '').trim().toLowerCase()
+    byKey.set(key(target), target)
+    byTitle.set(title, byTitle.has(title) ? null : target)
+  }
+  return { byKey, byTitle }
+}
+export function referenceTargets(source, targets = [], index = null) {
   const found = new Map(), html = String(source.html || ''), text = String(source.text || '')
   for (const match of html.matchAll(/data-dl-target\s*=\s*(["'])(.*?)\1/g)) {
     const m = match[2].match(/^(chapter|mubu|character|outline|olnode|snippet):([^<>\s]+)$/)
-    if (m) { const t = { kind: m[1], id: m[2] }; found.set(key(t), targets.find(x => key(x) === key(t)) || t) }
+    if (m) {
+      const t = { kind: m[1], id: m[2] }
+      const target = index ? index.byKey.get(key(t)) : targets.find(x => key(x) === key(t))
+      found.set(key(t), target || t)
+    }
   }
   // Rich-text labels are not legacy tokens; parse plain tokens only outside tags.
   const legacy = source.html ? html.replace(/<span\b[^>]*data-dl-target\s*=\s*(["'])[^"']*\1[^>]*>[\s\S]*?<\/span>/gi, '').replace(/<[^>]+>/g, '') : text
   for (const match of legacy.matchAll(/\[\[([^\[\]\n|]+)(?:\|[^\[\]\n]*)?\]\]/g)) {
-    const title = match[1].trim().toLowerCase(), hits = targets.filter(t => String(t.title || '').trim().toLowerCase() === title)
-    if (hits.length === 1) found.set(key(hits[0]), hits[0])
+    const title = match[1].trim().toLowerCase()
+    if (index) {
+      const target = index.byTitle.get(title)
+      if (target) found.set(key(target), target)
+    } else {
+      const hits = targets.filter(t => String(t.title || '').trim().toLowerCase() === title)
+      if (hits.length === 1) found.set(key(hits[0]), hits[0])
+    }
   }
   return [...found.values()]
 }

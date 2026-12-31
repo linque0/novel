@@ -30,6 +30,7 @@ export function visibleSettingsPages(experimentalEnabled = false) {
 export const SETTINGS_CATALOG = [
   { id: 'flowBackground', page: 'appearance', title: '流动背景', desc: '跟随作品封面或自定义两色', terms: '背景 配色 RGB 色板 颜色 推荐 封面' },
   { id: 'flowSpeed', page: 'appearance', title: '流动速度', desc: '调节背景动画速度', terms: '背景 动画 速度 静止' },
+  { id: 'loreGraphStyle', page: 'appearance', title: '关系图样式', desc: '为设定中的关系星系选择星轨或琉璃', terms: '设定 视觉导图 关系星系 关系星图 关系图谱 星轨 琉璃 玻璃 层级 节点' },
   { id: 'editorFont', page: 'appearance', title: '中文正文字体', desc: '选择正文中的中文字形', terms: '思源宋体 文楷 京华老宋 朝华 云游 黑体 字体 font' },
   { id: 'editorLatin', page: 'appearance', title: '西文字体', desc: '英文与数字的字形搭配', terms: '英文 拉丁 Playfair Gothic 字体' },
   { id: 'uiFontScale', page: 'appearance', title: '全局字体大小', desc: '在 85%–140% 之间调整全站界面、导航、菜单与弹窗文字大小', terms: '全局 字体 大小 缩放 大字 清晰 视力 界面 UI UX 字号' },

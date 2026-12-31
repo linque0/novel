@@ -438,6 +438,7 @@ test('普通节点通知整版回读，作废主窗旧撤销重做，保留索�
   const { handleAiEvent } = isolate('services/ai/runtime', ['handleAiEvent'], {
     useWorkStore: () => work, autosave, cancelMemoryJobs: noop, isMain: () => false,
     useAiStore: () => ({ refreshKnowledge: () => refreshed++ }),
+    useUiStore: () => ({ experimentalAiEnabled: true }),
     readAiSourceRow: () => assert.fail('普通节点不能单行合并')
   })
   const panel = await fixture()
@@ -491,6 +492,7 @@ test('跨窗事件只携带作品和节点 ID，纯布局同样通知，接收�
   const { handleAiEvent } = isolate('services/ai/runtime', ['handleAiEvent'], {
     useWorkStore: () => ({ work: { id: 'w' }, olnodeReloadSnapshot: id => received.push(id) }),
     useAiStore: () => ({ refreshKnowledge: noop }), cancelMemoryJobs: noop, isMain: () => false,
+    useUiStore: () => ({ experimentalAiEnabled: false }),
     autosave: { origin: 'receiver', hasPending: () => false }, readAiSourceRow: () => assert.fail('不可逐行覆盖')
   })
   for (const msg of sent) await handleAiEvent(msg)

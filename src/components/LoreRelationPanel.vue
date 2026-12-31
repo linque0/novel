@@ -60,15 +60,26 @@ function pickPreset(p) {
     reverse.value = p.reverse || ''
   }
 }
-function add() {
+const writing = ref(false)
+async function add() {
   const p = panel.value
-  if (!p || !target.value || !label.value.trim()) return
-  const [k, id] = String(target.value).split(':')
-  work.addLoreLink({ fromKind: kind.value, fromId: p.id, toKind: k, toId: id, label: label.value, reverseLabel: reverse.value, description: desc.value })
+  if (!p || !target.value || !label.value.trim() || writing.value) return
+  const key = String(target.value), split = key.indexOf(':')
+  if (split < 1) return
+  const data = { fromKind: kind.value, fromId:p.id, toKind:key.slice(0,split), toId:key.slice(split+1),
+    label:label.value, reverseLabel:reverse.value, description:desc.value }
+  if (p.graph) {
+    writing.value = true
+    try {
+      if (!await p.graph.add(data) || p !== panel.value) return
+    } finally { writing.value = false }
+  } else work.addLoreLink(data)
   target.value = null
   desc.value = ''
 }
 function remove(linkId) {
+  if (writing.value) return
+  if (panel.value?.graph) return panel.value.graph.remove(linkId)
   work.removeLoreLink(linkId)
 }
 function close() {
@@ -177,7 +188,7 @@ onBeforeUnmount(() => {
       </div>
       <NInput v-model:value="desc" size="small" placeholder="描述（可选，如：大陆东南沿海）" :maxlength="120" />
       <div class="lrp-actions">
-        <NButton size="small" type="primary" :disabled="!target || !label.trim()" @click="add">添加</NButton>
+        <NButton size="small" type="primary" :loading="writing" :disabled="!target || !label.trim()" @click="add">添加</NButton>
       </div>
     </div>
   </div>

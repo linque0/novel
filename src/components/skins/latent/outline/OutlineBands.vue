@@ -3,8 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import {
   ROW_HEAD,
   COL_HEAD,
-  ROW_FOLD,
-  COL_FOLD,
+  visibleBandRect,
   addBand,
   assignBandAxes,
   bandStyle,
@@ -21,13 +20,15 @@ const props = defineProps({
   cards: { type: Array, required: true },
   nodes: { type: Array, required: true },
   zoom: { type: Number, default: 1 },
+  multi: Boolean,
+  dropZone: Object,
   folded: { type: Array, default: () => [] },
   pickedIds: { type: Array, default: () => [] },
   hiddenBands: { type: Array, default: () => [] },
   point: { type: Function, required: true },
   disabled: Boolean
 })
-const emit = defineEmits(['preview', 'commit', 'fold', 'reveal', 'cancel', 'area-action'])
+const emit = defineEmits(['preview', 'commit', 'fold', 'reveal', 'cancel', 'area-action', 'pick-band'])
 const directions = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw']
 const axes = { row: '横栏', col: '纵栏' }
 const fonts = { serif: 'SimSun, serif', sans: '"Microsoft YaHei", sans-serif', mono: 'monospace' }
@@ -66,19 +67,18 @@ function paint(b) {
   }
 }
 function bandBox(b) {
-  const rect = { ...b.rect }
-  if (folded.value.has(b.id)) rect[b.axis === 'row' ? 'h' : 'w'] = b.axis === 'row' ? ROW_FOLD : COL_FOLD
-  return [box(rect), paint(b)]
+  return [box(visibleBandRect(b, folded.value.has(b.id))), paint(b)]
 }
 
 let drag = null
 const moving = ref('')
-const readout = ref('')
+const readout = shallowRef(null)
 function finishDrag() {
   const d = drag
   drag = null
   current.value = null
-  moving.value = readout.value = ''
+  moving.value = ''
+  readout.value = null
   if (d) {
     d.listeners.abort()
     if (d.target.hasPointerCapture?.(d.pointer)) d.target.releasePointerCapture(d.pointer)
@@ -88,10 +88,21 @@ function finishDrag() {
 function cancelDrag() {
   if (finishDrag()?.moved) emit('cancel')
 }
+function selectHead(e, b) {
+  if (!props.multi && !e.shiftKey && !e.ctrlKey && !e.metaKey) return false
+  if (!blocked.value) emit('pick-band', b.id)
+  return true
+}
+function layerKey(e) {
+  if (!panel.value && !drag && props.multi &&
+      (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'g'))) return
+  e.stopPropagation()
+}
 function begin(e, b, dir = '') {
   if (blocked.value || drag || e.button !== 0 || e.isPrimary === false) return
   e.preventDefault()
   closeTrace()
+  if (!dir && selectHead(e, b)) return
   const target = e.currentTarget
   const listeners = new AbortController()
   const view = target.ownerDocument.defaultView
@@ -105,6 +116,7 @@ function begin(e, b, dir = '') {
     moved: false,
     start: props.point(e),
     folded: folded.value.has(b.id),
+    viewport: dir && target.closest?.('.oc-canvas')?.getBoundingClientRect(),
     x: e.clientX,
     y: e.clientY,
     snapshot: {
@@ -148,7 +160,20 @@ function move(e) {
   })
   if (d.dir) {
     const r = board.bands.find((b) => b.id === d.b.id).rect
-    readout.value = Math.round(r.w) + ' × ' + Math.round(r.h) + (limited ? ' · 已到可读下限' : '')
+    // 读数贴近拖动边，在画布边缘向内让位，保持屏幕字号。
+    const z = props.zoom || 1
+    const v = d.viewport
+    const pad = limited ? 106 : 64
+    const x = v ? Math.max(v.left + pad, Math.min(v.right - pad, e.clientX)) : e.clientX
+    const y = v && e.clientY < v.top + 54 ? 34 : -34
+    readout.value = {
+      text: Math.round(r.w) + ' × ' + Math.round(r.h) + (limited ? ' · 已到可读下限' : ''),
+      style: {
+        left: point.x + (x - e.clientX) / z + 'px',
+        top: point.y + y / z + 'px',
+        transform: 'translate(-50%, -50%) scale(' + 1 / z + ')'
+      }
+    }
   }
   current.value = { board, nodePatch }
   emit('preview', current.value)
@@ -320,7 +345,7 @@ onBeforeUnmount(reset)
 <template>
   <div
     class="ob-layer"
-    :class="{ blocked }"
+    :class="{ blocked, multi, 'ob-sizing': !!readout }"
     :style="{
       '--handle': Math.min(22, Math.max(6, 10 / zoom)) + 'px',
       '--head-w': ROW_HEAD + 'px',
@@ -335,9 +360,9 @@ onBeforeUnmount(reset)
     @pointercancel.stop="lost"
     @lostpointercapture="lost"
     @contextmenu.prevent.stop
-    @keydown.stop
+    @keydown="layerKey"
     @keyup.stop
-    @wheel.stop
+    @wheel="(drag || panel || activePin) && $event.stopPropagation()"
   >
     <div
       v-for="b in visible"
@@ -358,7 +383,7 @@ onBeforeUnmount(reset)
       <div
         class="ob-head"
         :data-band-head="b.id"
-        :title="[b.title, b.subtitle, b.note, '拖动移动 · 单击编辑'].filter(Boolean).join('\n')"
+        :title="[b.title, b.subtitle, b.note, multi ? '单击选择或取消 · Ctrl+G 打包' : '拖动移动 · 单击编辑 · Shift/Ctrl 单击多选'].filter(Boolean).join('\n')"
         @pointerenter="!moving && (hot = b.id)"
         @pointerdown="begin($event, b)"
         @contextmenu.prevent.stop="edit(b)"
@@ -373,7 +398,12 @@ onBeforeUnmount(reset)
         >
           {{ folded.has(b.id) ? '▸' : '▾' }}
         </button>
-        <button type="button" class="ob-caption" @click="!$event.detail && edit(b)">
+        <button
+          type="button"
+          class="ob-caption"
+          :aria-pressed="multi ? pickedIds.includes(b.id) : undefined"
+          @click="!$event.detail && !selectHead($event, b) && edit(b)"
+        >
           <strong>{{ b.title || axes[b.axis] }}</strong>
           <small v-if="b.subtitle">{{ b.subtitle }}</small>
         </button>
@@ -389,8 +419,9 @@ onBeforeUnmount(reset)
           @contextmenu.prevent.stop="edit(b)"
         />
       </template>
-      <output v-if="moving === b.id && readout" class="ob-size">{{ readout }}</output>
     </div>
+    <div v-if="dropZone && !blocked" class="ob-drop-zone" :style="box(dropZone)" aria-hidden="true" />
+    <output v-if="readout" class="ob-size" :style="readout.style">{{ readout.text }}</output>
 
     <button
       v-for="p in pins"
@@ -589,6 +620,7 @@ onBeforeUnmount(reset)
 .ob-head,
 .ob-grip,
 .ob-pin,
+.ob-drop-zone,
 .ob-size {
   position: absolute;
   box-sizing: border-box;
@@ -598,6 +630,10 @@ onBeforeUnmount(reset)
   pointer-events: none;
   user-select: none;
   color: var(--text, #393329);
+}
+/* 拖边时仅关闭本画布卡片的尺寸过渡，避免卡片晚于连线到达端点。 */
+#app .ob-layer.ob-sizing:deep(~ .oc-node) {
+  transition-property: box-shadow, opacity;
 }
 .ob-layer button,
 .ob-dialog :is(select, input, textarea) {
@@ -622,8 +658,15 @@ onBeforeUnmount(reset)
   background: var(--fill);
 }
 .ob-band.enclosed::before {
-  outline: 2px solid #ffdfac;
-  background: #ffdfac12;
+  outline: 2px solid var(--accent, #a47039);
+  background: color-mix(in srgb, var(--accent, #a47039) 12%, var(--fill));
+}
+.ob-drop-zone {
+  z-index: 1;
+  pointer-events: none;
+  border-radius: 12px;
+  outline: 2px dashed var(--accent, #a47039);
+  background: color-mix(in srgb, var(--accent, #a47039) 14%, transparent);
 }
 .ob-band.moving::before {
   outline: 1.5px solid var(--ink);
@@ -639,7 +682,7 @@ onBeforeUnmount(reset)
   pointer-events: none;
 }
 .ob-head {
-  z-index: 3;
+  z-index: 4;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -660,10 +703,18 @@ onBeforeUnmount(reset)
 }
 .hot .ob-head,
 .ob-head:hover {
-  z-index: 5;
+  z-index: 7;
+}
+.ob-head:hover,
+.moving .ob-head {
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink) 10%, var(--bg-panel, #fffdf8));
 }
 .moving .ob-head {
   cursor: grabbing;
+}
+.multi .ob-head {
+  cursor: pointer;
 }
 .ob-head .ob-toggle {
   flex: 0 0 21px;
@@ -752,7 +803,7 @@ onBeforeUnmount(reset)
   z-index: 4;
 }
 .ob-band.hot .ob-grip {
-  z-index: 6;
+  z-index: 8;
 }
 .ob-grip::after {
   display: none;
@@ -775,9 +826,9 @@ onBeforeUnmount(reset)
   background: var(--ink);
 }
 .ob-size {
-  z-index: 9;
-  bottom: calc(100% + 9px);
-  right: 0;
+  z-index: 64;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
   padding: 5px 10px;
   border-radius: 6px;
   background: var(--text, #393329);

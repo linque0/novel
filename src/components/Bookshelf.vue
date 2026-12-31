@@ -4,6 +4,7 @@ import { liveQuery } from 'dexie'
 import { NButton, NModal, NInput, NSelect, NCheckbox, useMessage } from 'naive-ui'
 import DreamLaunchDialog from './agent/DreamLaunchDialog.vue'
 import { WORK_NAVIGATION } from './app-navigation'
+import { prepareWorkspaceTab } from './workspace-views.js'
 import { runFlowTransition } from '../services/latent/flow-transition.js'
 import OriginalShelf from './OriginalShelf.vue'
 import GravityShelf from './GravityShelf.vue'
@@ -128,7 +129,9 @@ function openWorkAt(w, tab = 'chapters', intent = 'browse') {
 async function openBook(w, tab, intent) {
   let chapterId
   try {
+    const loading = prepareWorkspaceTab(tab, isLatentSkin(ui.skin))
     await runFlowTransition(async () => {
+      if (loading && !await loading) throw new Error('页面加载失败')
       chapterId = await openShelfBook(work, w.id, intent)
       ui.workbenchMode = tab === 'agent' && ui.experimentalAiEnabled ? 'agent' : 'writing'
       if (WORK_NAVIGATION.some(item => item.key === tab)) work.tab = tab

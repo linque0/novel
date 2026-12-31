@@ -43,6 +43,16 @@ export async function journalStats() {
   }))
 }
 
+// 只用于判断下一轮空闲轮询能否复用检查结果，不代替提交回执或选版时的版本复核。
+export async function conflictStamp() {
+  return db.transaction('r', localTables, async () => {
+    if (await meta.get(BATCH)) return null
+    const waiting = await queue.where('state').equals('conflict').toArray()
+    if (!waiting.length || waiting.some(p => !p.token || !p.key) || waiting.length !== await queue.count()) return null
+    return JSON.stringify(waiting.map(p => [p.key, p.token, p.dir]))
+  })
+}
+
 // A window may edit before the first successful library connection. Never
 // publish an unbound local row over an existing object, even if a legacy
 // revision number happens to match. Identical snapshot rows need no write.
@@ -189,17 +199,30 @@ export async function settleBatch(batch, confirmed, conflict = null) {
   })
 }
 
+// 同一事务中，大范围同步用一次顺序读取代替数千次按键请求。小增量仍按键查。
+// 通过主键重新对齐输入顺序，保留缺项。所有版本和队列判断仍使用当前事务的值。
+async function journalRows(table, keys, needAll = false) {
+  if (needAll || (keys.length >= 256 && await table.count() <= keys.length * 2)) {
+    const all = await table.toArray()
+    const byKey = new Map(all.map(row => [row.key, row]))
+    return { matches: keys.map(key => byKey.get(key)), all }
+  }
+  return { matches: await table.bulkGet(keys) }
+}
+
 export async function applyLibraryRows(entries, dir, editing = new Set()) {
   if (!entries.length) return true
   const tableNames = [...new Set(entries.map(e => e.table))]
   return db.transaction('rw', [...tableNames.map(n => db.table(n)), ...localTables], async tx => {
     markLibraryRead(tx)
     const keys = entries.map(e => e.table + ':' + e.id)
-    const [pending, saved] = await Promise.all([queue.bulkGet(keys), meta.bulkGet(keys)])
     // 增量不一定包含本机冲突的那一行。按作品检查队列，包含已物理删除的节点。
     const boards = new Set(entries.map(op => boardOwner(op.table, op.id)).filter(Boolean))
-    const queued = boards.size || tableNames.includes('olnodes')
-      ? (await queue.toArray()).filter(p => p.outlineWorkId) : []
+    const needOutlineQueue = boards.size > 0 || tableNames.includes('olnodes')
+    const [{ matches: pending, all }, { matches: saved }] = await Promise.all([
+      journalRows(queue, keys, needOutlineQueue), journalRows(meta, keys)
+    ])
+    const queued = needOutlineQueue ? all.filter(p => p.outlineWorkId) : []
     for (const p of queued) if (boardOwner(p.table, p.id)) boards.add(p.outlineWorkId)
     const deferred = new Set()
     for (const p of queued) if (boards.has(p.outlineWorkId) || p.state === 'conflict') deferred.add(p.outlineWorkId)

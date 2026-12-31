@@ -186,14 +186,21 @@ export class Library {
       return [];
     }
     const rows = [];
-    for (const name of names) {
-      if (!name.endsWith('.json')) continue;
-      const file = await readJson(join(folder, name), null);
-      if (!file?.id || file.table !== table || !Number.isSafeInteger(file.revision) || file.revision < 1 ||
-          (!file.deleted && !file.row)) fail('INVALID_ENTITY', '作品库记录不完整：' + table);
-      if (file.deleted) {
-        if (deletions) deletions[table + ':' + file.id] = file.revision;
-      } else rows.push(file);
+    // 大书库有数千个小文件。附件可能含完整二进制编码，仍逐个读以限制峰值内存。
+    // 同批文件都已结束才检查结果，避免遇错后尚有读操作未完成就释放快照锁。
+    const size = table === 'assets' ? 1 : 8;
+    const files = names.filter(name => name.endsWith('.json'));
+    for (let i = 0; i < files.length; i += size) {
+      const batch = await Promise.allSettled(files.slice(i, i + size).map(name => readJson(join(folder, name), null)));
+      for (const result of batch) {
+        if (result.status === 'rejected') throw result.reason;
+        const file = result.value;
+        if (!file?.id || file.table !== table || !Number.isSafeInteger(file.revision) || file.revision < 1 ||
+            (!file.deleted && !file.row)) fail('INVALID_ENTITY', '作品库记录不完整：' + table);
+        if (file.deleted) {
+          if (deletions) deletions[table + ':' + file.id] = file.revision;
+        } else rows.push(file);
+      }
     }
     return rows;
   }

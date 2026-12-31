@@ -2,6 +2,8 @@
  * 零 Vue / 零 DOM，供 OutlineCanvas.vue 与 node 自测共用。 */
 
 import { displayOffsets } from './outline-display.js'
+import { childrenOf, subtreeIds } from '../../../outline/outline-scope.js'
+export { childrenOf, descendantsOf, scopeStats, nodeStats } from '../../../outline/outline-scope.js'
 import { shapePorts, sideBetween } from './canvas-model.js'
 import { isMiniBox, miniBoxSize, miniView, miniContains } from './outline-mini-view.js'
 
@@ -38,26 +40,6 @@ export function isContainer(n) {
   return n?.kind === 'container'
 }
 
-export function childrenOf(nodes, parentId) {
-  return nodes
-    .filter((n) => (n.parentId || null) === (parentId || null))
-    .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0))
-}
-
-export function descendantsOf(nodes, id) {
-  const out = []
-  const seen = new Set()
-  const walk = (pid) => {
-    for (const n of childrenOf(nodes, pid)) {
-      if (seen.has(n.id)) continue
-      seen.add(n.id)
-      out.push(n)
-      walk(n.id)
-    }
-  }
-  walk(id)
-  return out
-}
 
 /** 根到当前层的容器链（不含根占位）。 */
 export function scopePathIds(nodes, scopeId) {
@@ -86,50 +68,6 @@ export function layerNodes(nodes, scopeId) {
   return childrenOf(nodes, scopeId)
 }
 
-function subtreeIds(nodes, scopeId) {
-  if (!scopeId) return new Set(nodes.map((n) => n.id))
-  return new Set([scopeId, ...descendantsOf(nodes, scopeId).map((n) => n.id)])
-}
-
-function statusDone(n) {
-  return n.kind === 'event' && n.status === 'done'
-}
-
-/** 事件口径的层级统计。容器/便签/文本/锚点不充当事件。 */
-export function scopeStats(nodes, scopeId) {
-  const inside = scopeId ? [nodes.find((n) => n.id === scopeId), ...descendantsOf(nodes, scopeId)].filter(Boolean) : nodes
-  const events = inside.filter((n) => n.kind === 'event')
-  const done = events.filter(statusDone).length
-  const blocks = inside.filter((n) => isContainer(n) && n.id !== scopeId).length
-  let depth = 0
-  if (scopeId) {
-    const walk = (id, d) => {
-      depth = Math.max(depth, d)
-      for (const c of childrenOf(nodes, id)) if (isContainer(c)) walk(c.id, d + 1)
-    }
-    walk(scopeId, 0)
-  } else {
-    const walk = (id, d) => {
-      for (const c of childrenOf(nodes, id)) {
-        if (!isContainer(c)) continue
-        depth = Math.max(depth, d + 1)
-        walk(c.id, d + 1)
-      }
-    }
-    walk(null, 0)
-  }
-  return { total: events.length, done, blocks, depth, complete: events.length > 0 && done === events.length }
-}
-
-export function nodeStats(nodes, id) {
-  const n = nodes.find((x) => x.id === id)
-  if (!n) return { total: 0, done: 0, blocks: 0, depth: 0, complete: false }
-  if (!isContainer(n)) {
-    const done = statusDone(n) ? 1 : 0
-    return { total: n.kind === 'event' ? 1 : 0, done, blocks: 0, depth: 0, complete: n.kind === 'event' && done === 1 }
-  }
-  return scopeStats(nodes, id)
-}
 
 export function cardWidth(n) {
   return Math.max(M.cardMinW, Math.min(M.cardMaxW, Number(n.w) || M.cardW))

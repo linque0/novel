@@ -33,7 +33,7 @@ export function outlineToolbarLayout({width, height, focus, capabilities}) {
   const dockWidth = Math.min(count * (compact ? 44 : 54) + 25, Math.max(80,width-zoomWidth-28))
   const dockLeft = Math.max(8, Math.min((width-dockWidth)/2,width-zoomWidth-dockWidth-19))
   return {compact, headHeight:focus ? 0 : compact ? 48 : 52, zoomCompact, dockWidth, zoomWidth,
-    bottomInset: compact ? 62 : 72, dockLeft, visibleTools, overflowTools, legend: dockLeft >= 220}
+    bottomInset: compact ? 62 : 72, dockLeft, visibleTools, overflowTools, legend: dockLeft >= 242}
 }
 
 export function resizedCamera(camera, from, to) {

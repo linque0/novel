@@ -16,6 +16,7 @@ import {
 } from './settings-prefs.js'
 import SettingsPreview from './SettingsPreview.vue'
 import SettingsFlowBackground from './SettingsFlowBackground.vue'
+import SettingsGraphStyle from './SettingsGraphStyle.vue'
 
 const ui = useUiStore()
 const transitionMode = computed(() => normalizePageTransition(ui.pageTransitions))
@@ -62,6 +63,7 @@ function onThemeKeydown(event) {
   <div class="appearance-layout">
     <div class="appearance-controls">
       <SettingsFlowBackground />
+      <SettingsGraphStyle />
 
       <section class="setting-group">
         <div class="section-title">

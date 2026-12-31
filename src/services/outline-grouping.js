@@ -182,6 +182,12 @@ export function planGroup(nodes, pick, options = {}) {
   return { nodePatch, board: state.board, container, expanded }
 }
 
+// 只消费当前层的 saved，保留扩展字段和更外层的 saved。
+function restoreMember(m, scopeId, layout) {
+  const { saved, ...fields } = m ?? {}
+  return { ...fields, ...(saved ? localMember(saved, scopeId, layout) : emptyMember()) }
+}
+
 function releaseMembers({ board, layout }, shell, children, keepNote, x, y) {
   const scopeId = scopeOf(shell)
   const outer = board.members[shell.id]
@@ -192,10 +198,8 @@ function releaseMembers({ board, layout }, shell, children, keepNote, x, y) {
   board.areas = board.areas.map(a => a.scopeId === shell.id ? { ...a, scopeId } : a)
   for (const n of children) {
     const m = board.members[n.id]
-    // 只消费当前层的 saved。随成员保留未识别的扩展字段和更外层的 saved。
-    const { saved, ...fields } = m ?? {}
-    const restored = { ...fields, ...(saved ? localMember(saved, scopeId, layout) : emptyMember()) }
-    if (!saved && outer?.areaId) restored.areaId = outer.areaId
+    const restored = restoreMember(m, scopeId, layout)
+    if (!m?.saved && outer?.areaId) restored.areaId = outer.areaId
     if (m) {
       const inside = localMember(m, shell.id, layout)
       for (const axis of ['row', 'col']) {
@@ -211,6 +215,99 @@ function releaseMembers({ board, layout }, shell, children, keepNote, x, y) {
   }
   if (!keepNote) delete board.members[shell.id]
   else if (outer) board.members[shell.id] = localMember(outer, scopeId, layout)
+}
+
+// 解散和单项移出共用同一层换算。旧封装保留原画布坐标，新框直属子项以框左上角为原点。
+function promoteChild(state, shell, n) {
+  if (!validPosition(n)) return null
+  const patch = { id: n.id, parentId: scopeOf(shell) }
+  if (!shell.outlineFrame) return patch
+  let origin = n.outlineOrigin
+  let dx = origin?.dx ?? 0, dy = origin?.dy ?? 0
+  // 先解散外框时不会动孙节点。轮到内框时跳过已经删除或转为便签的层。
+  const seen = new Set()
+  while (origin?.previous && state.rows.get(origin.previous.frameId)?.kind !== 'container') {
+    if (seen.has(origin)) return null
+    seen.add(origin)
+    origin = origin.previous
+    dx += origin.dx
+    dy += origin.dy
+    const m = state.board.members[n.id]
+    if (m?.saved?.saved) state.board.members[n.id] = { ...m, saved: m.saved.saved }
+  }
+  if (n.canvasX != null) patch.canvasX = (shell.canvasX ?? 0) + n.canvasX + dx
+  if (n.canvasY != null) patch.canvasY = (shell.canvasY ?? 0) + n.canvasY + dy
+  if (origin) patch.outlineOrigin = origin.previous ?? null
+  return validPosition(patch) ? patch : null
+}
+
+function singleMove(state, n, patch) {
+  // 旧封装可能重排过子项。仅在冲突时追加，不改其他节点的顺序。
+  const siblings = [...state.rows.values()].filter(s => scopeOf(s) === patch.parentId)
+  if (siblings.some(s => order(s) === order(n))) {
+    patch.sortOrder = siblings.reduce((max, s) => Math.max(max, order(s)), -1000) + 1000
+    if (!validPosition(patch)) return null
+  }
+  return { nodePatch: [patch], board: state.board }
+}
+
+function leaveContainer(state, n) {
+  const shell = state.rows.get(n.parentId)
+  if (shell?.kind !== 'container' || !validPosition(shell)) return null
+  const patch = promoteChild(state, shell, n)
+  // 单项离开不会带走框内的栏和区域。
+  const members = state.board.members
+  if (patch && members[n.id]) {
+    const restored = restoreMember(members[n.id], patch.parentId, state.layout)
+    const { rowId, colId, areaId, manualAxes, ...extra } = restored
+    if (rowId || colId || areaId || manualAxes.length || Object.keys(extra).length) members[n.id] = restored
+    else delete members[n.id]
+  }
+  return patch
+}
+
+export function planMoveUpOne(nodes, id, options = {}) {
+  const state = options && snapshot(nodes, options)
+  const n = state?.rows.get(id)
+  if (!n?.parentId || n.kind === 'arrow') return null
+  const patch = leaveContainer(state, n)
+  if (!patch || !validScope(state.rows, patch.parentId)) return null
+  return singleMove(state, n, patch)
+}
+
+// 原版就地展开时可跨过多个新框。只对经过的层出栈、入栈，坐标用最终落点。
+export function planFrameDrop(nodes, id, parentId, point, options = {}) {
+  const state = options && snapshot(nodes, options)
+  const n = state?.rows.get(id)
+  if (!n || n.kind === 'arrow' || !validPosition(n) || (parentId !== null && !validId(parentId)) ||
+      scopeOf(n) === parentId || !Number.isFinite(point?.x) || !Number.isFinite(point?.y) ||
+      !validScope(state.rows, scopeOf(n)) || !validScope(state.rows, parentId)) return null
+  const path = scope => {
+    const chain = []
+    for (let host = state.rows.get(scope); host; host = state.rows.get(host.parentId)) chain.push(host)
+    return chain
+  }
+  const leaving = path(n.parentId), entering = path(parentId)
+  if (entering.includes(n)) return null
+  while (leaving.length && leaving.at(-1) === entering.at(-1)) {
+    leaving.pop()
+    entering.pop()
+  }
+  let current = n
+  for (let i = 0; i < leaving.length; i++) {
+    const up = leaveContainer(state, current)
+    if (!up) return null
+    current = { ...current, ...up }
+  }
+  const members = state.board.members
+  let origin = current.outlineOrigin
+  for (const host of entering.reverse()) {
+    if (members[id]) members[id] = { ...emptyMember(), saved: members[id] }
+    if (host.outlineFrame) origin = { frameId: host.id, dx: 0, dy: 0, previous: origin ?? null }
+  }
+  const patch = { id, parentId, canvasX: point.x, canvasY: point.y }
+  if (origin !== n.outlineOrigin) patch.outlineOrigin = origin
+  return singleMove(state, n, patch)
 }
 
 export function planDissolve(nodes, id, options = {}) {
@@ -232,28 +329,8 @@ export function planDissolve(nodes, id, options = {}) {
   const x = shell.outlineFrame ? shell.canvasX ?? 0 : 0
   const y = shell.outlineFrame ? shell.canvasY ?? 0 : 0
   for (const n of children) {
-    if (!validPosition(n)) return null
-    const patch = { id: n.id, parentId }
-    // 旧封装保留了原画布坐标。只有新式框的直属子项以框左上角为原点。
-    if (shell.outlineFrame) {
-      let origin = n.outlineOrigin
-      let dx = origin?.dx ?? 0, dy = origin?.dy ?? 0
-      // 先解散外框时不会动孙节点。轮到内框时跳过已经删除或转为便签的层。
-      const seen = new Set()
-      while (origin?.previous && state.rows.get(origin.previous.frameId)?.kind !== 'container') {
-        if (seen.has(origin)) return null
-        seen.add(origin)
-        origin = origin.previous
-        dx += origin.dx
-        dy += origin.dy
-        const m = state.board.members[n.id]
-        if (m?.saved?.saved) state.board.members[n.id] = { ...m, saved: m.saved.saved }
-      }
-      if (n.canvasX != null) patch.canvasX = x + n.canvasX + dx
-      if (n.canvasY != null) patch.canvasY = y + n.canvasY + dy
-      if (!validPosition(patch)) return null
-      if (origin) patch.outlineOrigin = origin.previous ?? null
-    }
+    const patch = promoteChild(state, shell, n)
+    if (!patch) return null
     patches.set(n.id, patch)
   }
 

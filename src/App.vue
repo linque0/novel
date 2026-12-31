@@ -1,7 +1,7 @@
 <!-- 应用根壳层：按运行模式分发主工作台（书架/创作区）与独立面板窗口（PanelHost / 写作分析），
      统一装配 Naive UI 主题覆盖、全局弹窗、自动更新安装屏障（__updateSaveBarrier）及液态转场层。 -->
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
 import { NConfigProvider, NMessageProvider, NDialogProvider, NButton, zhCN, dateZhCN, darkTheme } from 'naive-ui'
 import AppUpdateControls from './components/AppUpdateControls.vue'
 import { useDshOverrides } from '../plugin/dsh/theme.js'
@@ -13,7 +13,6 @@ import { panelSetEntity } from './services/panelwindows'
 import { installLibrarySync } from './services/library-sync'
 import { openDbWithRetry } from './db/database'
 import Bookshelf from './components/Bookshelf.vue'
-import SettingsWindow from './components/SettingsWindow.vue'
 import StudioWorkspace from './components/StudioWorkspace.vue'
 import GlobalSearch from './components/GlobalSearch.vue'
 import ImportDialog from './components/ImportDialog.vue'
@@ -29,7 +28,6 @@ import LoreRelationPanel from './components/LoreRelationPanel.vue'
 import LoreDetail from './components/LoreDetail.vue'
 import PrefBridge from './components/PrefBridge.vue'
 import LibraryConflicts from './components/LibraryConflicts.vue'
-import PanelHost from './components/PanelHost.vue'
 import FlowTransitionOverlay from './components/skins/latent/FlowTransitionOverlay.vue'
 import { flowTransition } from './services/latent/flow-transition.js'
 import { cancelMemoryJobs } from './services/ai/memory-queue.js'
@@ -64,6 +62,8 @@ installAppBus()
 /* 功能面板窗口（9.2-W5）：URL 带 ?panel=<type>:<workId>:<entityId> 时渲染精简面板布局 */
 const panelSpec = new URLSearchParams(location.search).get('panel')?.split(':')
 const panelMode = !!panelSpec
+const SettingsWindow = defineAsyncComponent(() => import('./components/SettingsWindow.vue'))
+const PanelHost = shallowRef(null)
 const panelType = panelSpec?.[0] || ''
 const analysisPanel = panelType === 'writing-analysis'
 const waitsForPanel = analysisPanel || panelType === 'settings'
@@ -264,7 +264,11 @@ async function boot() {
     return
   }
   // Appearance is required for the first panel frame; AI configuration is not.
-  await ui.loadPrefs()
+  // 只有独立面板才装载全部拆窗组件。仍在 prefsReady、面板亮相和保存屏障就绪前完成。
+  await Promise.all([
+    ui.loadPrefs(),
+    panelMode && !analysisPanel && import('./components/PanelHost.vue').then(m => { PanelHost.value = m.default })
+  ])
   prefsReady.value = true
   revealPanel()
   startAutosave()

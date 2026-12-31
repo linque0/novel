@@ -80,7 +80,12 @@ async function saveOutline(){
   if(outlineBase.value!==JSON.stringify([outline.value?.id,outline.value?.text,outline.value?.html]))throw new Error('章纲已在别处变化，请重新选择本章后编辑')
   let node=outline.value
   if(!node)node=work.olnodeAdd(null,{kind:'anchor',refId:current.value.id,title:current.value.title,outlineNature:'future',text:outlineText.value})
-  else {work.olnodePushUndo(true);work.olnodeSetRich(node.id,outlineText.value,null)}
+  else {
+    if(!work.olnodeCanWrite(node.id))throw new Error('章纲已锁定，输入仍保留')
+    work.olnodePushUndo(true)
+    work.olnodeSetRich(node.id,outlineText.value,null)
+  }
+  if(!node)throw new Error('当前无法新增章纲，输入仍保留')
   await autosave.flushAll();if(autosave.hasPending('olnodes',node.id)){outlineBase.value=JSON.stringify([node.id,node.text,node.html]);rememberOutline();throw new Error('章纲保存失败，输入仍保留，请重试')}
   const key=draftKey();if(key){outlineDrafts.delete(key);await db.appconfig.delete(key)}resetOutline();notice.value='本章章纲已保存；旧运行继续遵守来源版本检查'
 }

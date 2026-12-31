@@ -110,19 +110,38 @@ export function childrenOf(nodes, parentId) {
     .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0))
 }
 
-export function descendantsOf(nodes, id) {
-  const out = []
-  const seen = new Set()
-  const walk = (pid) => {
-    for (const n of childrenOf(nodes, pid)) {
+function childrenByParent(nodes) {
+  const byParent = new Map()
+  for (const n of nodes) {
+    const parent = n.parentId || null
+    if (!byParent.has(parent)) byParent.set(parent, [])
+    byParent.get(parent).push(n)
+  }
+  return byParent
+}
+
+export function descendantsOf(nodes, id, { stopAtFrames = false } = {}) {
+  const index = childrenByParent(nodes)
+  const out = [], seen = new Set()
+  const walk = pid => {
+    const children = index.get(pid || null)
+    if (!children) return
+    children.sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0))
+    for (const n of children) {
       if (seen.has(n.id)) continue
       seen.add(n.id)
       out.push(n)
-      walk(n.id)
+      if (!stopAtFrames || !n.outlineFrame) walk(n.id)
     }
   }
   walk(id)
   return out
+}
+
+// 旧泳道及其绝对子项一同平移。新框的子项以框为原点，只移动框本身。
+export function translationGroup(nodes, n) {
+  if (!isContainer(n) || n.outlineFrame) return [n]
+  return [n, ...descendantsOf(nodes, n.id, { stopAtFrames: true })]
 }
 
 /** 根到当前层的容器链（不含根占位）。 */
@@ -152,9 +171,15 @@ export function layerNodes(nodes, scopeId) {
   return childrenOf(nodes, scopeId)
 }
 
-function subtreeIds(nodes, scopeId) {
-  if (!scopeId) return new Set(nodes.map((n) => n.id))
-  return new Set([scopeId, ...descendantsOf(nodes, scopeId).map((n) => n.id)])
+// 关系投影只需要成员集合，无须为每个后代过滤和排序整张表。
+export function subtreeIds(nodes, scopeId) {
+  if (!scopeId) return new Set(nodes.map(n => n.id))
+  const index = childrenByParent(nodes)
+  const inside = new Set([scopeId])
+  for (const id of inside) {
+    for (const child of index.get(id) || []) inside.add(child.id)
+  }
+  return inside
 }
 
 function statusDone(n) {
@@ -168,21 +193,14 @@ export function scopeStats(nodes, scopeId) {
   const done = events.filter(statusDone).length
   const blocks = inside.filter((n) => isContainer(n) && n.id !== scopeId).length
   let depth = 0
-  if (scopeId) {
-    const walk = (id, d) => {
-      depth = Math.max(depth, d)
-      for (const c of childrenOf(nodes, id)) if (isContainer(c)) walk(c.id, d + 1)
+  const children = childrenByParent(inside)
+  const levels = new Map([[scopeId || null, 0]])
+  for (const [id, level] of levels) {
+    for (const child of children.get(id) || []) {
+      if (!isContainer(child) || levels.has(child.id)) continue
+      depth = Math.max(depth, level + 1)
+      levels.set(child.id, level + 1)
     }
-    walk(scopeId, 0)
-  } else {
-    const walk = (id, d) => {
-      for (const c of childrenOf(nodes, id)) {
-        if (!isContainer(c)) continue
-        depth = Math.max(depth, d + 1)
-        walk(c.id, d + 1)
-      }
-    }
-    walk(null, 0)
   }
   return { total: events.length, done, blocks, depth, complete: events.length > 0 && done === events.length }
 }
@@ -455,20 +473,29 @@ export function buildLayerLayout(nodes, scopeId, expanded, opts = {}) {
     }
   }
 
-  const expandContainer = (n, depth = 0) => {
+  // 拖动预览已经是当前画布坐标。仅从存储坐标读取新框的直属子项时需要加上原点。
+  const position = (n, origin) => {
+    const preview = opts.posOf?.(n)
+    if (preview) return preview
+    const initial = n.canvasX == null ? opts.initialPosition?.(n) : null
+    return {
+      x: (origin?.x ?? 0) + (initial?.x ?? (Number(n.canvasX) || 0)),
+      y: (origin?.y ?? 0) + (initial?.y ?? (Number(n.canvasY) || 0))
+    }
+  }
+  const expandContainer = (n, depth = 0, placed) => {
     if (!isContainer(n) || !expanded.has(n.id)) return
+    const pos = placed || position(n)
     const card = sizes.get(n.id)
-    /* 拖动中的临时坐标优先：容器本体与内部子节点必须使用同一实时位置。 */
-    const pos = opts.posOf?.(n) || { x: Number(n.canvasX) || 0, y: Number(n.canvasY) || 0 }
     if (isFreeContainer(n)) {
       for (const child of childrenOf(nodes, n.id)) {
-        const entry = { node: child, parentId: n.id, depth: depth + 1 }
+        const entry = { node: child, parentId: n.id, depth: depth + 1, pos: position(child, n.outlineFrame ? pos : null) }
         freeChildren.push(entry)
         freeById.set(child.id, entry)
         if (isContainer(child)) {
           const childDrag = opts.sizeOf?.(child)
           sizes.set(child.id, childDrag ? clampDragSize(child, childDrag) : containerCardSize(nodes, child, expanded))
-          expandContainer(child, depth + 1)
+          expandContainer(child, depth + 1, entry.pos)
         } else {
           sizes.set(child.id, null)
         }

@@ -4,7 +4,7 @@
  * 通过租约心跳、epoch 与源数据 manifest 哈希防止读旧写新或并发撕裂。
  */
 import { db, uid } from './database.js'
-import { SOURCE_TABLES, projectBook, sourceManifest, PROJECTION_VERSION } from '../services/project/normalize.js'
+import { SOURCE_TABLES, projectBook, planProjectionRows, sourceManifest, PROJECTION_VERSION } from '../services/project/normalize.js'
 import { projectGraph } from '../services/project/graph.js'
 import { checkAbort, sourceChanged, rowHash } from '../services/project/text.js'
 
@@ -98,19 +98,15 @@ async function buildProjection(workId, { force, signal, epochAtStart, leaseId, l
     })
     return { ...old, index: { ...old.index, status: 'ready' } }
   }
-  const model = projectBook(bundle, old?.docs), graph = projectGraph(bundle, model.docs, decisions)
   const incremental = !force && old?.index.projectionVersion === PROJECTION_VERSION
+  const model = projectBook(bundle, old?.docs, { previousChunks: incremental ? old.chunks : undefined, manifest })
+  const graph = projectGraph(bundle, model.docs, decisions)
   const generation = incremental ? old.index.generation : uid()
-  const rows = (items) => items.map((r) => ({ ...r, generation, rowKey: generation + ':' + r.id }))
-  const groups = [[db.aidoc,rows(model.docs)], [db.aichunk,rows(model.chunks)], [db.aientity,rows(graph.entities)], [db.aiedge,rows(graph.edges)]]
-  const oldGroups = [old?.docs || [], old?.chunks || [], old?.entities || [], old?.edges || []]
-  const changes = groups.map(([table, items], idx) => {
-    const existing = new Map(oldGroups[idx].map((r) => [r.rowKey,r]))
-    const ids = new Set(items.map((r) => r.rowKey))
-    return [table, items.filter((r) => rowHash(r) !== rowHash(existing.get(r.rowKey))), oldGroups[idx].filter((r) => !ids.has(r.rowKey)).map((r) => r.rowKey)]
-  })
+  const group = (table, items, prior) => [table, planProjectionRows(items, generation, incremental ? prior : null)]
+  const groups = [group(db.aidoc, model.docs, old?.docs), group(db.aichunk, model.chunks, old?.chunks),
+    group(db.aientity, graph.entities, old?.entities), group(db.aiedge, graph.edges, old?.edges)]
   try {
-    if (!incremental) for (const [table, items] of groups) for (let i=0;i<items.length;i+=150) {
+    if (!incremental) for (const [table, { rows: items }] of groups) for (let i=0;i<items.length;i+=150) {
       checkAbort(signal)
       if (paused || epoch !== startedEpoch) throw sourceChanged()
       await table.bulkPut(items.slice(i,i+150))
@@ -124,7 +120,7 @@ async function buildProjection(workId, { force, signal, epochAtStart, leaseId, l
       checkAbort(signal)
       const lease=await db.airuns.get(leaseId)
       if (paused || epoch !== startedEpoch || lease?.owner!==leaseOwner || lease.leaseUntil<=Date.now() || sourceManifest(await bundleInTransaction(workId)).hash !== manifest.hash || rowHash({decisions:await db.aidecisions.where('workId').equals(workId).toArray()}) !== decisionsHash) throw sourceChanged()
-      if (incremental) for (const [table, puts, deletes] of changes) {
+      if (incremental) for (const [table, { puts, deletes }] of groups) {
         if (deletes.length) await table.bulkDelete(deletes)
         if (puts.length) await table.bulkPut(puts)
       }
@@ -132,7 +128,7 @@ async function buildProjection(workId, { force, signal, epochAtStart, leaseId, l
     })
     // Readers freeze the revision; obsolete generations are never mixed with current rows.
     if (!incremental && old?.index.generation) for (const [table] of groups) await table.where('[workId+generation]').equals([workId,old.index.generation]).delete().catch(()=>{})
-    return { index, docs: rows(model.docs), chunks: rows(model.chunks), entities: rows(graph.entities), edges: rows(graph.edges) }
+    return { index, docs: groups[0][1].rows, chunks: groups[1][1].rows, entities: groups[2][1].rows, edges: groups[3][1].rows }
   } catch (error) {
     if (!incremental) for (const [table] of groups) await table.where('[workId+generation]').equals([workId,generation]).delete()
     throw error

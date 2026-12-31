@@ -4,7 +4,7 @@
  * 并将正文/卷/人物/关系/关联/设定/大纲节点/连线/灵感/批注/附件统一切片投影。
  */
 import { normalizeText, hashContent, rowHash, chapterHash, stableStringify, tokens } from './text.js'
-import { chunkText, paragraphRanges } from './chunker.js'
+import { CHUNKER_VERSION, chunkText, paragraphRanges } from './chunker.js'
 import { rolesOf } from '../character-tags.js'
 import { characterBiographyText } from '../character-biographies.js'
 import { outlineConnections } from './outline-connections.js'
@@ -13,11 +13,13 @@ export const PROJECTION_VERSION = 3
 export const SOURCE_TABLES = ['works', 'volumes', 'chapters', 'outlines', 'characters', 'relations', 'lorelinks', 'lorecats', 'lore', 'mubu', 'olnodes', 'snippets', 'annotations', 'assets', 'links']
 export const TABLE_FOR_TYPE = { work: 'works', volume: 'volumes', chapter: 'chapters', outline: 'outlines', outlineconnection:'olnodes', character: 'characters', relation: 'relations', lorelink: 'lorelinks', lorecat: 'lorecats', lore: 'lore', mubu: 'mubu', olnode: 'olnodes', snippet: 'snippets', annotation: 'annotations', asset: 'assets', link: 'links' }
 export function orderedChapters(bundle) {
-  const out = [], used = new Set()
+  const out = [], volumes = new Map(), orphans = []
   const compare = (a, b) => (a.sortOrder || 0) - (b.sortOrder || 0) || String(a.id).localeCompare(String(b.id))
   for (const v of (bundle.volumes || []).filter((r) => !r.deletedAt).sort(compare))
-    for (const ch of (bundle.chapters || []).filter((r) => !r.deletedAt && r.volumeId === v.id).sort(compare)) { used.add(ch.id); out.push(ch) }
-  out.push(...(bundle.chapters || []).filter((r) => !r.deletedAt && !used.has(r.id)).sort(compare))
+    volumes.set(v.id, [])
+  for (const ch of bundle.chapters || []) if (!ch.deletedAt) (volumes.get(ch.volumeId) || orphans).push(ch)
+  for (const group of volumes.values()) out.push(...group.sort(compare))
+  out.push(...orphans.sort(compare))
   return out
 }
 export function sourceManifest(bundle) {
@@ -29,18 +31,84 @@ export function sourceManifest(bundle) {
     .sort((a, b) => (a.table + ':' + a.id).localeCompare(b.table + ':' + b.id))
   return { entries, hash: hashContent(stableStringify(entries)), layoutHash: hashContent(stableStringify(orderedChapters(bundle).map((ch) => [ch.id, ch.volumeId]))) }
 }
-export function projectBook(bundle, previous = []) {
+
+// 仅用于派生索引。复用项来自同一份不可变的旧代快照，不能用时间戳判断稿件是否变化。
+export function planProjectionRows(items, generation, previous) {
+  const existing = previous && new Map(previous.map(row => [row.rowKey, row]))
+  const puts = []
+  const rows = items.map(item => {
+    const rowKey = generation + ':' + item.id
+    const prior = existing?.get(rowKey)
+    existing?.delete(rowKey)
+    if (item === prior) return prior
+    const row = { ...item, generation, rowKey }
+    // 图实体和边常是内容相同的新对象。键顺序或时间戳不同仍走原有的规范化比较。
+    if (!existing || !prior || (JSON.stringify(row) !== JSON.stringify(prior) && rowHash(row) !== rowHash(prior))) {
+      puts.push(row)
+    }
+    return row
+  })
+  return { rows, puts, deletes: existing ? [...existing.keys()] : [] }
+}
+// IndexedDB 按行键而非正文顺序返回切片。缺块、串书或版本不符时只重算对应文档。
+function reusableChunks(chunks, workId) {
+  const groups = new Map()
+  for (const c of chunks) {
+    if (!groups.has(c.docId)) groups.set(c.docId, [])
+    groups.get(c.docId).push(c)
+  }
+  return (id, text) => {
+    const parts = groups.get(id) || []
+    let at = 0
+    for (const [idx, c] of parts.sort((a,b) => a.idx - b.idx).entries()) {
+      if (c.workId !== workId || c.chunkerVersion !== CHUNKER_VERSION || c.idx !== idx ||
+          c.coreStart !== at || c.coreEnd <= at || c.contextStart < 0 || c.contextStart > at ||
+          text.slice(c.contextStart, c.coreEnd) !== c.text) return null
+      at = c.coreEnd
+    }
+    return at === text.length ? parts : null
+  }
+}
+
+export function projectBook(bundle, previous = [], { previousChunks, manifest } = {}) {
   if (!bundle.work || bundle.work.deletedAt) return { docs: [], chunks: [], issues: [], manifest: sourceManifest(bundle) }
   const workId = bundle.work.id, docs = [], chunks = [], issues = [], old = new Map(previous.map((d) => [d.id, d]))
-  const live = (table) => (bundle[table] || []).filter((r) => !r.deletedAt && (!r.workId || r.workId === workId))
-  const versions = (table, row) => ({ table, id: row.id, hash: table === 'chapters' ? chapterHash(row) : rowHash(row) })
+  const reuse = previousChunks && reusableChunks(previousChunks, workId)
+  const lists = new Map(), versionsByRow = new WeakMap()
+  const live = (table) => {
+    if (!lists.has(table)) lists.set(table, (bundle[table] || []).filter(r => !r.deletedAt && (!r.workId || r.workId === workId)))
+    return lists.get(table)
+  }
+  const versions = (table, row) => {
+    let version = versionsByRow.get(row)
+    if (version?.table !== table) {
+      version = { table, id: row.id, hash: table === 'chapters' ? chapterHash(row) : rowHash(row) }
+      versionsByRow.set(row, version)
+    }
+    return version
+  }
   const add = (type, row, text, path, semanticClass, meta = {}, deps = [], identity = row.id) => {
     const id = `doc:${workId}:${type}:${identity}`, plainText = normalizeText(text, 'text')
-    const paragraphs = paragraphRanges(plainText, old.get(id)?.paragraphs)
-    const doc = { id, workId, sourceType: type, sourceId: row.id, sourceTable: TABLE_FOR_TYPE[type], title: row.title || row.name || path.at(-1) || '未命名',
-      headingPath: path, orderKey: String(docs.length).padStart(9, '0'), plainText, markdown: plainText, paragraphs, semanticClass,
-      sourceHash: type === 'chapter' ? chapterHash(row) : rowHash(row), textHash: hashContent(plainText),
-      deps: [versions(TABLE_FOR_TYPE[type], row), ...deps], contextHash: hashContent(stableStringify([path, meta, deps])),
+    const version = versions(TABLE_FOR_TYPE[type], row), prior = old.get(id)
+    const contextHash = hashContent(stableStringify([path, meta, deps]))
+    const orderKey = String(docs.length).padStart(9, '0')
+    const title = row.title || row.name || path.at(-1) || '未命名'
+    if (reuse && prior?.projectionVersion === PROJECTION_VERSION && prior.workId === workId &&
+        prior.sourceType === type && prior.sourceId === row.id && prior.sourceHash === version.hash &&
+        prior.contextHash === contextHash && prior.orderKey === orderKey && prior.title === title &&
+        prior.semanticClass === semanticClass && prior.plainText === plainText) {
+      const parts = reuse(id, plainText)
+      if (parts) {
+        docs.push(prior)
+        chunks.push(...parts)
+        return prior
+      }
+    }
+    const paragraphs = paragraphRanges(plainText, prior?.paragraphs)
+    const doc = { id, workId, sourceType: type, sourceId: row.id, sourceTable: TABLE_FOR_TYPE[type], title,
+      headingPath: path, orderKey, plainText, markdown: plainText, paragraphs, semanticClass,
+      sourceHash: version.hash, textHash: hashContent(plainText),
+      deps: [version, ...deps], contextHash,
       meta, projectionVersion: PROJECTION_VERSION, tokenEstimate: tokens(plainText), updatedAt: Date.now() }
     docs.push(doc)
     chunks.push(...chunkText(plainText, { docId: id, paragraphs }).map((c) => ({ ...c, workId })))
@@ -48,11 +116,12 @@ export function projectBook(bundle, previous = []) {
   }
   const work = bundle.work
   add('work', work, [work.title, work.author, work.genre, work.intro || work.description || work.synopsis, work.status].filter(Boolean).join('\n'), [work.title], 'metadata')
-  for (const v of live('volumes').sort((a,b) => (a.sortOrder || 0) - (b.sortOrder || 0))) add('volume', v, v.title || '', [work.title, v.title || '未命名卷'], 'metadata')
+  const volumes = new Map(live('volumes').map(v => [v.id, v]))
+  for (const v of live('volumes').slice().sort((a,b) => (a.sortOrder || 0) - (b.sortOrder || 0))) add('volume', v, v.title || '', [work.title, v.title || '未命名卷'], 'metadata')
   const chapterIndex = new Map()
   for (const [i, ch] of orderedChapters(bundle).entries()) {
     chapterIndex.set(ch.id, i)
-    const v = live('volumes').find((r) => r.id === ch.volumeId)
+    const v = volumes.get(ch.volumeId)
     add('chapter', ch, normalizeText(ch.content, ch.fmt), [v?.title || '未分卷', ch.title || '未命名章'], 'fact', { chapterId: ch.id, orderIdx: i, volumeId: ch.volumeId, status: ch.status }, v ? [versions('volumes', v)] : [])
   }
   const chars = new Map(live('characters').map((r) => [r.id, r]))
@@ -81,6 +150,11 @@ export function projectBook(bundle, previous = []) {
   issues.push(...connections.issues)
   const tree = (table, type, rootLabel, semanticClass) => {
     const rows = live(table), byId = new Map(rows.map((r) => [r.id,r])), seen = new Set()
+    const children = new Map()
+    for (const row of rows) {
+      if (!children.has(row.parentId)) children.set(row.parentId, [])
+      children.get(row.parentId).push(row)
+    }
     const walk = (row, chain = []) => {
       if (seen.has(row.id)) return
       seen.add(row.id)
@@ -92,7 +166,7 @@ export function projectBook(bundle, previous = []) {
       const written = type === 'olnode' && row.outlineNature === 'written'
       add(type, row, [row.title, body, ...boxes, ...rels].filter(Boolean).join('\n'), [written?'已写内容纲':rootLabel, ...ancestors.map((n) => n.title || normalizeText(n.text || n.html).split('\n')[0] || '空节点')], written?'summary':semanticClass,
         { parentId: row.parentId, refId: row.refId, kind: row.kind, rels: row.rels || [], chapterId: chapterIndex.has(row.refId) ? row.refId : null, outlineNature:row.outlineNature, sourceChapterVersions:row.sourceChapterVersions || [] }, [...ancestors.slice(0,-1).map((n) => versions(table,n)),...(written?(row.sourceChapterVersions||[]).map(v=>({table:'chapters',id:v.id,hash:v.hash})):[])])
-      rows.filter((r) => r.parentId === row.id).sort((a,b) => (a.sortOrder || 0) - (b.sortOrder || 0) || String(a.id).localeCompare(String(b.id))).forEach((r) => walk(r, ancestors))
+      children.get(row.id)?.sort((a,b) => (a.sortOrder || 0) - (b.sortOrder || 0) || String(a.id).localeCompare(String(b.id))).forEach((r) => walk(r, ancestors))
     }
     rows.filter((r) => !r.parentId || !byId.has(r.parentId)).sort((a,b) => (a.sortOrder || 0) - (b.sortOrder || 0)).forEach((r) => walk(r))
     for (const row of rows.filter((r) => !seen.has(r.id))) { issues.push({ type: 'tree-cycle', table, sourceId: row.id }); walk(row) }
@@ -123,5 +197,5 @@ export function projectBook(bundle, previous = []) {
     add('asset', r, normalizeText(r.transcript || r.extractedText || '', 'text'), ['附件', r.name || r.id], 'metadata', { unparsed: !r.transcript && !r.extractedText, mime: r.mime })
     if (!r.transcript && !r.extractedText) issues.push({ type: 'unparsed-asset', sourceId: r.id, title: r.name })
   }
-  return { docs, chunks, issues, manifest: sourceManifest(bundle) }
+  return { docs, chunks, issues, manifest: manifest ?? sourceManifest(bundle) }
 }

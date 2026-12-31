@@ -9,8 +9,19 @@ import * as rules from '../src/services/library-recovery.js'
 
 const clone = structuredClone
 async function fixture() {
+  let clock = 1000, seq = 0
+  const timers = new Map()
+  async function poll(ms = 1500) {
+    clock += ms
+    const tick = [...timers.entries()].find(([, timer]) => timer.delay === 1500)
+    assert.ok(tick, '应有下一轮空闲检查')
+    timers.delete(tick[0])
+    tick[1].fn()
+    await new Promise(resolve => setImmediate(resolve))
+  }
   const context = vm.createContext({ Blob, crypto: globalThis.crypto, window: { native: { libraryStatus: () => ({ dir:'lib' }) } },
-    setTimeout: () => 1, clearTimeout() {} })
+    Date: class extends Date { static now() { return clock } },
+    setTimeout(fn, delay) { timers.set(++seq, {fn, delay}); return seq }, clearTimeout(id) { timers.delete(id) } })
   const sources = ['chapters','assets','olnodes']
   let n = 0, mw
   const tables = new Map()
@@ -80,8 +91,113 @@ async function fixture() {
     await service.installLibrarySync()
     return service
   }
-  return { db, hook:hook.namespace, api, core, edit, start, load }
+  return { db, hook:hook.namespace, api, core, edit, start, load, poll }
 }
+
+test('大量同步记录按传入键对齐，不能遗漏本地待提交、新旧版本、冲突和删除', async () => {
+  const {db,api} = await fixture()
+  const local = db.table('chapters'), dir = 'lib'
+  const ids = Array.from({length:320},(_,i)=>'c'+i)
+  const ops = ids.map(id=>({table:'chapters',kind:'put',id,revision:2,row:{id,workId:'w',content:'库中'+id}}))
+  for (const id of ids.slice().reverse()) {
+    if (id==='c5') continue
+    db.libraryMeta.put({key:'chapters:'+id,dir,revision:id==='c1'?2:1})
+  }
+  for (const id of ids.slice(0,5)) local.put({id,workId:'w',content:'本地'+id})
+  const conflict = {id:'preserve',remote:ops[2].row}
+  db.libraryMeta.put({key:'chapters:c2',dir,revision:2,conflict})
+  db.libraryOutbox.put({key:'chapters:c0',dir,table:'chapters',id:'c0',token:'pending',state:'pending'})
+  ops[4] = {...ops[4],kind:'delete',row:null}
+  const calls = []
+  for (const source of [db.libraryOutbox,db.libraryMeta]) {
+    const read = source.bulkGet
+    source.bulkGet = keys => { calls.push(keys.length);return read(keys) }
+  }
+  assert.equal(await api.applyLibraryRows(ops,dir),false)
+  assert.deepEqual(calls,[])
+  assert.equal(local.get('c0').content,'本地c0')
+  assert.equal(db.libraryOutbox.get('chapters:c0').token,'pending')
+  assert.equal(local.get('c1').content,'本地c1')
+  assert.equal(local.get('c2').content,'本地c2')
+  assert.deepEqual(db.libraryMeta.get('chapters:c2').conflict,conflict)
+  assert.equal(local.get('c3').content,'库中c3')
+  assert.equal(local.get('c4'),undefined)
+  assert.equal(db.libraryMeta.get('chapters:c4').revision,0)
+  for (const id of ids.slice(5)) assert.equal(local.get(id).content,'库中'+id)
+  assert.equal(await api.applyLibraryRows([ops[3]],dir),true)
+  assert.deepEqual(calls,[1,1])
+})
+
+test('空闲时不重复拉取，仍提交本机新稿，版本变化、定期复查和手动同步都触发读取', async () => {
+  const { start, poll, edit, db } = await fixture()
+  let seq = 1, pulls = 0, writes = 0, dir = 'lib', snapshots = 0
+  const service = await start({
+    libraryStatus: () => ({ dir, seq, ready: true }),
+    librarySnapshot: () => { snapshots++; return { seq, data:{chapters:[]} } },
+    libraryPull: () => { pulls++; return {seq, ops:[]} },
+    librarySubmit({ops}) {
+      assert.equal(ops[0].row.content, '本机稿')
+      writes++
+      return {seq:++seq,revisions:ops.map(op => ({...op,revision:1}))}
+    }
+  })
+  await poll()
+  assert.equal(pulls, 0)
+  edit('ch', '本机稿')
+  await poll()
+  assert.equal(writes, 1)
+  assert.equal(db.libraryOutbox.count(), 0)
+  await poll()
+  assert.equal(pulls, 1)
+  await poll()
+  assert.equal(pulls, 1)
+  await poll(31000)
+  assert.equal(pulls, 2)
+  await service.flushLibraryNow()
+  assert.equal(pulls, 3)
+  dir = 'next'
+  await poll()
+  assert.equal(snapshots, 2)
+})
+
+test('大纲冲突不推进游标，不丢本机稿件，编辑窗口、冲突令牌和远端版本变化重新取快照', async () => {
+  const { start, poll, db } = await fixture()
+  let seq = 1, snapshots = 0, pulls = 0
+  const editing = new Set()
+  const local = { id:'n', workId:'w', title:'本机稿' }
+  const remote = { ...local, title:'另一版' }
+  const key = 'olnodes:n'
+  db.table('olnodes').put(local)
+  db.libraryOutbox.put({key, table:'olnodes', id:'n', dir:'lib', outlineWorkId:'w', token:'one', state:'conflict'})
+  db.libraryMeta.put({key, dir:'lib', revision:1, conflict:{id:'c',remote}})
+  const service = await start({
+    libraryStatus: () => ({dir:'lib',seq,ready:true}),
+    librarySnapshot: () => { snapshots++; return {seq,data:{olnodes:[remote]},revisions:{[key]:seq}} },
+    libraryPull: () => { pulls++; return {seq,ops:[]} },
+    librarySubmit: () => assert.fail('不得自动提交冲突项')
+  }, editing)
+  assert.equal(snapshots, 1)
+  await poll()
+  assert.equal(snapshots, 1)
+  editing.add('w')
+  await poll()
+  assert.equal(snapshots, 2)
+  editing.clear()
+  await poll()
+  assert.equal(snapshots, 3)
+  db.libraryOutbox.update(key, {token:'changed'})
+  await poll()
+  assert.equal(snapshots, 4)
+  seq++
+  await poll()
+  assert.equal(snapshots, 5)
+  await service.flushLibraryNow()
+  assert.equal(snapshots, 6)
+  assert.equal(pulls, 0)
+  assert.equal(service.librarySyncState.conflicts, 1)
+  assert.deepEqual(db.table('olnodes').get('n'), local)
+  assert.equal(db.libraryMeta.get(key).conflict.remote.title, remote.title)
+})
 
 test('同步重放已不存在的作品删除时跳过通知，同批真实删除仍记账', async () => {
   const { db, hook, load } = await fixture()

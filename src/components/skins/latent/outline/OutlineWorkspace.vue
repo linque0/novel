@@ -6,15 +6,16 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useUiStore } from '../../../../stores/ui'
 import { useWorkStore } from '../../../../stores/work'
 import OIcon from '../../../OIcon.vue'
-import { capabilities } from './outline-rollout.js'
 import OutlineSidebar from './OutlineSidebar.vue'
 import { OUTLINE_LAYOUT_KEY, normalizeOutlineWidth, outlineLayout } from './outline-layout.js'
+import { outlineMatchRanges } from './outline-search.js'
 
 const ui=useUiStore(),work=useWorkStore()
-const root=ref(null),detailTarget=ref(null),width=ref(0),activeDrawer=ref(null),actions=shallowRef(null)
-// 仅当前窗口的开发预览开关，刷新后回到配置的阶段。
-const preview=ref(undefined)
-const reading=computed(()=>(preview.value ?? capabilities.reading) && work.outlineView==='canvas')
+const root=ref(null),detailTarget=ref(null),width=ref(typeof window === 'undefined' ? 0 : window.innerWidth),activeDrawer=ref(null),actions=shallowRef(null)
+const leftPanel = ref(null)
+const textQuery = ref('')
+const textLocate = ref(0)
+const reading=computed(()=>work.outlineView==='canvas')
 const focused=ref(false)
 const liveNodes=computed(()=>work.liveOlnodes())
 const hasDetails=computed(()=>work.outlineView==='canvas'&&liveNodes.value.length>0)
@@ -47,7 +48,37 @@ async function openLeftFromRail() {
   await nextTick()
   root.value?.querySelector('.ow-left .ol-side-toggle')?.focus({ preventScroll: true })
 }
-provide(OUTLINE_LAYOUT_KEY,{focused,preview,leftVisible,rightVisible,activeDrawer,detailTarget,narrow,open,close,actions,toggle:side=>(side==='left'?leftVisible.value:rightVisible.value)?close(side):open(side)})
+provide(OUTLINE_LAYOUT_KEY,{focused,leftPanel,textQuery,textLocate,leftVisible,rightVisible,activeDrawer,detailTarget,narrow,open,close,actions,toggle:side=>(side==='left'?leftVisible.value:rightVisible.value)?close(side):open(side)})
+
+const searchTerm = computed(() => work.tab === 'outline' && work.outlineView === 'text' ? textQuery.value.trim() : '')
+const searchNode = computed(() => searchTerm.value && liveNodes.value.find(n => n.id === work.selOlnodeId))
+function clearHighlights() {
+  globalThis.CSS?.highlights?.delete('outline-text-search')
+}
+function syncHighlights(reveal = false) {
+  clearHighlights()
+  if (!searchNode.value || !root.value?.isConnected || !globalThis.CSS?.highlights || typeof Highlight === 'undefined') return
+  const editor = root.value.querySelector('.outline-text-body .ol-editor')
+  if (!editor) return
+  const ranges = outlineMatchRanges(editor, searchTerm.value)
+  if (!ranges.length) return
+  CSS.highlights.set('outline-text-search', new Highlight(...ranges))
+  if (reveal) {
+    const hit = ranges[0].getBoundingClientRect()
+    const box = editor.getBoundingClientRect()
+    if (hit.top < box.top || hit.bottom > box.bottom) editor.scrollTop += hit.top - box.top - box.height / 3
+  }
+}
+watch([searchTerm, searchNode, () => searchNode.value && textLocate.value,
+  () => searchNode.value?.text, () => searchNode.value?.html],
+  // 只在定位结果时滚动，输入查询、编辑正文或返回工作区时保留阅读位置。
+  // 新节点的富文本在子组件 onMounted 中装入，等当前挂载完成再读取文本范围。
+  ([term, node, tick], [oldTerm, prev, prevTick]) => {
+    const reveal = term === oldTerm && (node !== prev || tick !== prevTick)
+    if (node && node !== prev) nextTick(() => syncHighlights(reveal))
+    else syncHighlights(reveal)
+  },
+  { flush: 'post' })
 function reset(side){ui.setPref(side==='left'?'outlineLeftWidth':'outlineRightWidth',side==='left'?220:318)}
 function keyboard(side,e){
   if(!['ArrowLeft','ArrowRight','Home'].includes(e.key))return
@@ -84,6 +115,7 @@ function startResize(side,e){
 function drawerControls(){return [...(root.value?.querySelectorAll(`.ow-${activeDrawer.value} button,.ow-${activeDrawer.value} input,.ow-${activeDrawer.value} textarea,.ow-${activeDrawer.value} select,[role="dialog"] [tabindex="0"]`)||[])].filter(el=>!el.disabled&&el.getClientRects().length)}
 function escape(e){
   if(ui.statsAnalysisOpen||e.target?.closest?.('.writing-stats-fusion')||!activeDrawer.value)return
+  if(e.key==='Escape' && (e.isComposing || (textQuery.value && e.target?.closest?.('.ol-text-search, .ol-text-results')))) return
   if(e.key==='Escape'){e.preventDefault();e.stopPropagation();activeDrawer.value=null}
   if(e.key==='Tab'){
     const controls=drawerControls(),first=controls[0],last=controls.at(-1)
@@ -101,7 +133,11 @@ watch(() => [work.outlineView, work.work?.id, work.tab], () => {
 watch(hasDetails, (available) => {
   if (!available && activeDrawer.value === 'right') activeDrawer.value = null
 })
-function measureWorkspace() { if (root.value) width.value = root.value.clientWidth }
+function measureWorkspace() {
+  // KeepAlive 移出文档会报告宽度 0。保留上一次可见宽度，避免每次切页重建窄屏布局。
+  const measured = root.value?.clientWidth
+  if (measured) width.value = measured
+}
 let workspaceListenersBound = false
 function bindWorkspaceListeners() {
   if (workspaceListenersBound) return
@@ -122,15 +158,17 @@ onMounted(() => {
   bindWorkspaceListeners()
 })
 onActivated(() => {
-  measureWorkspace()
   bindWorkspaceListeners()
+  syncHighlights()
 })
 onDeactivated(() => {
+  clearHighlights()
   focused.value=false
   cleanupDrag?.(true)
   unbindWorkspaceListeners()
 })
 onBeforeUnmount(() => {
+  clearHighlights()
   cleanupDrag?.(true)
   observer?.disconnect()
   unbindWorkspaceListeners()
@@ -141,7 +179,7 @@ onBeforeUnmount(() => {
   <div ref="root" class="ow-workspace" :class="{'is-narrow':narrow,'ow-reading':reading,'ow-focused':focused}" :data-layout="narrow?'drawer':'docked'">
     <div v-if="narrow&&!reading" class="ow-mobile-controls"><button type="button" @click="open('left')"><OIcon name="rows" :size="14"/> 故事结构</button><span>{{work.work?.title}}</span><button v-if="hasDetails" type="button" @click="open('right')">详情 <OIcon name="caret-left" :size="12"/></button></div>
     <button v-if="narrow&&activeDrawer" class="ow-scrim" type="button" aria-label="关闭侧栏" @click="activeDrawer=null"></button>
-    <aside v-show="leftVisible" class="ow-left" :style="{width:panelWidth('left')+'px'}" :role="narrow?'dialog':undefined" :aria-modal="narrow?'true':undefined" aria-label="故事结构"><OutlineSidebar/></aside>
+    <aside ref="leftPanel" v-show="leftVisible" class="ow-left" :style="{width:panelWidth('left')+'px'}" :role="narrow?'dialog':undefined" :aria-modal="narrow?'true':undefined" aria-label="故事结构"><OutlineSidebar/></aside>
     <div v-if="!narrow&&leftVisible" class="ow-resizer ow-left-resizer" role="separator" tabindex="0" aria-label="调整故事结构宽度" aria-orientation="vertical" :aria-valuenow="layout.left" aria-valuemin="180" aria-valuemax="420" title="拖动调宽，双击复位" @pointerdown="startResize('left',$event)" @dblclick.prevent="reset('left')" @keydown="keyboard('left',$event)"></div>
     <button v-if="!reading&&!narrow&&!leftVisible" class="ow-rail ow-left-rail" type="button" aria-label="展开故事结构" title="展开故事结构" aria-expanded="false" @click="openLeftFromRail"><OIcon name="rows" :size="17"/><span>故事结构</span><small>{{liveNodes.length}}</small><OIcon name="caret-right" :size="12"/></button>
     <section class="ow-main"><slot/></section>
@@ -153,3 +191,9 @@ onBeforeUnmount(() => {
     <button v-if="!reading&&!narrow&&hasDetails&&!rightVisible" class="ow-rail ow-right-rail" type="button" aria-label="展开详情" @click="open('right')"><OIcon name="edit" :size="17"/><span>详情</span><OIcon name="caret-left" :size="12"/></button>
   </div>
 </template>
+
+<style>
+.outline-text-body .ol-editor::highlight(outline-text-search) {
+  background-color: color-mix(in srgb, var(--accent) 38%, transparent);
+}
+</style>

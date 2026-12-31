@@ -15,7 +15,7 @@ Download `reverie-fiction-setup-<version>.exe` from the latest release. If you a
 ## What you can do
 
 - **Draft and revise** — Organize chapters into volumes and annotate selected passages. Compare chapter snapshots and preserve the current text before restoring. Choose where the chapters go when dissolving a volume.
-- **Plan the story** — Switch between a text outline and a layered canvas. Connect events to track causes and foreshadowing. Browse worldbuilding notes as a tree or an orbital map.
+- **Plan the story** — Switch between a text outline and a layered canvas. Connect events to track causes and foreshadowing. Browse worldbuilding notes as a tree or a relationship map. In the 幻流 theme, insert images in the text outline or worldbuilding reader, zoom in, and use the collapsible gallery to jump back to each image in context. Under **Settings → Appearance & Typography → Relationship Map Style** (设置 → 外观与排版 → 关系图样式), choose Orbit (星轨) or Crystal (琉璃) for all books or a single book.
   In development builds, enable the compact outline in Canvas Settings. Press F to focus on the canvas and Esc to return. Preview layout changes before applying them. Drag with the Container tool to group cards. Include lane headers and their lanes to create a collapsible act.
 - **Develop characters and ideas** — Write biographies, map relationships, and collect snippets and images on a pinboard. Turn an idea into a chapter or a worldbuilding entry.
 - **Look up details and track progress** — Type `[[` to insert a link or press `Ctrl+Shift+F` to search the book. Open reference material in separate windows and explore writing and revision trends.

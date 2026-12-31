@@ -156,6 +156,31 @@ test('大纲布局随回收作品保留，恢复旧备份清除残留，再恢�
   assert.equal(repo.rows.works[0].deletedAt, 100)
 })
 
+test('大纲、设定插图逐次恢复，保留重复位置和隐藏状态，缺原图或跨书时拒绝恢复', async () => {
+  const repo = memoryRepo()
+  const old = await repo.capture()
+  const id = 'reader-' + '3'.repeat(64)
+  const pixels = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), c => c.charCodeAt(0))
+  const blob = new Blob([pixels], { type: 'image/png' })
+  const image = (key, attrs = '') => `<img class="lore-image" data-reader-asset="${id}" data-reader-image="${key}" ${attrs}>`
+  const html = image('first', 'width="210"') + '夜航' + image('second', 'data-lore-image-hidden="true"')
+  repo.rows.assets.push({ id, workId, mime: blob.type, size: blob.size, blob })
+  repo.rows.olnodes.push({ id: 'event', workId, kind: 'event', text: '夜航', html })
+  repo.rows.mubu[0].html = image('third')
+  const saved = await repo.capture()
+  await repo.replace(old.json, saved)
+  assert.equal(repo.rows.olnodes.length, 0)
+  await repo.replace(saved.json, await repo.capture())
+  assert.equal(repo.rows.olnodes[0].html, html)
+  assert.equal(repo.rows.mubu[0].html, image('third'))
+  assert.deepEqual(new Uint8Array(await repo.rows.assets.find(a => a.id === id).blob.arrayBuffer()), pixels)
+  assert.throws(() => parseBackup(modified(saved.json, d => { d.assets.pop() })), /关联缺失或跨作品/)
+  assert.throws(() => parseBackup(modified(saved.json, d => {
+    d.data.works.push({ id: 'other' })
+    d.assets[1].workId = 'other'
+  })), /关联缺失或跨作品/)
+})
+
 test('v2 全量清单、草稿、分卷恢复、历史、附件、凭据及本地队列隔离', async () => {
   const { json, candidate, repo } = await scenario()
   const dump = JSON.parse(json)

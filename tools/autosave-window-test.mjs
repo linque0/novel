@@ -538,6 +538,7 @@ async function windowsFixture() {
   ui.clearChapterSearch = () => { ui.chapterSearch = { active: false, chapterId: null } }
   const { closeWork } = vm.runInNewContext('({' + action[0] + '})', {
     endEditing: () => calls.push('end'),
+    urlCache: { clear: () => calls.push('release-images') },
     autosave, document, useUiStore: () => ui,
     useAiStore: () => ({ switchWork: () => calls.push('leave') }),
     useShelfStore: () => ({ refresh: async () => calls.push('refresh') })
@@ -558,7 +559,7 @@ async function windowsFixture() {
   assert.deepEqual(calls, [])
   await closeWork.call(work)
   assert.equal(records.get('a').content, '离开时追加')
-  assert.deepEqual(calls, ['leave', 'end', 'reset', 'refresh'])
+  assert.deepEqual(calls, ['leave', 'end', 'release-images', 'reset', 'refresh'])
   assert.equal(ui.view, 'shelf')
   assert.equal(ui.chapterSearch.active, false, '从其他模块回书架时也要清理章内检索')
 }
@@ -590,14 +591,17 @@ async function windowsFixture() {
   assert.ok(action)
   const ch = { id: 'a', workId: 'book', volumeId: 'v1' }
   const position = { chapterId: 'a', selection: { from: 21, to: 21 } }
+  let released = 0
   const table = { where: () => ({ equals: () => ({ toArray: async () => [] }) }) }
   ui.chapterSearch = { active: true, chapterId: 'a' }
   ui.clearChapterSearch = () => { ui.chapterSearch = { active: false, chapterId: null } }
   const { open } = vm.runInNewContext('({' + action[0] + '})', {
     autosave, beginEditing() {}, endEditing() {}, installWordLogHook() {},
+    urlCache: { clear: () => released++ },
     useAiStore: () => ({ switchWork() {} }), useUiStore: () => ui,
     useShelfStore: () => ({ recordOpen() {} }), queueProjection: async () => {},
-    repo: { loadWorkBundle: async id => {
+    repo: { loadWorkBundle: async (id, options) => {
+      assert.equal(options.forOpen, true)
       if (id === 'missing') throw Error('未能载入')
       return { work: { id }, chapters: [ch], volumes: [{ id: 'v1' }] }
     } },
@@ -606,14 +610,17 @@ async function windowsFixture() {
     readWritingPosition: async () => position, resolveWritingChapter
   })
   const work = {
+    work: { id: 'previous' },
     liveChapters: [ch], liveVolumes: [{ id: 'v1' }],
     migrateMubu() {}, migrateOlnodes() {}, loadCanvasPrefs() {}, loadOlTypes() {},
     loadOlTagColors() {}, loadWordGoal() {}, loadMubuTagMeta() {}, loadMubuSet() {}, ensureMubuSet() {},
     set selChapterId(id) { assert.equal(id, 'a'); assert.equal(ui.chapterSearch.active, false) }
   }
   await assert.rejects(open.call(work, 'missing'), /未能载入/)
+  assert.equal(released, 0)
   assert.equal(ui.chapterSearch.active, true)
   await open.call(work, 'book')
+  assert.equal(released, 1)
   assert.deepEqual(work.writingRestore, position)
 }
 

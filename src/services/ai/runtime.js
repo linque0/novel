@@ -93,7 +93,7 @@ export async function handleAiEvent({ kind, data }) {
     return;
   }
   if (kind === "kb-changed") {
-    if (data?.workId === ai.workId) await ai.refreshKnowledge();
+    if (data?.workId === ai.workId && useUiStore().experimentalAiEnabled) await ai.refreshKnowledge({ fromSource: true });
     return;
   }
   if (kind !== "ai-source-changed" || !data?.workId) return;
@@ -109,8 +109,12 @@ export async function handleAiEvent({ kind, data }) {
     const current = data.table==='works'?work.work:work[data.table]?.find((r) => r.id === data.id);
     if (current && row) Object.assign(current, row);
     else if (row && Array.isArray(work[data.table])) work[data.table].push(row);
+    else if (current && data.table === 'lorelinks' && current.workId === data.workId)
+      work.lorelinks = work.lorelinks.filter(link => link.id !== data.id);
   }
-  if (work.work?.id === data.workId) await ai.refreshKnowledge();
+  // 跨窗稿件回读和任务取消不受实验功能开关影响。
+  if (!useUiStore().experimentalAiEnabled) return;
+  if (work.work?.id === data.workId) await ai.refreshKnowledge({ fromSource: true });
   if (!isMain() || !useUiStore().experimentalAiEnabled) return;
   const ids = queue.get(data.workId) || new Set();
   if (data.table === "chapters") ids.add(data.id);
@@ -157,7 +161,7 @@ function schedule() {
 export function installAiRuntime() {
   if (installed) return;
   installed = true;
-  installProjectionPipeline();
+  installProjectionPipeline(() => useUiStore().experimentalAiEnabled);
   if(isMain()){recoverMemoryQueue().catch(console.error);setInterval(()=>recoverMemoryQueue().catch(console.error),30000);}
   window.addEventListener('memory-queue-ready',e=>{if(isMain())handleAiEvent({kind:'memory-queue-ready',data:e.detail}).catch(console.error)});
   window.addEventListener('memory-queue-cancel',()=>cancelMemoryJobs());

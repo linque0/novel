@@ -49,13 +49,16 @@ function choose(key, option) {
 <template>
   <footer class="oc-dock-row" :class="{ 'is-compact': layout.compact }" @mousedown.stop @wheel.stop>
     <div v-if="layout.legend && !empty" class="oc-dock-legend">
-      <span>情节推进</span><span>关联与伏笔</span>
+      <span>因果</span><span class="foreshadow">伏笔</span><span class="conflict">冲突</span><span class="related">关联</span>
     </div>
     <div
       class="oc-dock"
       role="toolbar"
       aria-label="画布工具"
-      :style="{ left: layout.dockLeft + 'px', width: layout.dockWidth + 'px' }"
+      :style="{
+        '--dock-width': layout.dockWidth + 'px',
+        '--zoom-space': layout.zoomWidth + 20 + 'px'
+      }"
     >
       <template v-for="tool in visible" :key="tool.kind">
         <NDropdown

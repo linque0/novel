@@ -1,3 +1,5 @@
+import { projectFoldedCells, visibleBandRect } from './outline-bands.js'
+
 // 区域树只解释 BoardV1 的布局归属。故事容器在本层始终是一张卡。
 const inScope = (item, scopeId) => (item.scopeId ?? null) === (scopeId ?? null)
 function localCards(board, scopeId, cards) {
@@ -110,7 +112,7 @@ export function packArea(board, pick, name = '新区域') {
   const next = { ...board, bands, areas, members }
   // 变为内层后子框的间距会变化，留白以打包后的真实占位为准。
   const closed = pick.closedIds ?? pick.projection?.areas.filter((a) => a.card).map((a) => a.id)
-  const view = pick.rect && projectAreas(next, scopeId, cards, closed).areas.find((a) => a.id === id)
+  const view = pick.rect && projectAreas(next, scopeId, cards, closed, pick.foldedBands).areas.find((a) => a.id === id)
   area.inset = frameInset(view?.box, pick.rect)
   return next
 }
@@ -198,9 +200,13 @@ function rim(box, inset, gap) {
 
 const overlaps = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
 
-function projectItem(item, closed, occupied) {
+function projectItem(item, closed, occupied, folded, anchors) {
   const { area, depth, bands, cards, children } = item
-  const parts = [...cards, ...bands.map((b) => b.rect), ...children.map((c) => c.frame)]
+  const parts = [
+    ...cards.map((c) => anchors.get(c.id) || c),
+    ...bands.map((b) => visibleBandRect(b, folded.has(b.id))),
+    ...children.map((c) => c.frame)
+  ]
   if (!parts.length) return null
   const box = bounds(parts)
   const outline = rim(box, area.inset, depth ? 4 : children.length ? 5 : 6)
@@ -248,13 +254,16 @@ function projectItem(item, closed, occupied) {
   }
 }
 
-export function projectAreas(board, scopeId, cards, closedIds = []) {
+export function projectAreas(board, scopeId, cards, closedIds = [], foldedBands = [], nodes) {
   const areas = [],
     anchors = new Map(),
     hiddenIds = new Set(),
     hiddenBands = []
   const result = { areas, anchors, hiddenIds, hiddenBands, bounds: [] }
-  if (board?.version !== 1 || !board.areas.length) return result
+  if (board?.version !== 1 || !board.areas.length) {
+    result.cells = projectFoldedCells(board, scopeId, cards, foldedBands, nodes)
+    return result
+  }
   const tree = areaTree(board, scopeId)
   const closed = new Set(closedIds)
   // 从外向内记录第一个收起的祖先。每个真实节点至多一个代理。
@@ -268,12 +277,20 @@ export function projectAreas(board, scopeId, cards, closedIds = []) {
     item.bands.push(b)
     if (item.proxy) hiddenBands.push(b.id)
   }
-  for (const c of localCards(board, scopeId, cards)) tree.get(board.members[c.id]?.areaId)?.cards.push(c)
+  for (const c of localCards(board, scopeId, cards)) {
+    const item = tree.get(board.members[c.id]?.areaId)
+    item?.cards.push(c)
+    if (item?.proxy) hiddenIds.add(c.id)
+  }
+
+  // 先排除闭合区域，再计算可见栏的交点。外圈与连线必须使用同一组端点。
+  const folded = new Set(foldedBands)
+  result.cells = projectFoldedCells(board, scopeId, cards, folded, nodes, hiddenBands, hiddenIds)
 
   // 从内向外计算，父框只包围可见的子框或闭合卡片。
   const occupied = []
   for (const [id, item] of [...tree].reverse()) {
-    const projected = projectItem(item, closed.has(id), occupied)
+    const projected = projectItem(item, closed.has(id), occupied, folded, result.cells.anchors)
     if (!projected) continue
     tree.get(item.area.parentAreaId)?.children.push(projected)
     if (item.coveredBy) continue
@@ -285,7 +302,6 @@ export function projectAreas(board, scopeId, cards, closedIds = []) {
     const card = tree.get(item.proxy)?.card
     if (!card) continue
     for (const c of item.cards) {
-      hiddenIds.add(c.id)
       anchors.set(c.id, card)
     }
   }

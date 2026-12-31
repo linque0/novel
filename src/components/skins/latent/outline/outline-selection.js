@@ -1,4 +1,5 @@
 import { groupingLayout } from '../../../../services/outline-grouping.js'
+import { visibleBandRect } from './outline-bands.js'
 
 const contains = (box, x, y) =>
   x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h
@@ -11,9 +12,10 @@ function covers(box, r) {
   return width >= r.w * .79 && height >= r.h * .75
 }
 
-function hitBand(box, { rect: r, axis }) {
+function hitBand(box, band, folded) {
+  const r = visibleBandRect(band, folded)
   if (!covers(box, r)) return false
-  return axis === 'row'
+  return band.axis === 'row'
     ? contains(box, r.x + Math.min(56, r.w / 2), r.y + r.h / 2)
     : contains(box, r.x + r.w / 2, r.y + Math.min(24, r.h / 2))
 }
@@ -33,20 +35,22 @@ export function pickContainer(rect, layer, board) {
     box = { x: Math.min(x, x + w), y: Math.min(y, y + h), w: Math.abs(w), h: Math.abs(h) }
   }
 
-  const groups = new Set(manual?.areaIds)
-  const lanes = new Set(manual?.bandIds)
+  // Shift 追加框选以按下时的集合为基准，缩回框时不会累积经过的栏。
+  const groups = new Set(layer.areaIds)
+  const lanes = new Set(layer.bandIds)
   const chosen = new Set(manual?.nodeIds)
   const hidden = new Set(layer.hiddenBands)
   const local = item => item && (item.scopeId ?? null) === scopeId
   for (const id of groups) if (!local(areas.get(id))) return null
   for (const id of lanes) if (!local(bands.get(id)) || hidden.has(id)) return null
   if (box) {
+    const folded = new Set(layer.foldedBands)
     for (const a of layer.areas ?? []) {
       if (!local(areas.get(a.id))) continue
       if (a.card ? centered(box, a.card) : covers(box, a.outline) && centered(box, a.titleRect)) groups.add(a.id)
     }
     for (const b of bands.values()) {
-      if (local(b) && !hidden.has(b.id) && hitBand(box, b)) lanes.add(b.id)
+      if (local(b) && !hidden.has(b.id) && hitBand(box, b, folded.has(b.id))) lanes.add(b.id)
     }
   }
 

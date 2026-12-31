@@ -20,9 +20,10 @@ export function stableStringify(value) {
 }
 export const rowHash = (row) => hashContent(stableStringify(row && Object.fromEntries(Object.entries(row).filter(([k]) => !['updatedAt', 'createdAt', 'blob'].includes(k)))))
 export const chapterHash = (ch) => hashContent(JSON.stringify([ch?.title, ch?.fmt, ch?.content, !!ch?.deletedAt]))
+export const tokenWeight = ch => ch.codePointAt(0) > 0x2e7f ? 1 : 0.25
 export function tokens(text = '') {
   let count = 0
-  for (const ch of String(text)) count += ch.codePointAt(0) > 0x2e7f ? 1 : 0.25
+  for (const ch of String(text)) count += tokenWeight(ch)
   return Math.ceil(count)
 }
 const entities = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }

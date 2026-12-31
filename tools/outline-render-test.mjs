@@ -8,7 +8,7 @@ import { compileScript, parse } from '@vue/compiler-sfc'
 import { createSSRApp, h, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 
-async function renderShell(dev, { expanded = false, focused = false, stage, preview, composition, legacy = false } = {}) {
+async function renderShell(dev, { expanded = false, focused = false, composition, legacy = false } = {}) {
   const dir = './src/components/skins/latent/outline'
   const result = await build({
     stdin: {
@@ -21,7 +21,7 @@ async function renderShell(dev, { expanded = false, focused = false, stage, prev
     platform: 'node',
     format: 'cjs',
     external: ['vue'],
-    define: { 'import.meta.env': JSON.stringify({ DEV: dev, VITE_OUTLINE_STAGE: stage }) },
+    define: { 'import.meta.env': JSON.stringify({ DEV: dev }) },
     loader: { '.webp': 'empty', '.css': 'empty' },
     plugins: [
       {
@@ -92,7 +92,6 @@ async function renderShell(dev, { expanded = false, focused = false, stage, prev
     links: []
   })
   app.provide(key, {
-    preview:ref(preview),
     focused: ref(focused),
     detailTarget: ref(null),
     leftVisible: ref(false),
@@ -104,31 +103,23 @@ async function renderShell(dev, { expanded = false, focused = false, stage, prev
   return rendered
 }
 
-test('幻流开发界面显示单行工具、双视图入口和容器数量，保留原布局回退路径', async () => {
-  const baseline = await renderShell(true)
-  assert.ok(baseline.includes('oc-cprogress'))
-  const first = await renderShell(true, { stage: 'reading' })
-  assert.ok(first.includes('oc-dock-zoom') && !first.includes('新建或管理分栏'))
-  const html = await renderShell(true, { stage: 'areas' })
-  for (const label of ['故事结构', '撤销', '重做', '专注模式', '多选', '适应当前层', '1 个事件', '分栏'])
-    assert.ok(html.includes(label), label)
-  assert.ok(!html.includes('oc-cprogress') && !html.includes('新建事件') && !html.includes('分栏管理'))
-  const opened = await renderShell(true, { stage: 'reading', expanded: true, focused: true })
-  assert.ok(opened.includes('退出专注') && opened.includes('开场') && opened.includes('oc-dock-zoom'))
-  const old = await renderShell(false)
-  assert.ok(old.includes('oc-cprogress') && old.includes('新建事件') && !old.includes('oc-dock-zoom'))
-})
-
-test('工作区手动开关优先于开发默认值，旧文本框在原层仍可阅读', async () => {
-  const html = await renderShell(true, { preview:true, legacy:true })
-  assert.ok(html.includes('旧稿注释') && html.includes('oc-dock-zoom'))
-  const closed = await renderShell(true, { preview:false, stage:'reading' })
-  assert.ok(closed.includes('oc-cprogress') && !closed.includes('oc-dock-zoom'))
-})
+for (const dev of [true,false]) {
+  test((dev ? '开发版' : '常规构建')+'首次打开即为完整画布，直接切换双视图，不生成示例分栏', async () => {
+    const html=await renderShell(dev)
+    for(const label of ['故事结构','撤销','重做','专注模式','多选','适应当前层','1 个事件','新建或管理分栏','>画布<','>文本<'])
+      assert.ok(html.includes(label),label)
+    for(const old of ['oc-cprogress','新建事件','分栏管理','data-area-id=','data-band-id=','开发预览','故事大纲'])
+      assert.ok(!html.includes(old),old)
+    const opened=await renderShell(dev,{expanded:true,focused:true})
+    assert.ok(opened.includes('退出专注') && opened.includes('开场') && opened.includes('oc-dock-zoom'))
+    const legacy=await renderShell(dev,{legacy:true})
+    assert.ok(legacy.includes('旧稿注释') && legacy.includes('oc-dock-zoom'))
+  })
+}
 
 test('同一场景渲染分栏、折叠交点和区域卡，三种状态均能看到真实连线', async () => {
   for (const composition of ['open','pin','closed']) {
-    const html=await renderShell(true,{preview:true,composition})
+    const html=await renderShell(true,{composition})
     assert.ok(html.includes('data-area-id="a"'),composition)
     assert.equal(html.includes('data-bound="a"'),composition!=='closed')
     assert.equal(html.includes('data-band-id="row"'),composition!=='closed')

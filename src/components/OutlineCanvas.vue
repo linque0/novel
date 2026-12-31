@@ -37,7 +37,8 @@ import {
   scopeCrumbs,
   scopePathIds,
   scopeStats,
-  shouldShowContainerContent
+  shouldShowContainerContent,
+  translationGroup
 } from './outline/outline-scope.js'
 import { exportOutlineCanvas } from '../services/outline-export.js'
 import {
@@ -101,8 +102,29 @@ const previewOffsets = computed(() => {
     ...(n.kind === 'container' ? containerCardSize(live.value, n, open) : effSize(n, cardDensity.value))
   })))
 })
-const posOf = n => dragPos.get(n.id) || (n.canvasX == null ? null :
+const unplaced = computed(() => relayoutAll({ nodes: live.value, density: cardDensity.value, force: false }))
+function initialPosition(n) {
+  const p = unplaced.value.get(n.id)
+  const host = nodeById(n.parentId)
+  if (!p || !host?.outlineFrame) return p
+  // 旧网格在父节点的位置上排子卡。新框只取局部偏移，浏览时不写回。
+  const origin = unplaced.value.get(host.id) || { x: host.canvasX, y: host.canvasY }
+  return { x: p.x - origin.x, y: p.y - origin.y }
+}
+const layerPosition = n => dragPos.get(n.id) || (n.canvasX == null ? initialPosition(n) :
   { x: n.canvasX, y: n.canvasY + (previewOffsets.value.get(n.id) || 0) })
+const posOf = n => layerLayout.value.freeById.get(n.id)?.pos || layerPosition(n)
+function localPoint(parentId, p) {
+  const host = parentId && parentId !== scopeId.value && nodeById(parentId)
+  const origin = host?.outlineFrame && posOf(host)
+  return origin ? { x: p.x - origin.x, y: p.y - origin.y } : p
+}
+function savePosition(id, p) {
+  const n = nodeById(id)
+  if (!n || !p) return
+  const local = localPoint(n.parentId, p)
+  work.olnodeSetCanvas(id, local.x, local.y)
+}
 const sizeOf = (n) => dragSize.get(n.id) || effSize(n, cardDensity.value)
 const kidsOf = (n) => live.value.filter((k) => k.parentId === n.id)
 
@@ -124,7 +146,8 @@ const effectiveExpandedSet = computed(() => {
 })
 const layerLayout = computed(() => buildLayerLayout(live.value, scopeId.value, effectiveExpandedSet.value, {
   sizeOf: (n) => dragSize.get(n.id),
-  posOf: (n) => posOf(n)
+  initialPosition,
+  posOf: n => (n.parentId || null) === scopeId.value ? layerPosition(n) : dragPos.get(n.id)
 }))
 const visNodes = computed(() => layerLayout.value.layer)
 const freeChildren = computed(() => layerLayout.value.freeChildren || [])
@@ -178,30 +201,9 @@ const containerIds = computed(() => new Set([
   ...miniItems.value.filter(i => i.node.kind === 'container').map(i => i.node.id)
 ]))
 const portsOf = n => shapePorts(rectOf(n), n.kind === 'event' ? n.shape : null)
-function insideContainer(nodeId, cid) {
-  let cur = nodeById(nodeId)
-  const seen = new Set()
-  while (cur && !seen.has(cur.id)) {
-    if (cur.id === cid) return true
-    seen.add(cur.id);cur = cur.parentId ? nodeById(cur.parentId) : null
-  }
-  return false
-}
-function edgeObstacles(fromId, toId) {
-  if(!containerIds.value.size) return obstacleRects.value
-  return obstacleRects.value.filter(r => {
-    return !containerIds.value.has(r.id) || !(insideContainer(fromId,r.id)||insideContainer(toId,r.id)) || r.id === fromId || r.id === toId
-  })
-}
-function migrateSides() {
-  for (const {owner:n,rel:r} of relationEntries.value) {
-    if (r.fromJunction || r.toJunction || (r.fromSide && r.toSide)) continue
-    const target = nodeById(r.toId), A = rectOf(n), B = target && rectOf(target)
-    if (!A || !B) continue
-    const sides = sideBetween(A,B)
-    work.olnodeRelPatchAny(n.id,r.id,{fromSide:r.fromSide||sides.from,toSide:r.toSide||sides.to})
-  }
-}
+const edgeObstacles = computed(() => routeCache.layers(
+  obstacleRects.value, containerIds.value, nodeIndex.value
+))
 function junctionBranchSide(pt, dx, dy, other) {
   const tangentSide = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'right' : 'left') : (dy >= 0 ? 'bottom' : 'top')
   if (!other || !Number.isFinite(other.x) || !Number.isFinite(other.y)) return tangentSide
@@ -273,7 +275,8 @@ function geometryBetween(source,target,rel={},key='',visiting=new Set(),preview=
     src = { ...src, point: shiftPort(src.point, src.side, rel._parallel) }
     dst = { ...dst, point: shiftPort(dst.point, dst.side, rel._parallel) }
   }
-  const obs=edgeObstacles(src.nodeId,dst.nodeId)
+  const obstacles = edgeObstacles.value(src.nodeId,dst.nodeId)
+  const obs = obstacles.rects
   const routing=routeDraft.value?.key===key?routeDraft.value.routing:rel.routing
   const context={waypoints:routing?.waypoints,custom:routing?null:rel.custom}
   const signature=JSON.stringify([src.point,src.side,dst.point,dst.side,work.canvasPrefs.edgeStyle,context,source.nodeId,target.nodeId,rel.label,rel._parallel||0])
@@ -285,7 +288,7 @@ function geometryBetween(source,target,rel={},key='',visiting=new Set(),preview=
     g.mid=labelPoint(g,obs,Math.max(60,Math.min(160,(rel.label||'').length*12+20)),26)
     return g
   }
-  return preview?build(routeCache.entries.get(key)?.g):routeCache.get(key,signature,obs,build)
+  return preview?build(routeCache.entries.get(key)?.g):routeCache.get(key,signature,obstacles,build)
 }
 function edgeGeomFor(n,r,visiting=new Set(),renderedMap=null) {
   if(visiting.has(r.id)) return null
@@ -331,7 +334,7 @@ const edges = computed(() => {
     const trim = 7 * relArrowScale(rel) * Math.cos(.42) + relEdgeWidth(rel) * .4
     const displayLabel = group.relations.length > 1 ? `${group.kind} · ${group.relations.length}` : group.label
     const width = Math.max(52, Math.min(160, (displayLabel || '').length * 12 + 20))
-    const mid = labelPoint(g, [...obstacleRects.value, ...labels], width, 22)
+    const mid = labelPoint(g, obstacleRects.value, width, 22, labels)
     if (displayLabel) labels.push({ x: mid.x - width / 2, y: mid.y - 28, w: width, h: 22 })
     const dashed = only ? dashOf(only.rel.style, only.rel.kind) : (relDashed(group.kind) ? '5 4' : null)
     out.push({
@@ -833,7 +836,7 @@ function miniPlacement(node, targetParentId, dropPoint) {
     const occupied = miniLayerRects(node.id)
     const clash = occupied.some((r) => start.x < r.x + r.w && start.x + size.w > r.x && start.y < r.y + r.h && start.y + size.h > r.y)
     const spot = clash ? freeSpotFor(occupied, size, start.x, start.y) : start
-    return { x: Math.round(spot.x), y: Math.round(spot.y) }
+    return localPoint(targetParentId, { x: Math.round(spot.x), y: Math.round(spot.y) })
   }
   const kids = work.olnodeChildren(targetParentId).filter((k) => k.id !== node.id)
   const rects = kids.map((k) => ({ x: Number(k.canvasX) || 0, y: Number(k.canvasY) || 0, ...effSize(k, cardDensity.value) }))
@@ -860,6 +863,14 @@ function reorderMini(node, parentId, dropPoint) {
   if (anchor) work.olnodeMoveTo(node.id, parentId, anchor)
   else work.olnodeMoveTo(node.id, parentId, null, sibs[0].s.id)
 }
+function moveBetweenLayers(node, to, local) {
+  if (nodeById(node.parentId)?.outlineFrame || nodeById(to)?.outlineFrame) {
+    return work.olnodeMoveLevel(node.id, { parentId: to, point: local })
+  }
+  if (!work.olnodeMoveTo(node.id, to)) return false
+  work.olnodeSetCanvas(node.id, local.x, local.y)
+  return true
+}
 function moveMiniTo(node, targetParentId, dropPoint) {
   const from = node.parentId || null
   const to = targetParentId || null
@@ -868,9 +879,8 @@ function moveMiniTo(node, targetParentId, dropPoint) {
     if (dropPoint) { const p = miniPlacement(node, to, dropPoint); if (p) work.olnodeSetCanvas(node.id, p.x, p.y) }
     return
   }
-  if (!work.olnodeMoveTo(node.id, to)) return
   const p = miniPlacement(node, to, dropPoint)
-  if (p) work.olnodeSetCanvas(node.id, p.x, p.y)
+  if (!moveBetweenLayers(node, to, p)) return
   work.selOlnodeId = node.id
   if (to) {
     flashIds.add(to)
@@ -983,10 +993,12 @@ function onDrawerToggle() {
   if (drawerNode.value?.kind === 'container') toggleInline(drawerNode.value.id)
 }
 function onDrawerMoveOut() {
-  const n = drawerNode.value
+  moveOut(drawerNode.value)
+}
+function moveOut(n) {
   if (!n || !n.parentId) return
   const parent = nodeById(n.parentId)
-  work.olnodeMoveTo(n.id, null)
+  if (!work.olnodeMoveUpOne(n.id)) return
   revealNode(n.id, { openDrawer: true })
   window.$msg?.success(`已移出「${parent?.title || '容器'}」`)
 }
@@ -1045,12 +1057,11 @@ const svgBox = computed(() => {
 })
 
 /* ---------- 落位 / 视图 ---------- */
-function applyPositions(map) {
-  for (const [id, p] of map) work.olnodeSetCanvas(id, p.x, p.y)
-}
-function ensurePlaced() {
-  applyPositions(relayoutAll({ nodes: live.value, density: cardDensity.value, force: false }))
-}
+// 浏览旧稿时只计算临时位置，内嵌文本框保留在原层，避免挂载时迁移丢字。
+const embeddedText = computed(() => {
+  const boxes = nodeById(scopeId.value)?.textboxes
+  return Array.isArray(boxes) ? boxes : []
+})
 /* 分层相机：按当前层包围盒适配；首屏给 74% 可读下限，过宽时靠左展示开头。 */
 function fitLayer(readable = false) {
   const el = canvasEl.value
@@ -1079,7 +1090,7 @@ function shiftNodeTree(id, dx, dy) {
   if (!dx && !dy) return
   const n = nodeById(id)
   if (!n) return
-  const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(n.id)] : [n]
+  const group = translationGroup(live.value, n)
   for (const g of group) {
     if (g.canvasX == null || g.canvasY == null) continue
     work.olnodeSetCanvas(g.id, Math.round(g.canvasX + dx), Math.round(g.canvasY + dy))
@@ -1286,7 +1297,8 @@ function laneChildBounds(laneId) {
 function ensureLaneFitsChild(laneId, childId) {
   const lane = nodeById(laneId)
   const child = nodeById(childId)
-  if (!lane || !child || !isFreeContainer(lane) || !isExpanded(lane.id)) return
+  // 新框有独立原点，套用旧泳道自动扩边会挪动所有局部子项。
+  if (!lane || lane.outlineFrame || !child || !isFreeContainer(lane) || !isExpanded(lane.id)) return
   const lr = rectOf(lane)
   const cr = rectOf(child)
   if (!lr || !cr) return
@@ -1300,7 +1312,7 @@ function ensureLaneFitsChild(laneId, childId) {
   const needBottom = Math.max(lr.y + lr.h, cr.y + cr.h + pad)
   const nextW = Math.min(SCOPE_METRICS.freeMaxW, Math.round(needRight - needLeft))
   const nextH = Math.min(SCOPE_METRICS.freeMaxH, Math.round(needBottom - needTop))
-  if (needLeft !== lr.x || needTop !== lr.y) work.olnodeSetCanvas(lane.id, Math.round(needLeft), Math.round(needTop))
+  if (needLeft !== lr.x || needTop !== lr.y) savePosition(lane.id, { x: needLeft, y: needTop })
   if (nextW > lr.w || nextH > lr.h) work.olnodeSetSize(lane.id, nextW, nextH)
 }
 
@@ -1334,11 +1346,12 @@ function arrangeLaneChildren(lane, { pushUndo = true } = {}) {
   const kids = kidsOf(lane)
   if (!kids.length) return false
   const top = freeContainerHeader(lane) === 'top'
-  const nx = Number(lane.canvasX) || 0
-  const ny = Number(lane.canvasY) || 0
+  const nx = lane.outlineFrame ? 0 : Number(lane.canvasX) || 0
+  const ny = lane.outlineFrame ? 0 : Number(lane.canvasY) || 0
   const exp = freeExpandedSize(lane)
-  const hx = top ? 0 : SCOPE_METRICS.freeHeaderLeftW
-  const hy = top ? SCOPE_METRICS.freeHeaderTopH : 0
+  const content = freeContentBox(lane, { x: nx, y: ny, ...exp })
+  const hx = content.x - nx
+  const hy = content.y - ny
   const pad = 24
   const gapX = 28
   const gapY = 24
@@ -1442,8 +1455,9 @@ function addSiblingLane(laneId) {
   const header = freeContainerHeader(ref)
   const exp = freeExpandedSize(ref)
   const gap = 12
-  const x = Math.round(header === 'top' ? r.x + r.w + gap : r.x)
-  const y = Math.round(header === 'top' ? r.y : r.y + r.h + gap)
+  const origin = localPoint(ref.parentId, r)
+  const x = Math.round(header === 'top' ? origin.x + r.w + gap : origin.x)
+  const y = Math.round(header === 'top' ? origin.y : origin.y + r.h + gap)
   const curColor = branchColor(ref)
   const ci = PALETTE.indexOf(curColor)
   const nextColor = PALETTE[((ci < 0 ? 0 : ci) + 1) % PALETTE.length]
@@ -1634,11 +1648,11 @@ function onNodeDown(e, n) {
   flowMode.value = 'idle'
   work.selOlnodeId = n.id
   closeFloaters()
-  const group = n.kind === 'container' ? [n, ...work.olnodeDescendants(n.id)] : [n]
+  const group = translationGroup(live.value, n)
   const draggingFreeLane = isFreeContainer(n)
   const laneRect0 = draggingFreeLane ? rectOf(n) : null
   const curParentNode = n.kind !== 'container' && n.parentId ? nodeById(n.parentId) : null
-  const startLane = curParentNode && isFreeContainer(curParentNode) && isExpanded(curParentNode.id)
+  const startLane = curParentNode && !curParentNode.outlineFrame && isFreeContainer(curParentNode) && isExpanded(curParentNode.id)
     ? { id: curParentNode.id, header: freeContainerHeader(curParentNode), ...(rectOf(curParentNode) || {}) }
     : null
   const cardSize0 = n.kind !== 'container' ? sizeOf(n) : null
@@ -1663,8 +1677,9 @@ function onNodeDown(e, n) {
   }
 
   draggingId.value = n.id
-  const offsetY = previewOffsets.value.get(n.id) || 0
-  const start = { mx: e.clientX, my: e.clientY, origins: group.map((g) => ({ id: g.id, x: g.canvasX ?? 0, y: (g.canvasY ?? 0) + offsetY })) }
+  const start = { mx: e.clientX, my: e.clientY, origins: group.map(g => ({
+    id: g.id, ...(posOf(g) || { x: 0, y: 0 })
+  })) }
   const finish = () => {
     dragPos.clear()
     if (startLane) dragSize.delete(startLane.id)
@@ -1726,17 +1741,13 @@ function onNodeDown(e, n) {
       const expandedPos = startLane ? dragPos.get(startLane.id) : null
       const expandedSize = startLane ? dragSize.get(startLane.id) : null
       const stayExpanded = Boolean(startLane && (expandedPos || expandedSize))
+      // 跨层拖放独立提交坐标、归属和撤销。拒绝时也不能再把显示落点写回旧层。
+      if (!stayExpanded && n.kind !== 'container' && reparentAfterDrop(n)) return finish()
       work.olnodePushUndo(true)
-      for (const o of start.origins) {
-        const p = dragPos.get(o.id)
-        if (p) work.olnodeSetCanvas(o.id, p.x, p.y)
-      }
+      for (const o of start.origins) savePosition(o.id, dragPos.get(o.id))
       if (stayExpanded) {
-        if (expandedPos) work.olnodeSetCanvas(startLane.id, expandedPos.x, expandedPos.y)
+        if (expandedPos) savePosition(startLane.id, expandedPos)
         if (expandedSize) work.olnodeSetSize(startLane.id, expandedSize.w, expandedSize.h)
-      } else if (n.kind !== 'container') {
-        const targetId = reparentAfterDrop(n, canvasPt(ev))
-        if (targetId) ensureLaneFitsChild(targetId, n.id)
       }
     }
     finish()
@@ -1755,9 +1766,9 @@ function findFreeContainerAt(pt, excludeIds = new Set()) {
   }
   return best?.node || null
 }
-function reparentAfterDrop(n, pt) {
+function reparentAfterDrop(n) {
   const p = posOf(n)
-  if (!p) return null
+  if (!p) return false
   const cx = p.x + sizeOf(n).w / 2
   const cy = p.y + sizeOf(n).h / 2
   const desc = new Set(work.olnodeDescendants(n.id).map((d) => d.id))
@@ -1777,7 +1788,8 @@ function reparentAfterDrop(n, pt) {
     }
   }
   if (landed && landed.id !== curParent) {
-    work.olnodeMoveTo(n.id, landed.id, null, null, { recordUndo: false })
+    if (!moveBetweenLayers(n, landed.id, localPoint(landed.id, p))) return true
+    ensureLaneFitsChild(landed.id, n.id)
     flashIds.add(landed.id)
     setTimeout(() => flashIds.delete(landed.id), 1600)
     window.$msg?.success(
@@ -1785,13 +1797,14 @@ function reparentAfterDrop(n, pt) {
         ? `已归入泳道「${landed.title || '自由泳道'}」`
         : `已归入「${landed.title || '容器'}」，可就地展开或进入编辑`
     )
-    return landed.id
+    return true
   }
   if (!landed && curParent !== scopeId.value && curParentNode && isFreeContainer(curParentNode) && isExpanded(curParentNode.id)) {
-    work.olnodeMoveTo(n.id, scopeId.value, null, null, { recordUndo: false })
+    if (!moveBetweenLayers(n, scopeId.value, p)) return true
     window.$msg?.success(`已移出泳道「${curParentNode.title || '自由泳道'}」`)
+    return true
   }
-  return null
+  return false
 }
 
 /* ---------- 模块八向边缘拖拽调整大小（n/w 方向同步移动原点；泳道缩放保护内部子节点不溢出） ---------- */
@@ -1817,7 +1830,7 @@ function startResize(e, n, dir) {
   const maxW = isFree ? SCOPE_METRICS.freeMaxW : n.kind === 'container' ? SCOPE_METRICS.cardMaxW : Infinity
   const minH = isFree ? SCOPE_METRICS.freeMinH : n.kind === 'container' ? SCOPE_METRICS.collapsedH : 36
   const maxH = isFree ? SCOPE_METRICS.freeMaxH : Infinity
-  const childBox = freeOpen ? laneChildBounds(n.id) : null
+  const childBox = freeOpen && !n.outlineFrame ? laneChildBounds(n.id) : null
   const childPad = 16
   const hx = freeTop ? 0 : SCOPE_METRICS.freeHeaderLeftW
   const hy = freeTop ? SCOPE_METRICS.freeHeaderTopH : 0
@@ -1863,7 +1876,7 @@ function startResize(e, n, dir) {
     const size = dragSize.get(n.id), pos = dragPos.get(n.id)
     if (moved) {
       work.olnodePushUndo(true)
-      if (pos) work.olnodeSetCanvas(n.id, pos.x, pos.y)
+      if (pos) savePosition(n.id, pos)
       if (size) {
         work.olnodeSetSize(n.id, canW ? size.w : null, canH ? size.h : null)
         if (n.kind === 'container' && !isFree && kidsOf(n).length) {
@@ -2039,12 +2052,7 @@ function ctxAct(kind) {
     return
   } else if (kind === 'moveout') {
     ctxMenu.value = null
-    if (n.parentId) {
-      const parent = nodeById(n.parentId)
-      work.olnodeMoveTo(n.id, null)
-      revealNode(n.id, { openDrawer: true })
-      window.$msg?.success(`已移出「${parent?.title || '容器'}」`)
-    }
+    moveOut(n)
     return
   } else if (kind === 'edit') {
     ctxMenu.value = null
@@ -2605,10 +2613,13 @@ function createPlacedNode(node, rect) {
     return
   }
   const lane = node.kind !== 'container' ? findFreeContainerAt({ x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 }) : null
-  const row = work.olnodeAdd(lane ? lane.id : scopeId.value, { ...node, canvasX: rect.x, canvasY: rect.y })
-  if (row && row.kind === 'container' && row.containerLayout === 'free') {
+  const parentId = lane ? lane.id : scopeId.value
+  const p = localPoint(parentId, rect)
+  const row = work.olnodeAdd(parentId, { ...node, canvasX: p.x, canvasY: p.y })
+  if (!row) return
+  if (row.kind === 'container' && row.containerLayout === 'free') {
     setExpanded(row.id, true)
-  } else if (row && lane) {
+  } else if (lane) {
     ensureLaneFitsChild(lane.id, row.id)
   }
   work.selOlnodeId = row.id
@@ -2641,14 +2652,16 @@ function addNodeAt(kind, pt, fields = {}) {
     ...renderNodes.value.filter((n) => kind === 'container' || !(isFreeContainer(n) && isExpanded(n.id))).map((n) => rectOf(n)).filter(Boolean),
     ...miniItems.value.map((i) => rectOf(i.node)).filter(Boolean)
   ]
-  const spot = freeSpotFor(occupied, s, pt.x - s.w / 2, pt.y - s.h / 2)
-  const row = work.olnodeAdd(lane ? lane.id : scopeId.value, {
+  const parentId = lane ? lane.id : scopeId.value
+  const spot = localPoint(parentId, freeSpotFor(occupied, s, pt.x - s.w / 2, pt.y - s.h / 2))
+  const row = work.olnodeAdd(parentId, {
     kind,
     title: kind === 'event' ? '新事件' : kind === 'container' ? '新容器' : '',
     canvasX: spot.x,
     canvasY: spot.y,
     ...fields
   })
+  if (!row) return
   work.selOlnodeId = row.id
   return row
 }
@@ -2783,13 +2796,13 @@ function locateBroken(list) {
   work.selOlnodeId = n.id
   revealNode(n.id)
 }
-watch(
-  () => work.canvasFocusTick,
-  () => {
-    if (work.selOlnodeId) revealNode(work.selOlnodeId)
-    else focusScope(null)
-  }
-)
+function applyFocusRequest() {
+  if (!work.canvasFocusTick || work.canvasFocusHandled === work.canvasFocusTick) return
+  work.canvasFocusHandled = work.canvasFocusTick
+  if (work.selOlnodeId) revealNode(work.selOlnodeId)
+  else focusScope(null)
+}
+watch(() => work.canvasFocusTick, applyFocusRequest)
 /* 撤销/删除导致当前层容器失效时，回到根层，避免停在一个不存在的画布。 */
 watch(scopeId, (id) => {
   if ((work.canvasPrefs.scopeId || null) !== id) {
@@ -2801,33 +2814,13 @@ watch(scopeId, (id) => {
 /* ---------- 键盘 / 生命周期 ---------- */
 onMounted(() => {
   if (!ai.loaded) ai.loadSettings() // 保障入口置灰判定基于已装载的配置（幂等）
-  migrateSides()
-  ensurePlaced()
-  // v0.4.2：容器内嵌 textboxes（上一实现）迁移为独立文本框子节点（可拖拽/连线/缩放）
-  const legacy = live.value.filter((x) => x.kind === 'container' && (Array.isArray(x.textboxes) && x.textboxes.length))
-  if (legacy.length) {
-    work.olnodePushUndo(true)
-    for (const c of legacy) {
-      const box = rectOf(c) || { x: c.canvasX ?? 0, y: c.canvasY ?? 0, w: 280 }
-      const rows = (c.textboxes || []).map((t, i) => ({
-        kind: 'textbox',
-        parentId: c.id,
-        title: '',
-        text: t.text || '',
-        opacity: t.opacity != null ? t.opacity : 1,
-        w: t.w || 180,
-        h: t.h || 64,
-        canvasX: (box.x ?? 0) + 10 + (i % 2) * (t.w || 180),
-        canvasY: (box.y ?? 0) + 44 + Math.floor(i / 2) * (t.h || 64) + i * 8
-      }))
-      for (const r of rows) work.olnodeAdd(null, r)
-      work.olnodeTextboxesSet(c.id, [])
-    }
-  }
   window.addEventListener('keydown', onKey)
   window.addEventListener('mousedown', onWinDown, true)
   juncFlashTimer = setInterval(() => juncFlashTick.value++, 400)
-  if (live.value.length) nextTick(() => { if (!restoreCamera(scopeId.value)) fitLayer(true) })
+  if (live.value.length) nextTick(() => {
+    if (!restoreCamera(scopeId.value)) fitLayer(true)
+    applyFocusRequest()
+  })
 })
 watch(() => work.work?.id, () => {
   cancelGesture?.()
@@ -2926,6 +2919,10 @@ onBeforeUnmount(() => {
     </div>
 
     <div ref="canvasEl" class="om-canvas oc-canvas" :data-flow-state="flowMode" @mousedown.capture="placement.onCanvasMouseDown" @mousedown="onPanStart" @wheel.prevent="onWheelC" @dblclick.self="onCanvasDoubleClick" @contextmenu.prevent="onCanvasCtx">
+      <details v-if="embeddedText.length" class="oc-legacy-text" @mousedown.stop @wheel.stop @dblclick.stop>
+        <summary>原有文本框 · {{ embeddedText.length }}</summary>
+        <p v-for="(note,index) in embeddedText" :key="index">{{ note?.text }}</p>
+      </details>
       <div
         v-if="placementDraft"
         class="oc-placement-surface"
@@ -3449,7 +3446,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 当前层空态 -->
-      <div v-if="!placementDraft && !visNodes.length && !miniItems.length" class="oc-scope-empty">
+      <div v-if="!placementDraft && !visNodes.length && !miniItems.length && !embeddedText.length" class="oc-scope-empty">
         <p>当前层还没有模块。</p>
         <button class="oc-quiet primary" type="button" @click="startPlacement('event')">＋ 新建事件</button>
         <span v-if="scopeId">也可以从上方面包屑返回上一层。</span>
@@ -3563,3 +3560,23 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.oc-legacy-text {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 8;
+  max-width: min(340px, 80%);
+  max-height: 45%;
+  overflow: auto;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--text);
+  background: var(--panel, var(--bg));
+  user-select: text;
+}
+.oc-legacy-text summary { cursor: pointer; }
+.oc-legacy-text p { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>

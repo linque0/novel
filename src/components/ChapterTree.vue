@@ -65,21 +65,19 @@ async function confirmDissolve() {
     dissolving.value = false
   }
 }
-const totalWords = computed(() => work.liveChapters.reduce((sum, c) => sum + (c.wordCount || 0), 0))
+const totalWords = computed(() => work.totalWords)
 
 /* 树数据：书签章节加 ★ 前缀 */
 const treeData = computed(() => {
-  const marked = (key) => {
-    if (!key || key.slice(0, 2) !== 'c:') return false
-    return work.isChapterBookmarked(key.slice(2))
-  }
+  const marked = work.bookmarkTargets
   return work.treeData.map((v) => ({
     ...v,
     id:v.key==='v:orphans'?null:v.key.slice(2),
     children: (v.children || []).map((c) => ({
-      ...c,
+      key: c.key, type: c.type, isLeaf: c.isLeaf,
       id:c.key.slice(2),
-      label: (marked(c.key) ? '★ ' : '') + c.label
+      label: (marked.has(c.key.slice(2)) ? '★ ' : '') + c.label,
+      get suffix() { return c.suffix }
     }))
   }))
 })

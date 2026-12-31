@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRenderer, nextTick } from 'vue'
 import { compileScript, compileStyle, parse } from 'vue/compiler-sfc'
 import { flattenRelations } from '../src/components/skins/latent/outline/canvas-relations.js'
+import { routeEdge, shapePorts, sideBetween } from '../src/components/skins/latent/outline/canvas-model.js'
 import { composeScene, previewRows } from '../src/components/skins/latent/outline/outline-scene.js'
 import { projectRelations } from '../src/components/skins/latent/outline/outline-scope.js'
 import { planBoardChange } from '../src/services/outline-board.js'
@@ -267,6 +268,28 @@ test('单折独立读线，双折同格合并，实际分支和子节点可追�
   assert.deepEqual({ board, cards, nodes }, before)
 })
 
+test('紧凑横栏、纵栏中的真实双向线留得下两端箭头，断开的事件不补线', () => {
+  const { board, cards, nodes } = scene()
+  board.bands[5].rect.w = 540
+  board.bands[0].rect.h = 300
+  const layout = { layer: cards.map((c) => c.n), visibleIds: new Set(cards.map((c) => c.id)), mini: { items: [] } }
+  for (const n of nodes) n.rels = []
+  for (const [id, toId, side] of [['r0', '01', 'right'], ['c0', '10', 'bottom']]) {
+    const rel = { id: 'pair', toId, arrows: '<->', kind: '关联' }
+    nodes[0].rels = [rel]
+    const cells = projectFoldedCells(board, null, cards, [id], nodes)
+    const s = composeScene(nodes, layout, null, { anchors: new Map() }, cells)
+    const { groups } = projectRelations(flattenRelations(nodes), s.nodes, null, s)
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0].relations[0].rel, rel)
+    const a = s.proxies.get(groups[0].from).renderRect, b = s.proxies.get(groups[0].to).renderRect
+    const { from, to } = sideBetween(a, b)
+    assert.equal(from, side)
+    const line = routeEdge(shapePorts(a)[from], from, shapePorts(b)[to], to)
+    assert.ok(line.length > 14, '双向箭头各占约 7px，当前间距 ' + line.length)
+  }
+})
+
 test('隐藏栏、外层栏、已丢失的成员不投影，独立横栏多张卡保留各自端点', () => {
   const { board, cards, nodes } = scene()
   for (const id of ['10', '11', '12', '13', '14']) board.members[id].colId = null
@@ -377,6 +400,7 @@ async function mountBands(props) {
     onPreview: (p) => events.push(['preview', p]),
     onCommit: (p) => events.push(['commit', p]),
     onCancel: () => events.push(['cancel']),
+    onPickBand: (id) => events.push(['pick-band', id]),
     onAreaAction: (p) => events.push(['area-action', p])
   })
   const exposed = app.mount(host)
@@ -428,6 +452,63 @@ test('操作层按世界坐标预览，Esc 取消后松手无提交，第二次�
   drag()
   ui.unmount()
   assert.equal(ui.events.at(-1)[0], 'cancel')
+})
+
+test('多选或修饰键点栏头只切换选择，普通点击编辑，折叠箭头独立', async () => {
+  for (const multi of [false, true]) {
+    const ui = await mountBands({ ...scene(), multi, onFold: (id) => ui.events.push(['fold', id]) })
+    const head = ui.find((n) => n.props['data-band-head'] === 'r1')
+    const layer = ui.find((n) => n.props.onPointerup)
+    const click = async (key) => {
+      const e = { pointerId: 1, button: 0, currentTarget: head, clientX: 1, clientY: 1,
+        [key]: true, preventDefault() {}, stopPropagation() {} }
+      head.props.onPointerdown(e)
+      layer.props.onPointerup(e)
+      await nextTick()
+    }
+    for (const key of multi ? [''] : ['shiftKey', 'ctrlKey', 'metaKey']) {
+      await click(key)
+      assert.deepEqual(ui.events.pop(), ['pick-band', 'r1'])
+      assert.ok(!ui.find((n) => n.tag === 'dialog'))
+    }
+    ui.find((n) => n.props.class === 'ob-toggle', head).props.onClick({ stopPropagation() {} })
+    assert.deepEqual(ui.events, [['fold', 'r1']])
+    let stopped = false
+    layer.props.onKeydown({ key: 'g', ctrlKey: true, stopPropagation() { stopped = true } })
+    assert.equal(stopped, !multi)
+    if (!multi) {
+      await click('')
+      assert.ok(ui.find((n) => n.tag === 'dialog'))
+    }
+    ui.unmount()
+  }
+})
+
+test('目标格按世界范围渲染，拖边时尺寸跟随指针并反馈可读下限', async () => {
+  const ui = await mountBands({ ...scene(), dropZone: { x: 120, y: 80, w: 260, h: 240 } })
+  const zone = ui.find((n) => n.props.class === 'ob-drop-zone')
+  assert.deepEqual(zone?.props.style, { left: '120px', top: '80px', width: '260px', height: '240px' })
+  const grip = ui.find((n) => n.props['data-dir'] === 'e' && n.parent.props['data-band-id'] === 'r0')
+  const layer = ui.find((n) => n.props.onPointermove && n.props.onPointerup)
+  const event = (x) => ({ pointerId: 3, button: 0, currentTarget: grip, clientX: x, clientY: 400,
+    preventDefault() {}, stopPropagation() {} })
+  grip.props.onPointerdown(event(2840))
+  layer.props.onPointermove(event(3040))
+  await nextTick()
+  assert.ok(layer.props.class.includes('ob-sizing'))
+  const readout = () => ui.find((n) => n.tag === 'output')
+  assert.match(readout().text, /1520 × 240/)
+  assert.equal(readout().props.style.left, '1520px')
+  layer.props.onPointermove(event(900))
+  await nextTick()
+  assert.match(readout().text, /下限/)
+  assert.equal(readout().props.style.left, '450px')
+  layer.props.onPointerup(event(900))
+  await nextTick()
+  assert.ok(!layer.props.class.includes('ob-sizing'))
+  assert.ok(!readout())
+  assert.equal(ui.events.filter(([type]) => type === 'commit').length, 1)
+  ui.unmount()
 })
 
 test('公开创建、管理与改格，隐藏栏不挂载，分栏容器操作发给画布', async () => {

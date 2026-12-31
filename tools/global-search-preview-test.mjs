@@ -5,7 +5,7 @@ import { nextTick, reactive, watch } from 'vue'
 import { Schema } from '@tiptap/pm/model'
 import { EditorState, TextSelection } from '@tiptap/pm/state'
 import { history, undo, undoDepth } from '@tiptap/pm/history'
-import { searchWork, resolveReference } from '../src/services/global-search.js'
+import { searchWork, searchWorkPage, resolveReference } from '../src/services/global-search.js'
 import { openReference, unavailableReason } from '../src/services/search-navigation.js'
 import { canReceiveSearchTarget } from '../src/services/search-handoff.js'
 import {
@@ -17,6 +17,30 @@ import { lorePath } from '../src/services/lore-core.js'
 import { matchesQuery, noteView } from '../src/components/skins/latent/snippets/snippet-model.js'
 
 const all = { chapters: true, outlines: true, characters: true, lore: true, snippets: true }
+
+test('分页与全量搜索在高频、多词、别名、跨模块、空结果和重定位时一致', () => {
+  const { work } = workspace()
+  work.chapters.unshift(row('title', {title:'铜符',content:''}))
+  work.chapters.push(row('many', {title:'重复',content:'阿远铜符，江远铜符。'.repeat(95)}))
+  for (const q of ['铜符','阿远','铜符 阿远','铜符 铜','失物','旧事','', '不存在']) {
+    for (const includeAliases of [false,true]) {
+      const scopes = { ...all, includeAliases }
+      const full = searchWork(work, q, scopes)
+      for (const limit of [0,1,2,60,120,1000]) {
+        const page = searchWorkPage(work, q, scopes, limit)
+        assert.equal(page.total, full.length)
+        assert.deepEqual(page.results, full.slice(0, limit))
+        assert.ok(page.results.every(hit => !('body' in hit)))
+      }
+    }
+  }
+  const hit = searchWorkPage(work, '铜符', all, 60).results.at(-1)
+  work.chapters.at(-1).content = '引子。' + work.chapters.at(-1).content
+  assert.equal(resolveReference(work, hit).anchor.start, hit.anchor.start + 3)
+  work.chapters.at(-1).deletedAt = 1
+  assert.equal(resolveReference(work, hit), null)
+  assert.deepEqual(searchWorkPage(work, '铜符', all).results, searchWork(work, '铜符', all))
+})
 const row = (id, data) => ({ id, workId: 'book', ...data })
 function workspace() {
   const work = reactive({

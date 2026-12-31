@@ -1,11 +1,11 @@
 <script setup>
-import { inject, ref, watch } from 'vue'
+import { defineAsyncComponent, inject, ref, watch } from 'vue'
 import { NButton, NModal } from 'naive-ui'
 import { useWorkStore } from '../stores/work'
 import { useAiStore } from '../stores/ai'
 import { useUiStore } from '../stores/ui'
 import { isPopped } from '../services/panelwindows'
-import AiAssistantPanel from './ai/AiAssistantPanel.vue'
+const AiAssistantPanel = defineAsyncComponent(() => import('./ai/AiAssistantPanel.vue'))
 const work = useWorkStore()
 const ai = useAiStore()
 const ui = useUiStore()

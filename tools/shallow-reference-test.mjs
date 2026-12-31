@@ -269,6 +269,7 @@ function sourceReceiver(ctx, get, pending = () => false) {
   const { readAiSourceRow } = functions('db/ai-repo.js', ['readAiSourceRow'], { db, SOURCE_TABLES })
   const { handleAiEvent } = functions('services/ai/runtime.js', ['handleAiEvent'], {
     useWorkStore: () => ctx.work, useAiStore: () => ctx.ai, cancelMemoryJobs() {}, isMain: () => false,
+    useUiStore: () => ({ experimentalAiEnabled: false }),
     autosave: { origin: '浅眠窗口', hasPending: pending }, readAiSourceRow,
   })
   return handleAiEvent

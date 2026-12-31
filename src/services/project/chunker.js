@@ -2,7 +2,7 @@
  * 文本确定性切片器与段落锚点生成器：
  * 按中文句末标点与换行切分语义单元，在 Token 预算与重叠滑窗约束下产出稳定 chunk ID。
  */
-import { hashContent, tokens } from './text.js'
+import { hashContent, tokenWeight } from './text.js'
 
 export const CHUNKER_VERSION = 1
 function units(text) {
@@ -19,11 +19,11 @@ function units(text) {
 function cut(text, start, end, budget) {
   let cost = 0, at = start
   for (const ch of text.slice(start, end)) {
-    const n = ch.codePointAt(0) > 0x2e7f ? 1 : 0.25
+    const n = tokenWeight(ch)
     if (cost + n > budget) break
     cost += n; at += ch.length
   }
-  return at
+  return { end: at, cost }
 }
 export function chunkText(text, { budget = 640, overlap = 96, docId = 'document', paragraphs = [] } = {}) {
   budget = Math.floor(Number(budget))
@@ -33,21 +33,25 @@ export function chunkText(text, { budget = 640, overlap = 96, docId = 'document'
   for (const unit of input) {
     let start = unit.start
     while (start < unit.end) {
-      const end = cut(text, start, unit.end, coreBudget)
+      const { end, cost } = cut(text, start, unit.end, coreBudget)
       const last = ranges.at(-1)
-      if (last && last.end === start && tokens(text.slice(last.start, end)) <= coreBudget) last.end = end
-      else ranges.push({ start, end })
+      // 保留未取整的权重，按整块判断预算。避免每加一句重新遍历前面所有字。
+      if (last && last.end === start && last.cost + cost <= coreBudget) {
+        last.end = end
+        last.cost += cost
+      } else ranges.push({ start, end, cost })
       start = end
     }
   }
   const duplicates = new Map()
-  return ranges.map(({ start, end }, idx) => {
-    let contextStart = start
+  return ranges.map(({ start, end, cost }, idx) => {
+    let contextStart = start, prefixCost = 0
     if (overlap && idx) {
-      const prefix = []
       for (const ch of [...text.slice(ranges[idx - 1].start, start)].reverse()) {
-        if (tokens(ch + prefix.join('')) > overlap) break
-        prefix.unshift(ch); contextStart -= ch.length
+        const weight = tokenWeight(ch)
+        if (prefixCost + weight > overlap) break
+        prefixCost += weight
+        contextStart -= ch.length
       }
     }
     const core = text.slice(start, end), hash = hashContent(text.slice(contextStart, end))
@@ -56,7 +60,7 @@ export function chunkText(text, { budget = 640, overlap = 96, docId = 'document'
     const occurrence = duplicates.get(identity) || 0; duplicates.set(identity, occurrence + 1)
     return { id: 'chunk:' + docId + ':' + identity + ':' + occurrence, docId, idx, text: text.slice(contextStart, end),
       coreStart: start, coreEnd: end, contextStart, headLen: start - contextStart, offset: start,
-      paragraphIds, hash, tokenEstimate: tokens(text.slice(contextStart, end)), chunkerVersion: CHUNKER_VERSION }
+      paragraphIds, hash, tokenEstimate: Math.ceil(cost + prefixCost), chunkerVersion: CHUNKER_VERSION }
   })
 }
 

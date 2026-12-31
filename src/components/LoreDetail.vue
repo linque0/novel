@@ -6,19 +6,20 @@
 <script setup>
 import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 const { museumPopoverClass, museumLight } = useGlazeMuseum()
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton } from 'naive-ui'
 import OIcon from './OIcon.vue'
 import LoreImageHiddenNotice from './LoreImageHiddenNotice.vue'
 import LoreRelRows from './LoreRelRows.vue'
 import LoreGraph from './LoreGraph.vue'
-import MubuView from './MubuView.vue'
+import views from './workspace-views.js'
 import { useWorkStore } from '../stores/work'
 import { useUiStore } from '../stores/ui'
 import { jumpTo } from '../services/doublelinks'
 import { loreImageHtml } from '../services/lore-editor-dom'
 import { tagColor } from '../services/tagcolors'
 
+const MubuView = defineAsyncComponent(views.MubuView)
 const work = useWorkStore()
 const ui = useUiStore()
 

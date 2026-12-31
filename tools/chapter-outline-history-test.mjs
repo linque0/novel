@@ -484,11 +484,11 @@ test('幻流撤销先中止手势，再恢复历史。应用 AI 结果期间不�
 
 test('幻流的封装弹窗和抽屉拦截画布删除与微移，缺坐标旧卡从显示位置开始移动', () => {
   const calls=[]
-  const wrapOpen={value:true},activeDrawer={value:null}
+  const wrapOpen={value:true},activeDrawer={value:null},viewMulti={value:false}
   const work={selOlnodeId:'old',olnodeRemove:id=>calls.push(id),olnodePushUndo:noop,
     olnodeSetCanvas:(...args)=>calls.push(args)}
   const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'], {
-    work, longEditor:null, drawTool:{}, document:{querySelector:noop}, wrapOpen, tidyPreview:{}, scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:{activeDrawer},
+    work, viewMulti,boardPreview:{},inlineBlocked:()=>false,longEditor:null, drawTool:{}, document:{querySelector:noop}, wrapOpen, tidyPreview:{}, scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:{activeDrawer},
     reading:{value:true}, canMoveCard:()=>true, drawerId:{}, editTitle:{},editText:{},edgeEdit:{},tagPop:{},connecting:{},citePick:{},
     branchDropMenu:{},selectedEdge:{},selectedJunction:{}, visibleIdSet:{value:new Set(['old'])},
     nodeById:()=>({id:'old'}),rawPosition:()=>({x:135,y:211})
@@ -501,6 +501,12 @@ test('幻流的封装弹窗和抽屉拦截画布删除与微移，缺坐标旧�
   press('Backspace')
   assert.deepEqual(calls,[])
   activeDrawer.value=null
+  viewMulti.value=true
+  press('Delete')
+  press('Backspace')
+  press('ArrowRight')
+  assert.deepEqual(calls,[])
+  viewMulti.value=false
   press('ArrowRight')
   assert.deepEqual(calls,[['old',143,211]])
 })
@@ -585,4 +591,15 @@ test('成组和解散尊重输入法、长文编辑和只读保护',()=>{
   boardDisabled.value=true
   press()
   assert.deepEqual(calls,['group','release'])
+})
+
+test('右键内部卡片不会同时弹出主画布新建菜单',()=>{
+  const blankCtx={value:null}
+  const {onCanvasCtx}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onCanvasCtx'],{
+    blankCtx,document:{elementFromPoint:()=>null},canvasPt:()=>({x:1,y:2})
+  })
+  onCanvasCtx({target:{closest:selector=>selector.includes('.oc-mini')}})
+  assert.equal(blankCtx.value,null)
+  onCanvasCtx({target:{closest:()=>null},clientX:10,clientY:20})
+  assert.deepEqual(blankCtx.value,{x:10,y:20,px:1,py:2})
 })

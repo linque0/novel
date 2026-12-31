@@ -50,7 +50,7 @@ function namesFor(book, live) {
   return names
 }
 
-function collect(book, raw, scopes, target) {
+function collect(book, raw, scopes, target, page) {
   const workId = book.work?.id
   const query = String(raw || '').trim()
   if (!workId || book.work.deletedAt || (!query && !target) || (target?.workId != null && target.workId !== workId)) return []
@@ -59,11 +59,14 @@ function collect(book, raw, scopes, target) {
   const enabled = kind => target ? target.kind === kind : scopes[referenceTabs[kind]]
   const path = (...parts) => pathText([book.work.title, ...parts])
   const results = []
+  const limit = page?.limit ?? Infinity
   const q = query.toLowerCase()
   // 只在打开单条目标时返回预览全文。检索列表只传递片段和重新定位所需的信息。
   function add(kind, id, title, parent, body, extra = {}, terms = [q], source = body) {
     const hit = query && findTermOccurrences(source, terms)[0]
     if (query && !hit) return
+    if (page) page.total++
+    if (results.length >= limit) return
     results.push({
       workId, type: referenceTabs[kind], kind, id, title, path: parent, query, terms: query ? terms : [],
       excerpt: hit ? context(source, hit.start, hit.end) : '',
@@ -82,21 +85,25 @@ function collect(book, raw, scopes, target) {
       }
     } else {
       const { results: chaptersFound, highlightTerms } = searchChapters({
-        chapters, volumes, query, aliasSuggestion: alias, includeAliases: !!alias, includeOccurrences: true
+        chapters, volumes, query, aliasSuggestion: alias, includeAliases: !!alias, includeOccurrences: true,
+        occurrenceLimit: limit
       })
-      for (const { chapter: c, title, volumeTitle, occurrences } of chaptersFound) {
+      for (const { chapter: c, title, volumeTitle, occurrences, bodyHitCount } of chaptersFound) {
+        // 仅标题或卷名命中也占一行，不能将未物化的正文命中误判为标题命中。
+        if (page) page.total += Math.max(1, bodyHitCount)
+        if (results.length >= limit) continue
         const body = chapterPlainText(c)
         const base = {
           workId, kind: 'chapter', type: 'chapters', id: c.id, title, volumeId: c.volumeId, path: path(volumeTitle || '未分卷'),
           query, terms: highlightTerms, includeAliases: !!alias, ...(target ? { body } : {})
         }
-        if (!occurrences.length) {
+        if (!bodyHitCount) {
           if (!target?.anchor) results.push({ ...base, matchIndex: null, excerpt: pathText([volumeTitle, title]) })
           continue
         }
         const index = target?.anchor ? relocateOccurrence(body, occurrences, target.anchor) : 0
         if (index < 0) continue
-        for (let i = index; i < occurrences.length; i++) {
+        for (let i = index; i < occurrences.length && results.length < limit; i++) {
           const hit = occurrences[i]
           results.push({ ...base, matchIndex: i, anchor: anchorAt(body, hit), excerpt: context(body, hit.start, hit.end) })
           if (target) break
@@ -189,6 +196,13 @@ function collect(book, raw, scopes, target) {
 
 export function searchWork(book, query, scopes = allScopes) {
   return collect(book, query, scopes)
+}
+
+// 再次展开时以当前内存稿件重新定位，列表不保留整章正文或旧记录引用。
+export function searchWorkPage(book, query, scopes = allScopes, limit = 60) {
+  const page = { total: 0, limit: Math.max(0, Math.floor(limit)) }
+  const results = collect(book, query, scopes, null, page)
+  return { results, total: page.total }
 }
 
 export function resolveReference(book, target) {

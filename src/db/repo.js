@@ -2,6 +2,9 @@ import Dexie from 'dexie'
 import { memoryJob } from '../services/ai/memory-queue-core.js'
 import { createBackupRepository } from './backup-repo.js'
 import { readOutlineBundle } from './outline-board.js'
+import { createShelfTotals } from './shelf-totals.js'
+import { createLoreGraphRepository } from './lore-graph.js'
+import { saveReaderOriginals } from './reader-image-repo.js'
 import { db, uid, now, todayStr } from './database'
 import { createTrashRepository } from './trash-repo.js'
 import { catalog } from '../services/recycle-core.js'
@@ -21,7 +24,7 @@ export const trashRepo = createTrashRepository(db, uid, now)
  */
 
 /** 一次加载作品全部编辑实体、资产元信息（不含二进制 blob）与大纲画布节点。 */
-export async function loadWorkBundle(workId) {
+export async function loadWorkBundle(workId, { forOpen = false } = {}) {
   const [
     works, volumes, chapters, outlines, characters, relations,
     lorecats, lore, snippets, assetRows, links, mubu, annotations, lorelinks
@@ -36,31 +39,26 @@ export async function loadWorkBundle(workId) {
     db.lore.where('workId').equals(workId).toArray(),
     db.snippets.where('workId').equals(workId).toArray(),
     db.assets.where('workId').equals(workId).toArray(),
+    // 旧稿可能只有插图关联，附件尚未恢复。关联必须仍能列出和单独解除。
     db.links.toArray(),
-    db.mubu.where('workId').equals(workId).toArray(),
-    db.annotations.where('workId').equals(workId).toArray(),
+    forOpen ? undefined : db.mubu.where('workId').equals(workId).toArray(),
+    forOpen ? undefined : db.annotations.where('workId').equals(workId).toArray(),
     db.lorelinks.where('workId').equals(workId).toArray()
   ])
   // 资产只保留元信息，blob 按需读取，避免大图全部驻留内存
   const assets = assetRows.map(({ blob, ...meta }) => meta)
-  const outline = await readOutlineBundle(workId)
+  // 仅在打开流程跳过马上会被迁移后快照替换的读取。其他消费者仍获取完整作品包。
+  const outline = forOpen ? null : await readOutlineBundle(workId)
   return { work: works, volumes, chapters, outlines, characters, relations, lorecats, lore, snippets, assets, links, mubu, annotations, lorelinks, ...outline }
 }
 
+export const loreGraphRepo = createLoreGraphRepository(db)
+const shelfTotals = createShelfTotals(db)
+if (import.meta.hot) import.meta.hot.dispose(() => shelfTotals.dispose())
+
 export async function listWorks() {
   const rows = await db.works.orderBy('updatedAt').reverse().toArray()
-  const live = rows.filter((w) => !w.deletedAt)
-  const result = []
-  for (const w of live) {
-    const chs = await db.chapters.where('[workId+deletedAt]').equals([w.id, null]).toArray() 
-      .catch(() => db.chapters.where('workId').equals(w.id).filter((c) => !c.deletedAt).toArray())
-    result.push({
-      ...w,
-      chapterCount: chs.length,
-      totalWords: chs.reduce((s, c) => s + (c.wordCount || 0), 0)
-    })
-  }
-  return result
+  return shelfTotals.list(rows.filter(w => !w.deletedAt))
 }
 
 /** Resume cards must show the same live chapter that opening the work selects. */
@@ -254,6 +252,10 @@ export async function listRevisions(entityType, entityId) {
 
 /* ---- 资产 ---- */
 
+export function storeReaderOriginals(workId, files, isCurrent) {
+  return saveReaderOriginals(db, workId, files, isCurrent)
+}
+
 export async function addAssetRow(workId, name, mime, blob, id = uid()) {
   const row = { id, workId, name, mime, size: blob.size, blob, createdAt: now(), deletedAt: null }
   await db.assets.add(row)
@@ -261,9 +263,9 @@ export async function addAssetRow(workId, name, mime, blob, id = uid()) {
   return meta
 }
 
-export async function getAssetBlob(id) {
+export async function getAssetBlob(id, workId) {
   const row = await db.assets.get(id)
-  return row ? row.blob : null
+  return row && (!workId || row.workId === workId) ? row.blob : null
 }
 
 export async function deleteAssetRow(row, purge = false) {

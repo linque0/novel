@@ -364,13 +364,14 @@ export function createRoute(a,fromSide,b,toSide,obstacles,style,stub,margin,cont
   g.mid=labelPoint(g,obs)
   return g
 }
-export function labelPoint(g,obstacles=[],width=76,height=26) {
+export function labelPoint(g,obstacles=[],width=76,height=26,labels=null) {
   let best=null
   for(const s of g.segments) {
     if(s.length<width+12) continue
     for(const t of [.5,.25,.75]) {
     const p=segmentPoint(s,t),box={x:p.x-width/2,y:p.y-height-6,w:width,h:height}
-    if(obstacles.some(o=>box.x<o.x+o.w&&box.x+box.w>o.x&&box.y<o.y+o.h&&box.y+box.h>o.y)) continue
+    const overlaps = o => box.x < o.x+o.w && box.x+box.w > o.x && box.y < o.y+o.h && box.y+box.h > o.y
+    if (obstacles.some(overlaps) || labels?.some(overlaps)) continue
     const score=s.length-Math.abs((s.t0+s.t1)/2-.5)*100-Math.abs(t-.5)*50
     if(!best||score>best.score) best={p,score}
     }

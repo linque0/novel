@@ -18,10 +18,11 @@ import { confirmTrash } from '../services/trash-guards.js'
 import { withTrashWrite, mergeTrashChanges, trashAction } from '../services/trash-sync.js'
 import { outlineSnapshot, stepOutlineHistory } from '../services/outline-history.js'
 import { planBoardChange, sameBoard, validateBoard } from '../services/outline-board.js'
-import { planDissolve } from '../services/outline-grouping.js'
+import { planDissolve, planFrameDrop, planMoveUpOne } from '../services/outline-grouping.js'
 import { readOutlineBundle } from '../db/outline-board.js'
 import { isPopped } from '../services/panelwindows.js'
-import { autosave, installWordLogHook, registerFlushHook } from '../services/autosave'
+import { autosave, installWordLogHook, registerFlushHook, notifySource } from '../services/autosave'
+import { stableStringify } from '../services/project/text.js'
 import { countWords, stripTags } from '../services/wordcount'
 import { tagColor } from '../services/tagcolors'
 import { scanNoteMarks, removeNoteMark, normalizeNoteColor, noteKindOf, DEFAULT_NOTE_COLOR } from '../services/annotations'
@@ -33,7 +34,7 @@ import { applyProposal, undoApplication } from '../services/ai/application'
 import { useAiStore } from './ai'
 import { chapterHash, plainChapter } from '../services/ai/contracts'
 import { nextTick, watch } from 'vue'
-import { searchWork } from '../services/global-search.js'
+import { searchWork, searchWorkPage } from '../services/global-search.js'
 import { openReference } from '../services/search-navigation.js'
 import { readWritingPosition } from '../services/writing-position.js'
 import { resolveWritingChapter } from '../services/writing-position-core.js'
@@ -49,7 +50,9 @@ import {
 } from '../services/lore-weights.js'
 import { pickSnipCardColor } from '../components/skins/latent/snippets/snippet-model.js'
 
-const urlCache = new Map()
+import { createWorkAssetUrls } from '../services/work-asset-urls.js'
+
+const urlCache = createWorkAssetUrls(repo.getAssetBlob)
 
 // 写入入口留在模块内，外部只能调用各自受确认保护的删除动作。
 async function applyDirectoryChange(work, request) {
@@ -106,6 +109,7 @@ export const useWorkStore = defineStore('work', {
     outlineView: 'text', // 大纲视图：text 文本 | canvas 画布
     selOlnodeId: null,
     canvasFocusTick: 0, // 侧边栏请求画布居中定位的信号
+    canvasFocusHandled: 0, // 首次按需加载时，搜索跳转可能早于画布挂载
     canvasPrefs: { snap: true, density: 'detail', edgeStyle: 'bezier', edgeWidth: 1.8, arrowSize: 1, showDots: true }, // 画布偏好（appconfig 按作品隔离）
     wordGoal: 0, // 每章字数目标（0 = 未设；appconfig wordgoal:<workId> 按作品隔离）
     mubuTagMeta: {}, // 设定标签创建时间 { [name]: createdAt }（appconfig mubutagmeta:<workId>；标签面板选择栏排序依据）
@@ -137,11 +141,12 @@ export const useWorkStore = defineStore('work', {
     liveVolumes: (s) => s.volumes.filter(v => !v.deletedAt).sort(byOrder),
     liveChapters: (s) => repo.collectExportChapters(s.volumes, s.chapters).map(item => item.ch),
     liveRelations: (s) => visibleRelations(s.characters, s.relations),
-    liveBookmarks: (s) =>
-      s.bookmarks
-        .filter((b) => !b.deletedAt)
-        .map((b) => ({ ...b, title: s.chapters.find((c) => c.id === b.targetId && !c.deletedAt)?.title || '' }))
-        .filter((b) => b.title),
+    bookmarkTargets: (s) => new Set(s.bookmarks.filter(b => !b.deletedAt).map(b => b.targetId)),
+    liveBookmarks(s) {
+      const titles = new Map(s.chapters.filter(c => !c.deletedAt).map(c => [c.id, c.title]))
+      return s.bookmarks.filter(b => !b.deletedAt && titles.get(b.targetId))
+        .map(b => ({ ...b, title: titles.get(b.targetId) }))
+    },
     liveCharacters: (s) => s.characters.filter((c) => !c.deletedAt).sort((a, b) => (a.name || '').localeCompare(b.name || '')),
     liveSnippets: (s) => s.snippets.filter((x) => !x.deletedAt).sort((a, b) => b.createdAt - a.createdAt),
     liveAnnotations: (s) => s.annotations.filter((a) => !a.deletedAt).sort((a, b) => a.createdAt - b.createdAt),
@@ -234,31 +239,30 @@ export const useWorkStore = defineStore('work', {
       const chapterNode = (c) => ({
         key: 'c:' + c.id,
         label: c.title,
-        suffix: (c.wordCount || 0) > 0 ? `${c.wordCount}字` : '',
+        // 由正在渲染的目录行读取，正文输入不会使整棵树失效。
+        get suffix() { return c.wordCount > 0 ? `${c.wordCount}字` : '' },
         type: 'chapter',
         isLeaf: true
       })
+      const groups = new Map(this.liveVolumes.map(v => [v.id, []]))
+      const orphans = []
+      for (const c of this.liveChapters) (groups.get(c.volumeId) || orphans).push(chapterNode(c))
       const nodes = this.liveVolumes.map((v) => ({
         key: 'v:' + v.id,
         label: v.title,
         type: 'volume',
         isLeaf: false,
-        children: this.liveChapters.filter((c) => c.volumeId === v.id).map(chapterNode)
+        children: groups.get(v.id)
       }))
-      const attached = new Set(this.liveVolumes.map((v) => v.id))
-      const orphans = this.liveChapters.filter((c) => !attached.has(c.volumeId))
       if (orphans.length) {
-        nodes.push({ key: 'v:orphans', label: '未分卷', type: 'volume', isLeaf: false, children: orphans.map(chapterNode) })
+        nodes.push({ key: 'v:orphans', label: '未分卷', type: 'volume', isLeaf: false, children: orphans })
       }
       return nodes
     },
     /** 某章在全书的序号（依 treeData 平坦序：卷序 + 卷内序 + 未分卷；找不到返回 null 供阅读模式巨排章号用） */
     chapterOrdinal() {
-      return (id) => {
-        let n = 0
-        for (const v of this.treeData) for (const c of v.children || []) { n++; if (c.key === 'c:' + id) return n }
-        return null
-      }
+      const positions = new Map(this.liveChapters.map((c, index) => [String(c.id), index + 1]))
+      return id => positions.get(String(id)) ?? null
     }
   },
 
@@ -268,7 +272,7 @@ export const useWorkStore = defineStore('work', {
       await autosave.flushStrict()
       await beginEditing(workId)
       useAiStore().switchWork(workId)
-      const b = await repo.loadWorkBundle(workId).catch(async error => {
+      const b = await repo.loadWorkBundle(workId, { forOpen: true }).catch(async error => {
         if (this.work?.id) await beginEditing(this.work.id)
         else endEditing()
         throw error
@@ -277,6 +281,7 @@ export const useWorkStore = defineStore('work', {
       this.olBoard = null
       this.olBoardReadOnly = true
       this.olReadEpoch++
+      if (this.work?.id && this.work.id !== workId) urlCache.clear()
       this.work = b.work
       this.volumes = b.volumes
       this.chapters = b.chapters
@@ -323,8 +328,8 @@ export const useWorkStore = defineStore('work', {
       this.writingRestore = selected?.id === position?.chapterId ? position : null
       this.loaded = true
       await useShelfStore().recordOpen(workId)
-      queueProjection(workId).catch(console.error)
       const ui = useUiStore()
+      if (ui.experimentalAiEnabled) queueProjection(workId).catch(console.error)
       ui.view = 'work'
       ui.focusMode = false
       ui.readMode = false
@@ -346,6 +351,7 @@ export const useWorkStore = defineStore('work', {
       endEditing()
       useUiStore().clearChapterSearch()
       const histories = this.loreHistories
+      urlCache.clear()
       this.$reset()
       this.loreHistories = histories
       useUiStore().view = 'shelf'
@@ -613,20 +619,12 @@ export const useWorkStore = defineStore('work', {
     },
 
     assetUrl(id) {
-      return urlCache.get(id) || ''
+      return urlCache.get(id)
     },
 
     async warmUrls(ids) {
-      let changed = false
-      for (const id of ids) {
-        if (!id || urlCache.has(id)) continue
-        const blob = await repo.getAssetBlob(id)
-        if (blob) {
-          urlCache.set(id, URL.createObjectURL(blob))
-          changed = true
-        }
-      }
-      if (changed) this.urlTick++
+      const workId = this.work?.id
+      if (workId && await urlCache.warm(ids, workId) && this.work?.id === workId) this.urlTick++
     },
 
     async linkAsset(entityType, entityId, assetId) {
@@ -1231,18 +1229,39 @@ export const useWorkStore = defineStore('work', {
       return outlinePlanByRef(this.olnodes, refId)
     },
 
+    // 预览、弹窗和异步保存期间都可能换书或移交编辑权。提交前重新核对当前行。
+    olnodeCanWrite(target = null, { aiPlan = false } = {}) {
+      const ui = useUiStore()
+      if (!this.work?.id || this.work.deletedAt || this.olBoardReadOnly || ui.readMode ||
+          ui.autosave?.restoring || (this.aiApplying && !aiPlan) || isPopped(this, 'outline', '') ||
+          (this.olBoard && (this.olBoard.version !== 1 || this.olBoard.workId !== this.work.id))) return false
+      if (target == null) return true
+      const row = typeof target === 'string' ? this.olnodes.find(n => n.id === target) : target
+      return !!row?.id && !row.deletedAt && row.kind !== 'arrow' && row.workId === this.work.id &&
+        (typeof target === 'string' || this.olnodes.includes(row)) &&
+        !isPopped(this, 'outline', row.id) && !(row.parentId && isPopped(this, 'outline', row.parentId))
+    },
+
     // 旧画布与布局命令共用同一行基线。null 表示新行，必须在首次重排之前登记。
     // 连线和分叉点会原地修改，不能让保存队列的旧值引用活动对象。
-    olnodeWrite(row, change) {
+    olnodeWrite(row, change, options) {
+      if (!row || !this.olnodeCanWrite(row, options)) return false
       const mutate = typeof change === 'function'
+      if (!mutate && change !== null) {
+        if (typeof change !== 'object' || ('id' in change && change.id !== row.id) ||
+            ('workId' in change && change.workId !== row.workId)) return false
+        if (Object.keys(change).every(key => row[key] === change[key] || (typeof change[key] === 'object' &&
+            JSON.stringify(row[key]) === JSON.stringify(change[key])))) return false
+      }
       const outlineBefore = change === null ? null : mutate ? JSON.parse(JSON.stringify(row)) : { ...row }
       if (mutate) change()
       else if (change !== null) Object.assign(row, change)
       autosave.mark('olnodes', row, { outlineBefore })
+      return true
     },
 
     olnodeAdd(parentId, fields = {}, afterId = null) {
-      this.olnodePushUndo(true)
+      if (!this.olnodeCanWrite(parentId) || fields.deletedAt || fields.kind === 'arrow') return null
       const siblings = this.olnodeChildren(parentId)
       const cleanTags = Array.isArray(fields.tags)
         ? [...new Set(fields.tags.map((t) => String(t || '').trim().slice(0, 16)).filter(Boolean))]
@@ -1255,12 +1274,16 @@ export const useWorkStore = defineStore('work', {
         tags: cleanTags,
         ...(fields.kind === 'event' && !fields.status ? { status: 'planned' } : {})
       }
+      if (!row.id || row.workId !== this.work.id || (row.parentId || null) !== (parentId || null) ||
+          this.olnodes.some(n => n.id === row.id) || isPopped(this, 'outline', row.id)) return null
       if (afterId) {
         const i = siblings.findIndex((s) => s.id === afterId)
-        row.sortOrder = i >= 0 ? siblings[i].sortOrder + 500 : siblings.length * 1000
+        if (i < 0 || siblings.some(n => !this.olnodeCanWrite(n))) return null
+        row.sortOrder = (siblings[i].sortOrder || 0) + 500
       } else {
         row.sortOrder = siblings.reduce((m, s) => Math.max(m, s.sortOrder || 0), -1000) + 1000
       }
+      this.olnodePushUndo(true)
       this.olnodes.push(row)
       this.olnodeWrite(row, null)
       if (afterId) this.olnodeNormalize(parentId)
@@ -1268,49 +1291,44 @@ export const useWorkStore = defineStore('work', {
     },
 
     olnodeNormalize(parentId) {
-      this.olnodeChildren(parentId).forEach((s, i) => {
+      const siblings = this.olnodeChildren(parentId)
+      if (siblings.some((s, i) => s.sortOrder !== i * 1000 && !this.olnodeCanWrite(s))) return false
+      siblings.forEach((s, i) => {
         if (s.sortOrder !== i * 1000) {
           this.olnodeWrite(s, { sortOrder: i * 1000 })
         }
       })
+      return true
     },
 
-    olnodeSetTitle(id, title) {
+    olnodeSetTitle(id, title, { recordUndo = false } = {}) {
       const n = this.olnodes.find((x) => x.id === id)
-      if (!n) return
-      this.olnodeWrite(n, { title })
+      // 独立改名与前后的连续输入分开。画布行内编辑和长文仍由调用方合并历史。
+      if (recordUndo) {
+        if (!n || n.title === title || !this.olnodeCanWrite(n)) return false
+        this.olnodePushUndo(true)
+        this.olUndoAt = 0
+      }
+      return this.olnodeWrite(n, { title })
     },
 
     olnodeSetRich(id, text, html = undefined) {
       const n = this.olnodes.find((x) => x.id === id)
-      if (!n) return
-      this.olnodeWrite(n, html === undefined ? { text } : { text, html })
+      if (!this.olnodeWrite(n, html === undefined ? { text } : { text, html })) return false
       this.mubuRevision++
+      return true
     },
 
     // 仅提升直接子项。关系指向外框或外框有摘要时，沿用原 ID 作为便签，避免断线。
     olnodeDissolvePlan(id) {
       const nodes = this.liveOlnodes()
       const shell = nodes.find(n => n.id === id && n.kind === 'container')
-      if (!shell || !this.work || this.work.deletedAt || shell.workId !== this.work.id ||
-          this.aiApplying || this.olBoardReadOnly || useUiStore().readMode || useUiStore().autosave?.restoring ||
-          isPopped(this, 'outline', '') || isPopped(this, 'outline', id)) return null
-      // 确认框也会读取数量。先线性遍历直属层级，避免旧稿父级成环时递归溢出。
-      const children = new Map()
-      for (const n of nodes) {
-        if (!children.has(n.parentId)) children.set(n.parentId, [])
-        children.get(n.parentId).push(n.id)
-      }
-      const seen = new Set([id])
-      for (const parent of seen) {
-        for (const child of children.get(parent) || []) {
-          if (seen.has(child)) return null
-          seen.add(child)
-        }
-      }
+      if (!shell || !this.olnodeCanWrite(shell)) return null
+      const descendants = this.olnodeDescendants(id)
+      if (shell.parentId === id || descendants.some(n => n.id === shell.parentId)) return null
       const keepNote = !!(shell.text?.trim() || shell.html || shell.chapter || shell.refId || shell.rels?.length ||
         flattenRelations(nodes).some(({ rel }) => rel.toId === id || rel.toJunction?.ownerId === id || rel.fromJunction?.ownerId === id))
-      return { count: seen.size - 1, keepNote }
+      return { count: descendants.length, keepNote }
     },
 
     olnodeDissolve(id) {
@@ -1318,19 +1336,38 @@ export const useWorkStore = defineStore('work', {
       if (!plan) return false
       const shell = this.olnodes.find(n => n.id === id)
       // 内层布局要与直属子项同时提升。先改节点再清理失效归属会把整层布局删除。
-      if (this.olBoard || shell.outlineFrame) {
+      const embedded = Array.isArray(shell.textboxes) ? shell.textboxes : []
+      if (this.olBoard || shell.outlineFrame || embedded.length) {
         const change = planDissolve(this.olnodes, id, {
           workId: this.work.id, board: this.olBoard, keepNote: plan.keepNote, now: now()
         })
-        return !!change && this.olnodeApplyBoard(change.board, change.nodePatch, { preserveLayout: true })
+        if (!change) return false
+        // 解散才提升旧内嵌文本框。保留所有可读内容，和父级变更共用一次校验、撤销及保存。
+        if (embedded.length) {
+          const shellPatch = change.nodePatch.find(row => row.id === id)
+          if (plan.keepNote) shellPatch.textboxes = []
+          let sortOrder = this.olnodeChildren(shell.parentId || null).reduce((m,n)=>Math.max(m,n.sortOrder || 0),0)
+          for (const [i, box] of embedded.entries()) {
+            if (!box || typeof box.text !== 'string') return false
+            sortOrder += 1000
+            change.nodePatch.push({
+              id: uid(), workId: shell.workId, parentId: shell.parentId || null, kind: 'textbox',
+              title: '', text: box.text, html: null, rels: [], sortOrder, opacity: box.opacity ?? 1,
+              w: box.w || 180, h: box.h || 64,
+              canvasX: (shell.canvasX ?? 0) + (box.x ?? 10 + i % 2 * 180),
+              canvasY: (shell.canvasY ?? 0) + (box.y ?? 44 + Math.floor(i / 2) * 80),
+              createdAt: now(), updatedAt: now(), deletedAt: null
+            })
+          }
+        }
+        return this.olnodeApplyBoard(change.board, change.nodePatch, { preserveLayout: true })
       }
       // 无布局的旧封装沿用原排序和尺寸字段清理规则。
       const parent = shell.parentId || null
       const siblings = this.olnodeChildren(parent)
       const children = this.olnodeChildren(id)
       const index = siblings.indexOf(shell)
-      if (index < 0 || [...siblings, ...children].some(n =>
-        n.workId !== shell.workId || isPopped(this, 'outline', n.id))) return false
+      if (index < 0 || [...siblings, ...children].some(n => !this.olnodeCanWrite(n))) return false
       this.olnodePushUndo(true)
       siblings.splice(index, 1, ...(plan.keepNote ? [shell] : []), ...children)
       this.olnodeWrite(shell, () => {
@@ -1347,28 +1384,42 @@ export const useWorkStore = defineStore('work', {
     },
 
     olnodeRemove(id) {
-      this.olnodePushUndo(true)
-      const all = [this.olnodes.find((x) => x.id === id), ...this.olnodeDescendants(id)].filter(Boolean)
+      const root = this.olnodes.find(n => n.id === id)
+      if (!root || !this.olnodeCanWrite(root)) return false
+      // 先在副本上找出整棵子树以及因断线而改动的宿主，避免锁冲突时只删一半。
+      const children = this.olnodeDescendants(id)
+      if (root.parentId === id || children.some(n => n.id === root.parentId || !this.olnodeCanWrite(n))) return false
+      const removed = new Set([root, ...children])
       const t = now()
-      for (const n of all) {
-        this.olnodeWrite(n, { deletedAt: t })
-      }
-      // A removed target can destroy a host owned by another node. Prune the
-      // full dependency graph, including nested branches, within this undo.
-      const cleaned = relationTransaction(this.olnodes, { type: 'prune' })
-      for (const row of cleaned.nodes) {
-        const n = this.olnodes.find(x => x.id === row.id)
-        if (!n.deletedAt && JSON.stringify(n.rels) !== JSON.stringify(row.rels)) {
-          this.olnodeWrite(n, { rels: row.rels })
-        }
-      }
+      const draft = this.olnodes.map(n => removed.has(n) ? { ...n, deletedAt: t } : n)
+      const cleaned = relationTransaction(draft, { type: 'prune' })
+      const changed = cleaned.nodes.filter((n, i) => !n.deletedAt && JSON.stringify(n.rels) !== JSON.stringify(draft[i].rels))
+      if (changed.some(n => !this.olnodeCanWrite(n.id))) return false
+      this.olnodePushUndo(true)
+      for (const n of removed) this.olnodeWrite(n, { deletedAt: t })
+      for (const row of changed) this.olnodeWrite(this.olnodes.find(n => n.id === row.id), { rels: row.rels })
       this.olnodeReconcileBoard()
+      return true
     },
 
     olnodeDescendants(id) {
+      // 删除和解散确认都要读旧稿。按原顺序迭代，深层或成环的父级不能导致递归溢出。
+      const children = new Map()
+      for (const n of this.liveOlnodes()) {
+        const key = n.parentId || null
+        if (!children.has(key)) children.set(key, [])
+        children.get(key).push(n)
+      }
       const out = []
-      const walk = (pid) => this.olnodeChildren(pid).forEach((n) => (out.push(n), walk(n.id)))
-      walk(id)
+      const seen = new Set([id])
+      const stack = (children.get(id || null) || []).reverse()
+      while (stack.length) {
+        const n = stack.pop()
+        if (seen.has(n.id)) continue
+        seen.add(n.id)
+        out.push(n)
+        if (children.has(n.id)) stack.push(...children.get(n.id).reverse())
+      }
       return out
     },
 
@@ -1386,6 +1437,28 @@ export const useWorkStore = defineStore('work', {
 
     /** 骨架模板批量创建：调用方先 olnodePushUndo(true)，本动作不再逐条压栈；_parent 为 rows 序号（创建后回填父级） */
     olnodeBulkAdd(rows) {
+      if (!Array.isArray(rows) || !rows.length) return []
+      // applyProposal 已压栈，随后在 aiApplying 内向同一锚点追加事件。模板没有这项例外。
+      const aiPlan = this.aiApplying && !!rows[0]?.parentId && rows.every(r =>
+        r?.kind === 'event' && r.parentId === rows[0].parentId && r._parent == null)
+      if (!this.olnodeCanWrite(null, { aiPlan }) || rows.some(r => !r ||
+          (r.workId != null && r.workId !== this.work.id) || r.kind === 'arrow' ||
+          (r.parentId && !this.olnodeCanWrite(r.parentId, { aiPlan })) ||
+          (r._parent != null && (!Number.isInteger(r._parent) || !rows[r._parent])))) {
+        if (aiPlan) throw new Error('大纲已只读或提案目标已变化，请重新确认')
+        return []
+      }
+      if (aiPlan && this.olUndo.at(-1) !== outlineSnapshot(this)) return []
+      // 模板允许父项排在子项后面；先检查所有回填路径，不改变输入顺序。
+      const checked = new Set()
+      for (const start of rows.keys()) {
+        const path = new Set()
+        for (let i = start; i != null && !checked.has(i); i = rows[i]._parent) {
+          if (path.has(i)) return []
+          path.add(i)
+        }
+        for (const i of path) checked.add(i)
+      }
       const t = now()
       const created = []
       for (const r of rows) {
@@ -1395,16 +1468,19 @@ export const useWorkStore = defineStore('work', {
           fold: false, sortOrder: r.sortOrder || 0, canvasX: r.canvasX ?? null, canvasY: r.canvasY ?? null,
           shape: r.shape || 'process', w: r.w ?? null, h: r.h ?? null, rels: [], deletedAt: null, createdAt: t, updatedAt: t
         }
-        this.olnodes.push(row)
         created.push(row)
       }
-      for (let i = 0; i < rows.length; i++) {
-        const pi = rows[i]?._parent
-        if (pi != null && created[pi]) {
-          created[i].parentId = created[pi].id
+      const ids = new Set(this.olnodes.map(n => n.id))
+      for (const [i, row] of created.entries()) {
+        if (ids.has(row.id) || isPopped(this, 'outline', row.id)) {
+          if (aiPlan) throw new Error('大纲节点已存在或被锁定，请重试')
+          return []
         }
-        this.olnodeWrite(created[i], null)
+        ids.add(row.id)
+        if (rows[i]._parent != null) row.parentId = created[rows[i]._parent].id
       }
+      this.olnodes.push(...created)
+      for (const row of created) this.olnodeWrite(row, null, { aiPlan })
       return created
     },
 
@@ -1489,7 +1565,7 @@ export const useWorkStore = defineStore('work', {
     /** 容器视图模式：'free'（默认原尺寸自由画框）或 'compact'（可选迷你卡紧凑预览）。 */
     olnodeSetContainerLayout(id, layout, opts = {}) {
       const n = this.olnodes.find((x) => x.id === id && x.kind === 'container')
-      if (!n) return
+      if (!n || !this.olnodeCanWrite(n)) return false
       const outlineBefore = { ...n }
       const next = layout === 'compact' ? 'compact' : 'free'
       if (next === 'free') {
@@ -1522,7 +1598,9 @@ export const useWorkStore = defineStore('work', {
         delete n.manualW
         delete n.manualH
       }
+      if (JSON.stringify(n) === JSON.stringify(outlineBefore)) return false
       autosave.mark('olnodes', n, { outlineBefore })
+      return true
     },
 
     /** 容器显示形态：'box'（常规容器）| 'lane-h'（横向泳道）| 'lane-v'（纵向分栏）；不强制改写自由/紧凑视图。 */
@@ -1712,6 +1790,35 @@ export const useWorkStore = defineStore('work', {
       autosave.mark('lorelinks', l)
     },
 
+    // 琉璃图谱编辑的是打开弹窗时的版本。先完成在途保存，再核对窗口、端点和磁盘版本。
+    async changeGraphRelation(before, after, isActive) {
+      const owner = this.work, ui = useUiStore()
+      const row = before || after
+      const allowed = () => {
+        if (!row || !owner?.id || owner !== this.work || owner.id !== row.workId || owner.deletedAt ||
+            !isActive() || ui.readMode || ui.autosave.restoring || this.aiApplying || autosave.composing) return false
+        const available = (kind,id) => {
+          const table = kind === 'mubu' ? this.mubu : this.characters
+          return table.some(r => r.id === id && r.workId === owner.id && !r.deletedAt) &&
+            !isPopped(this, kind === 'mubu' ? 'lore' : 'characters', id)
+        }
+        return available(row.fromKind,row.fromId) && available(row.toKind,row.toId)
+      }
+      if (!allowed()) throw Error('条目已变化或正在其他窗口编辑')
+      const saved = await autosave.flushStrict()
+      const unchanged = () => allowed() && autosave.isCurrent(saved) &&
+        stableStringify(this.lorelinks.find(r => r.id === row.id) ?? null) === stableStringify(before)
+      if (!unchanged()) throw Error('关系已变化，请重新打开核对')
+      await repo.loreGraphRepo.change(owner.id,before,after,unchanged)
+      if (this.work === owner && !autosave.hasPending('lorelinks',row.id)) {
+        const index = this.lorelinks.findIndex(r => r.id === row.id)
+        if (index < 0 && after) this.lorelinks.push({ ...after })
+        else if (index >= 0 && after) this.lorelinks.splice(index,1,{ ...after })
+        else if (index >= 0) this.lorelinks.splice(index,1)
+      }
+      notifySource('lorelinks',row)
+    },
+
     async removeLoreLink(id) {
       await db.lorelinks.delete(id)
       this.lorelinks = this.lorelinks.filter((x) => x.id !== id)
@@ -1752,12 +1859,12 @@ export const useWorkStore = defineStore('work', {
       }
     },
     async saveOlTypes() {
-      if (!this.work) return
+      if (!this.olnodeCanWrite()) return
       await db.appconfig.put({ key: 'olTypes:' + this.work.id, value: JSON.parse(JSON.stringify(this.olTypes)) })
     },
     olTypeAdd(name) {
       const nameTrim = String(name || '').trim()
-      if (!nameTrim || this.olTypes.some((t) => t.name === nameTrim)) return null
+      if (!nameTrim || this.olTypes.some((t) => t.name === nameTrim) || !this.olnodeCanWrite()) return null
       const palette = ['#c0392b', '#2980b9', '#27ae60', '#8e44ad', '#d35400', '#16a085', '#b8860b']
       const t = { name: nameTrim, color: palette[this.olTypes.length % palette.length] }
       this.olTypes.push(t)
@@ -1765,6 +1872,7 @@ export const useWorkStore = defineStore('work', {
       return t
     },
     olTypeRemove(name) {
+      if (!this.olnodeCanWrite() || !this.olTypes.some(t => t.name === name)) return
       this.olTypes = this.olTypes.filter((t) => t.name !== name)
       this.saveOlTypes()
     },
@@ -1784,7 +1892,7 @@ export const useWorkStore = defineStore('work', {
       }
     },
     async saveOlTagColors() {
-      if (!this.work) return
+      if (!this.olnodeCanWrite()) return
       await db.appconfig.put({ key: 'olTagColors:' + this.work.id, value: JSON.parse(JSON.stringify(this.olTagColors || {})) })
     },
     olTagColorOf(name) {
@@ -1794,11 +1902,12 @@ export const useWorkStore = defineStore('work', {
     },
     olTagSetColor(name, color) {
       const key = String(name || '').trim().slice(0, 16)
-      if (!key) return
+      if (!key || !this.olnodeCanWrite()) return
       const hex = String(color || '').trim()
       const next = { ...(this.olTagColors || {}) }
       if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex)) next[key] = hex
       else delete next[key]
+      if (next[key] === this.olTagColors?.[key]) return
       this.olTagColors = next
       this.saveOlTagColors()
     },
@@ -1818,15 +1927,15 @@ export const useWorkStore = defineStore('work', {
     },
     olnodeSetTags(id, tags) {
       const n = this.olnodes.find((x) => x.id === id)
-      if (!n) return
+      if (!n || !this.olnodeCanWrite(n)) return false
       const next = [...new Set(
         (Array.isArray(tags) ? tags : [])
           .map((t) => String(t || '').trim().slice(0, 16))
           .filter(Boolean)
       )]
-      if (JSON.stringify(n.tags || []) === JSON.stringify(next)) return
+      if (JSON.stringify(n.tags || []) === JSON.stringify(next)) return false
       this.olnodePushUndo()
-      this.olnodeWrite(n, { tags: next })
+      return this.olnodeWrite(n, { tags: next })
     },
 
     /**
@@ -1835,9 +1944,9 @@ export const useWorkStore = defineStore('work', {
      */
     ensureChapterAnchor(chapterId) {
       const exist = this.olnodeByRef(chapterId)
-      if (exist) return exist
+      if (exist) return this.olnodeCanWrite(exist) ? exist : null
       const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt)
-      if (!ch || !this.work) return null
+      if (!ch || !this.work || (ch.workId && ch.workId !== this.work.id)) return null
       return this.olnodeAdd(null, { kind: 'anchor', refId: chapterId, title: ch.title, text: '' })
     },
 
@@ -1901,8 +2010,9 @@ export const useWorkStore = defineStore('work', {
     /** 人物节点「发送为大纲画布引用卡」（跨模块人物动线） */
     sendCharToOutline(charId) {
       const c = this.characters.find((x) => x.id === charId && !x.deletedAt)
-      if (!c) return null
+      if (!c || (c.workId && c.workId !== this.work?.id)) return null
       const row = this.olnodeAdd(null, { kind: 'cite', refId: 'character:' + c.id, title: c.name || '未命名', text: '' })
+      if (!row) return null
       this.tab = 'outline'
       this.outlineView = 'canvas'
       this.selOlnodeId = row.id
@@ -1914,10 +2024,10 @@ export const useWorkStore = defineStore('work', {
      *  beforeId 用于插到指定兄弟之前——容器内迷你卡拖动排序需要插到第一位）。 */
     olnodeMoveTo(id, targetParentId, afterId = null, beforeId = null, { recordUndo = true } = {}) {
       const n = this.olnodes.find((x) => x.id === id)
-      if (!n || id === targetParentId) return false
+      if (!n || id === targetParentId || !this.olnodeCanWrite(n) ||
+          (targetParentId != null && !this.olnodeCanWrite(targetParentId))) return false
       // 不能挂到自己的后代下
       if (this.olnodeDescendants(id).some((d) => d.id === targetParentId)) return false
-      if (recordUndo) this.olnodePushUndo(true)
       const oldParent = n.parentId || null
       const patch = { parentId: targetParentId || null }
       const sibs = this.olnodeChildren(targetParentId || null).filter((s) => s.id !== id)
@@ -1931,11 +2041,35 @@ export const useWorkStore = defineStore('work', {
       } else {
         patch.sortOrder = sibs.reduce((m, s) => Math.max(m, s.sortOrder || 0), -1000) + 1000
       }
-      this.olnodeWrite(n, patch)
+      // 两侧都可能重排序。压栈前核实相关节点，避免锁冲突只完成换层的一半。
+      if (sibs.some(row => !this.olnodeCanWrite(row)) ||
+          (oldParent !== patch.parentId && this.olnodeChildren(oldParent).some(row => !this.olnodeCanWrite(row)))) return false
+      if (n.parentId === patch.parentId && n.sortOrder === patch.sortOrder) return true
+      if (recordUndo) this.olnodePushUndo(true)
+      if (!this.olnodeWrite(n, patch)) return false
       if (oldParent !== (targetParentId || null)) this.olnodeNormalize(oldParent)
       this.olnodeNormalize(targetParentId || null)
       this.olnodeReconcileBoard()
       return true
+    },
+
+    // 单项只移到父容器所在层，原版跨框拖放才指定落点。
+    olnodeMoveUpOne(id) {
+      return this.olnodeMoveLevel(id)
+    },
+
+    // 原层和目标层都须可写。节点与分栏归属一起保存、撤销。
+    olnodeMoveLevel(id, drop = null) {
+      const n = this.olnodes.find(row => row.id === id)
+      if (!this.work || !n || (n.parentId && isPopped(this, 'outline', n.parentId))) return false
+      const options = { workId: this.work.id, board: this.olBoard, now: now() }
+      const change = drop
+        ? planFrameDrop(this.olnodes, id, drop.parentId, drop.point, options)
+        : planMoveUpOne(this.olnodes, id, options)
+      if (!change) return false
+      const target = change.nodePatch[0].parentId
+      if (target && isPopped(this, 'outline', target)) return false
+      return this.olnodeApplyBoard(change.board, change.nodePatch)
     },
 
     /** 多选封装：同层至少两个节点 → 新建容器并迁移，整段只压一次 undo。 */
@@ -1947,9 +2081,9 @@ export const useWorkStore = defineStore('work', {
       const parentId = rows[0].parentId || null
       if (rows.some((n) => (n.parentId || null) !== parentId)) return null
       const title = String(fields.title || '').trim()
-      if (!title) return null
-      this.olnodePushUndo(true)
+      if (!title || !this.olnodeCanWrite(parentId)) return null
       const siblings = this.olnodeChildren(parentId)
+      if (siblings.some(n => !this.olnodeCanWrite(n)) || rows.some(n => n.kind === 'arrow')) return null
       const order = new Map(siblings.map((n, i) => [n.id, i]))
       const picked = new Set(unique)
       rows.sort((a, b) => (order.get(a.id) || 0) - (order.get(b.id) || 0))
@@ -1981,6 +2115,8 @@ export const useWorkStore = defineStore('work', {
         createdAt: now(),
         updatedAt: now()
       }
+      if (this.olnodes.some(n => n.id === row.id) || isPopped(this, 'outline', row.id)) return null
+      this.olnodePushUndo(true)
       this.olnodes.push(row)
       this.olnodeWrite(row, null)
       rows.forEach((n, i) => {
@@ -2020,10 +2156,25 @@ export const useWorkStore = defineStore('work', {
       autosave.markOutlineBoard({ workId: this.work.id, previous, board, expectedRevision: previous.revision })
     },
 
+    // 布局与历史都可能只改归属，或恢复当前已不存在的节点。检查新旧两侧涉及的实体。
+    olnodeBatchLocked(rows, board) {
+      const locked = id => id && isPopped(this, 'outline', id)
+      const ids = new Set(rows.map(n => n.id))
+      const old = this.olBoard
+      if (old !== board) {
+        for (const id of new Set([...Object.keys(old?.members || {}), ...Object.keys(board?.members || {})])) {
+          if (JSON.stringify(old?.members[id]) !== JSON.stringify(board?.members[id])) ids.add(id)
+        }
+      }
+      if (rows.some(n => locked(n.parentId)) || [...ids].some(locked) ||
+          (ids.size && this.olnodes.some(n => ids.has(n.id) && (n.workId !== this.work.id || locked(n.parentId))))) return true
+      if (old === board) return false
+      const scoped = b => [...(b?.bands || []), ...(b?.areas || [])].filter(item => locked(item.scopeId))
+      return JSON.stringify(scoped(old)) !== JSON.stringify(scoped(board))
+    },
+
     olnodeApplyBoard(board, nodePatch = [], { recordUndo = true, preserveLayout = false } = {}) {
-      if (!this.work || this.work.deletedAt || this.olBoardReadOnly || this.aiApplying ||
-          useUiStore().readMode || useUiStore().autosave?.restoring || isPopped(this, 'outline', '') ||
-          !Array.isArray(nodePatch)) return false
+      if (!this.olnodeCanWrite() || !Array.isArray(nodePatch)) return false
       const previous = this.olBoard
       const workId = this.work.id
       let plan
@@ -2038,7 +2189,7 @@ export const useWorkStore = defineStore('work', {
           plan.board = { ...JSON.parse(JSON.stringify(layout)), revision: plan.board.revision }
         }
       } catch { return false }
-      if (!plan || plan.nodePatch.some(row => isPopped(this, 'outline', row.id))) return false
+      if (!plan || this.olnodeBatchLocked(plan.nodePatch, plan.board)) return false
       if (recordUndo) this.olnodePushUndo(true, !!plan.board)
       else this.olRedo = []
       this.olUndoAt = 0
@@ -2058,26 +2209,52 @@ export const useWorkStore = defineStore('work', {
 
     /* 撤销 / 重做（快照栈）：结构操作前 force 快照，连续文本编辑按 1.2s 合并 */
     olnodePushUndo(force = false, includeBoard = !!this.olBoard) {
-      if (this.aiApplying) return
+      if (!this.olnodeCanWrite()) return false
       const t = Date.now()
       if (!force && this.olUndo.length && t - this.olUndoAt < 1200) {
         this.olUndoAt = t
         return
       }
-      this.olUndo.push(outlineSnapshot(this, includeBoard))
+      const snapshot = outlineSnapshot(this, includeBoard)
+      if (snapshot === this.olUndo.at(-1)) return false
+      this.olUndo.push(snapshot)
       if (this.olUndo.length > 60) this.olUndo.shift()
       this.olRedo = []
       this.olUndoAt = t
+      return true
+    },
+
+    // 先让历史服务在独立栈上计算实际差异。若拆窗锁拦下任意一行，指针、选择和保存队列均不动。
+    olnodeStepHistory(direction) {
+      if (!this.olnodeCanWrite()) return false
+      const draft = {
+        work: this.work, olnodes: this.olnodes, olBoard: this.olBoard, selOlnodeId: this.selOlnodeId,
+        olUndo: [...this.olUndo], olRedo: [...this.olRedo]
+      }
+      let batch
+      const changed = stepOutlineHistory(draft, direction, { restoreOutlineSnapshot: (...args) => { batch = args } })
+      if (!changed) {
+        const stack = direction === 'undo' ? 'olUndo' : 'olRedo'
+        if (!draft[stack].length) this[stack].length = 0
+        return false
+      }
+      if (this.olnodeBatchLocked([...batch[0], ...batch[1]], draft.olBoard)) return false
+      this.olnodes = draft.olnodes
+      this.olBoard = draft.olBoard
+      this.selOlnodeId = draft.selOlnodeId
+      this.olUndo = draft.olUndo
+      this.olRedo = draft.olRedo
+      this.olUndoAt = draft.olUndoAt
+      autosave.restoreOutlineSnapshot(...batch)
+      return true
     },
 
     olnodeUndo() {
-      if (useUiStore().readMode || isPopped(this, 'outline', '')) return false
-      return stepOutlineHistory(this, 'undo', autosave)
+      return this.olnodeStepHistory('undo')
     },
 
     olnodeRedo() {
-      if (useUiStore().readMode || isPopped(this, 'outline', '')) return false
-      return stepOutlineHistory(this, 'redo', autosave)
+      return this.olnodeStepHistory('redo')
     },
 
     /* ---------- 统一关系层（8.8.2-G3）：边存储于源节点 rels 数组 [{ id, toId, label, kind, arrows, style }] ----------
@@ -2092,14 +2269,29 @@ export const useWorkStore = defineStore('work', {
     },
     /** One validated command = one undo snapshot and one autosave commit. */
     olnodeRelGesture(command) {
+      // 提案在同一同步批次内为刚创建的事件连线，不开放已有关系的编辑。
+      const denied = { ok: false, error: '大纲只读或节点已变化' }
+      const aiPlan = this.aiApplying && command.type === 'connect' && this.olUndo.length > 0
+      if (aiPlan) {
+        let snapshot
+        try { snapshot = JSON.parse(this.olUndo.at(-1)) } catch { return denied }
+        const previous = Array.isArray(snapshot) ? snapshot : snapshot?.nodes
+        if (!Array.isArray(previous) || [command.source, command.target].some(p => !p?.nodeId || previous.some(n => n.id === p.nodeId) ||
+            !autosave.hasPending('olnodes', p.nodeId))) return denied
+      }
+      if (!this.olnodeCanWrite(null, { aiPlan })) return denied
+      for (const p of [command.source, command.target, command.endpoint]) {
+        if (p && !this.olnodeCanWrite(p.nodeId || p.ownerId, { aiPlan })) return denied
+      }
       const result = relationTransaction(this.olnodes, command, { uid, now: () => Date.now() })
       if (!result.ok) return result
-      const changes = result.nodes.filter(n => JSON.stringify(n.rels || []) !== JSON.stringify(this.olnodes.find(x => x.id === n.id)?.rels || []))
+      const changes = result.nodes.filter((n, i) => JSON.stringify(n.rels || []) !== JSON.stringify(this.olnodes[i].rels || []))
+      if (changes.some(n => !this.olnodeCanWrite(n.id, { aiPlan }))) return denied
       if (!changes.length) return result
       this.olnodePushUndo(true)
       for (const draft of changes) {
         const n = this.olnodes.find(n => n.id === draft.id)
-        this.olnodeWrite(n, { rels: draft.rels })
+        this.olnodeWrite(n, { rels: draft.rels }, { aiPlan })
       }
       return result
     },
@@ -2110,7 +2302,8 @@ export const useWorkStore = defineStore('work', {
     /** 通用 rel 补丁（v1.0.16 塑形用）：目标可以是节点 rels 中的连线，也可以是宿主 rel._out 中的引出连线 */
     olnodeRelPatchAny(ownerId, relId, patch) {
       const e = flattenRelations(this.olnodes).find(e => e.owner.id === ownerId && e.rel.id === relId)
-      if (!e) return
+      if (!e || !this.olnodeCanWrite(e.owner)) return null
+      if (JSON.stringify(e.rel) === JSON.stringify({ ...e.rel, ...patch })) return e.rel
       this.olnodeWrite(e.owner, () => Object.assign(e.rel, patch))
       return e.rel
     },
@@ -2123,7 +2316,7 @@ export const useWorkStore = defineStore('work', {
      * bornAt 用于创建后短暂高亮（方便确认位置），随后转为常驻分叉点态 */
     olnodeJunctionAdd(ownerId, relId, t, opts = {}) {
       const n = this.olnodes.find((x) => x.id === ownerId)
-      if (!n || !Array.isArray(n.rels)) return null
+      if (!n || !Array.isArray(n.rels) || !this.olnodeCanWrite(n)) return null
       const rel = flattenRelations([n]).find(e => e.rel.id === relId)?.rel
       if (!rel) return null
       this.olnodePushUndo(true)
@@ -2148,7 +2341,7 @@ export const useWorkStore = defineStore('work', {
     },
     /* ---------- 书签（章节快捷收藏） ---------- */
     isChapterBookmarked(id) {
-      return this.bookmarks.some((b) => !b.deletedAt && b.targetId === id)
+      return this.bookmarkTargets.has(id)
     },
 
     toggleChapterBookmark(id) {
@@ -2263,9 +2456,13 @@ export const useWorkStore = defineStore('work', {
       return searchWork(this, q, scopes)
     },
 
+    searchPage(q, scopes, limit) {
+      return searchWorkPage(this, q, scopes, limit)
+    },
+
     navTo(type, id) {
       if (type && typeof type === 'object') return openReference(this, useUiStore(), type, {
-        nextTick, watch, autosave, isCurrent: id?.isCurrent,
+        nextTick, watch, autosave, isCurrent: id?.isCurrent, reader: id?.reader === true,
         panel: new URLSearchParams(location.search).get('panel')?.split(':')[0],
         locked: (panel, entity) => isPopped(this, panel, entity),
         notify: message => window.$msg?.warning(message)

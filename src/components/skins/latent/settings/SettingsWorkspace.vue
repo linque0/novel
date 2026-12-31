@@ -210,6 +210,8 @@ function currentAppearance() {
 function resetAppearance() {
   history.checkpoint(currentAppearance())
   const defaults = resetAppearancePrefs()
+  // 单本作品的图谱偏好独立于全局外观。
+  defaults.loreGraphStyle.byWork = { ...ui.loreGraphStyle.byWork }
   for (const key of APPEARANCE_KEYS) ui.applyPref(key, defaults[key])
   resetOpen.value = false
   showToast('外观已恢复默认。', {
@@ -223,6 +225,11 @@ function resetAppearance() {
         || ui.flowBackground.colors.some((color, i) => color !== defaults.flowBackground.colors[i])
       for (const key of APPEARANCE_KEYS) {
         if (key === 'flowBackground' && paletteChanged) continue
+        if (key === 'loreGraphStyle') {
+          if (ui.loreGraphStyle.defaultStyle === defaults.loreGraphStyle.defaultStyle)
+            ui.applyPref(key, { ...ui.loreGraphStyle, defaultStyle:previous[key]?.defaultStyle })
+          continue
+        }
         if (previous[key] !== undefined) ui.applyPref(key, previous[key])
       }
       showToast(paletteChanged ? '已撤销其余外观改动，保留新配色。' : '已撤销上一步操作。')
@@ -511,7 +518,7 @@ watch(query, () => scheduleSaveUi())
       <!-- 弹窗挂在 main.pane 内（不是 .settings-shell 的直接子元素）：既让 .settings-shell dialog 选择器命中，
            原生 dialog 在 top-layer，不占用内容区高度。 -->
       <SettingsDialog v-model:open="resetOpen" title="恢复默认外观">
-        <p>恢复为思源宋体、跟随中文的西文字体和 17 px 字号，关闭默认隐藏顶栏、恢复界面切换动画，并重置流动背景配色与速度。</p>
+        <p>恢复为思源宋体、跟随中文的西文字体和 17 px 字号，关闭默认隐藏顶栏，恢复界面切换动画、流动背景配色与速度。关系图默认使用星轨，保留单本作品的选择和布局。</p>
         <p class="dialog-note">正文内容与作品数据会保留。</p>
         <template #footer>
           <button type="button" class="btn" data-act="dialog-close" @click="resetOpen = false">取消</button>

@@ -16,8 +16,12 @@
   pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .oc-reading .or-mini-appearing { animation: or-mini-line-in 210ms ease both; }
+  .oc-reading .or-mini-appearing { animation: or-mini-line-in 210ms ease 48ms both; }
   @keyframes or-mini-line-in { from { opacity: 0; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  #app .oc-reading .oc-node[data-mini-box] { transition: none; }
+  #app .oc-reading .or-mini-view.oc-mini-leaving { visibility: hidden; }
 }
 #app .oc-reading .or-mini-view {
   pointer-events: none;
@@ -27,7 +31,35 @@
   transform-origin: 0 0;
   box-sizing: border-box;
   container-type: size;
+  overflow: visible;
+  border-width: 1px;
 }
+#app .oc-reading .or-mini-view .oc-mini:has(.oc-mini-fitted) { padding: 0; }
+#app .oc-reading .or-mini-view .oc-mini > .oc-mini-content:not(.oc-mini-fitted) { overflow: hidden; }
+#app .oc-reading .or-mini-view .oc-mini .oc-mini-body {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: 3;
+}
+#app .oc-reading .or-mini-view .oc-mini .or-mini-text {
+  white-space: pre-wrap;
+  -webkit-line-clamp: 5;
+}
+#app .oc-reading .or-mini-view .oc-mini.editing :is(.oc-mini-top, .oc-mini-actions) { display: none; }
+/* 以边框外沿为原点。扩大拖动热区，保持圆点在连线端点。 */
+#app .oc-reading .or-mini-view .oc-mini > .oc-apt {
+  right: auto;
+  bottom: auto;
+  transform: translate(calc(-50% - 1px), calc(-50% - 1px));
+  width: var(--mini-port-size);
+  height: var(--mini-port-size);
+  background: #b4e3d9;
+  border: 2px solid #466b68;
+  box-sizing: border-box;
+}
+#app .oc-reading .or-mini-view .oc-mini.editing > .oc-apt { display: none; }
+#app .oc-reading .or-mini-view .oc-mini > .oc-apt:hover { background: white; }
 #app .oc-reading .or-mini-view:not(.oc-mini-leaving) .oc-mini {
   pointer-events: auto;
 }
@@ -37,6 +69,21 @@
   min-height: 0;
   overflow: visible;
   padding: 0;
+}
+#app .oc-reading .oc-node[data-mini-box].resizing { transition-property: box-shadow; }
+#app .oc-reading .or-mini-chain {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 14px;
+  color: #bce4d8;
+  font: 11px/18px 'Microsoft YaHei UI', sans-serif;
+}
+#app .oc-reading .or-mini-chain b {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
 }
 #app .oc-reading .or-mini-surface {
   position: absolute;
@@ -55,8 +102,16 @@
   background: #16101ebb;
 }
 #app .oc-reading .or-mini-surface:active { cursor: grabbing; }
+#app .oc-reading .or-mini-surface button {
+  color: #bce4d8;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 #app .oc-reading .or-mini-controls {
   position: absolute;
+  z-index: 2;
   top: 9px;
   right: 70px;
   display: flex;
@@ -64,27 +119,40 @@
   gap: 2px;
 }
 #app .oc-reading .or-mini-controls button {
-  padding: 3px 5px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  width: 24px;
+  height: 24px;
   color: #bce4d8;
-  font: 12px/18px 'Microsoft YaHei UI', sans-serif;
+  font: 16px/1 'Microsoft YaHei UI', sans-serif;
   cursor: pointer;
   border-radius: 6px;
 }
-#app .oc-reading .or-mini-controls button:hover { background: #fffaee1c; }
-#app .oc-reading [data-mini-box=open] :is(.oc-cmeta,.oc-csummary) { display: none; }
-#app .oc-reading [data-mini-box=open] .oc-inline-toggle { top: 10px; }
-#app .oc-reading [data-mini-box=open] .oc-chead {
-  height: 42px;
-  padding: 0 150px 0 12px;
+#app .oc-reading .or-mini-controls .or-mini-fit {
+  width: 44px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-@container outline-frame (width < 330px) {
+#app .oc-reading .or-mini-controls button:is(:hover,:focus-visible) { background: #fffaee1c; }
+#app .oc-reading .oc-container[data-mini-box=open] :is(.oc-cmeta,.oc-csummary) { display: none; }
+#app .oc-reading .oc-container[data-mini-box=open] .oc-inline-toggle { top: 10px; }
+#app .oc-reading .oc-container[data-mini-box=open] .oc-chead {
+  height: 42px;
+  padding: 0 198px 0 12px;
+}
+@container outline-frame (width < 396px) {
   #app .oc-reading [data-mini-box=open] .or-count { display: none; }
-  #app .oc-reading [data-mini-box=open] .oc-chead { padding: 0 104px 0 9px; }
-  #app .oc-reading [data-mini-box=open] .oc-ctitle { font-size: 14px; }
-  #app .oc-reading .or-mini-controls { right: 32px; }
 }
 @container outline-frame (width < 330px) or (height < 90px) {
-  #app .oc-reading [data-mini-box=open] .oc-inline-toggle {
+  #app .oc-reading .oc-container[data-mini-box=open] .oc-chead { padding: 0 138px 0 9px; }
+  #app .oc-reading .oc-container[data-mini-box=open] .oc-ctitle { font-size: 14px; }
+  #app .oc-reading .or-mini-controls { right: 32px; gap: 1px; }
+  #app .oc-reading .or-mini-controls button { width: 20px; }
+  #app .oc-reading .or-mini-controls .or-mini-fit { width: 38px; }
+  #app .oc-reading .oc-container[data-mini-box=open] .oc-inline-toggle {
     font-size: 0;
     padding: 0;
     right: 6px;
@@ -95,27 +163,35 @@
   #app .oc-reading [data-mini-box=open] .oc-inline-toggle::after { content: '−'; font-size: 14px; }
 }
 @container outline-frame (width < 178px) or (height < 90px) {
-  #app .oc-reading [data-mini-box=open] .oc-chead { height: 24px; min-height: 0; padding: 0 90px 0 5px; }
+  #app .oc-reading .oc-container[data-mini-box=open] .oc-chead { height: 24px; min-height: 0; padding: 0 96px 0 4px; }
   #app .oc-reading [data-mini-box=open] .or-count { display: none; }
-  #app .oc-reading [data-mini-box=open] .oc-inline-toggle { top: 2px; right: 3px; }
-  #app .oc-reading .or-mini-controls { top: 1px; right: 24px; }
-  #app .oc-reading .or-mini-controls button { font-size: 10px; padding: 2px 3px; }
+  #app .oc-reading .oc-container[data-mini-box=open] .oc-inline-toggle { top: 2px; right: 1px; }
+  #app .oc-reading .or-mini-controls { top: 2px; right: 22px; gap: 0; }
+  #app .oc-reading .or-mini-controls button { width: 14px; height: 20px; font-size: 12px; }
+  #app .oc-reading .or-mini-controls .or-mini-fit { width: 30px; font-size: 10px; }
+}
+@container outline-frame (width < 178px) {
+  #app .oc-reading .or-mini-hint { display: none; }
 }
 @container outline-frame (width < 212px) or (height < 126px) {
-  #app .oc-reading [data-mini-box=closed] :is(.oc-cmeta,.or-count,.inspect) { display: none; }
-  #app .oc-reading [data-mini-box=closed] .oc-chead { padding: 0 68px 0 8px; }
-  #app .oc-reading [data-mini-box=closed] .oc-ctitle { font-size: 14px; }
-  #app .oc-reading [data-mini-box=closed] .oc-csummary { padding: 0 8px; }
-  #app .oc-reading [data-mini-box=closed] .oc-cfoot { height: 24px; padding: 0 3px; }
+  #app .oc-reading .oc-container[data-mini-box=closed] :is(.oc-cmeta,.or-count,.inspect) { display: none; }
+  #app .oc-reading .oc-container[data-mini-box=closed] .oc-chead { padding: 0 68px 0 8px; }
+  #app .oc-reading .oc-container[data-mini-box=closed] .oc-ctitle { font-size: 14px; }
+  #app .oc-reading .oc-container[data-mini-box=closed] .oc-csummary { padding: 0 8px; }
+  #app .oc-reading .oc-container[data-mini-box=closed] .oc-cfoot { height: 24px; padding: 0 3px; }
 }
 @container outline-frame (height < 92px) {
-  #app .oc-reading [data-mini-box=closed] .oc-csummary { display: none; }
+  #app .oc-reading .oc-container[data-mini-box=closed] .oc-csummary { display: none; }
 }
 @container outline-frame (width < 153px) {
-  #app .oc-reading [data-mini-box=closed] .oc-chead { padding-right: 29px; }
-  #app .oc-reading [data-mini-box=closed] .oc-inline-toggle { font-size: 0; right: 4px; padding: 0 3px; }
+  #app .oc-reading .oc-container[data-mini-box=closed] .oc-chead { padding-right: 29px; }
+  #app .oc-reading .oc-container[data-mini-box=closed] .oc-inline-toggle { font-size: 0; right: 4px; padding: 0 3px; }
   #app .oc-reading [data-mini-box=closed] .oc-inline-toggle::after { content: '+'; font-size: 14px; }
 }
 @container (height < 100px) {
   #app .oc-reading .or-mini-view .oc-mini-container :is(.oc-mini-body,.oc-mini-top) { display: none; }
+}
+@container (height < 50px) {
+  #app .oc-reading .or-mini-view .oc-mini .oc-mini-actions { display: none; }
+  #app .oc-reading .or-mini-view .oc-mini .oc-mini-top { display: none; }
 }

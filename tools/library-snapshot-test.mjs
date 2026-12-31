@@ -85,3 +85,69 @@ test('损坏的记录不会被视为空库或作为新建对象覆盖',async()=>
   await assert.rejects(write('two',0,'不应提交'))
   assert.equal(files.get(file),'{')
 })
+
+test('实体分批读取有上限，异步完成次序不改变快照、删除标记和版本顺序', async () => {
+  const {library,fs,files} = await fixture()
+  await library.init()
+  const ids = Array.from({length:35}, (_, i) => 'chapter:' + i)
+  for (const [i,id] of ids.entries()) {
+    files.set(library.entityPath('chapters',id), JSON.stringify({
+      table:'chapters',id,revision:i+1,deleted:i%4===0,row:i%4===0?null:{id,content:'第'+i+'章'}
+    }))
+  }
+  const original = fs.readFile
+  let active = 0, peak = 0, calls = 0
+  fs.readFile = async name => {
+    if (path.basename(path.dirname(name)) !== 'chapters') return original(name)
+    const pause = calls++ % 4 === 0
+    peak = Math.max(peak,++active)
+    try {
+      if (pause) await new Promise(resolve=>setImmediate(resolve))
+      assert.ok(files.has(path.join(library.dir,'.lock')))
+      return await original(name)
+    } finally { active-- }
+  }
+  const snap = await library.snapshot()
+  const live = ids.filter((_,i) => i%4 !== 0)
+  assert.deepEqual(Array.from(snap.data.chapters, row=>row.id),live)
+  assert.deepEqual(Object.keys(snap.revisions),live.map(id=>'chapters:'+id))
+  assert.deepEqual(Object.keys(snap.deletions),ids.filter((_,i)=>i%4===0).map(id=>'chapters:'+id))
+  for (const [i,id] of ids.entries()) {
+    assert.equal((i%4===0?snap.deletions:snap.revisions)['chapters:'+id],i+1)
+  }
+  assert.equal(active,0)
+  assert.equal(calls,ids.length)
+  assert.ok(peak > 1 && peak <= 8)
+})
+
+test('同批读取遇错先收完在途请求再解锁，只报告目录顺序中的首个错误', async () => {
+  const {library,fs,files} = await fixture()
+  await library.init()
+  const ids = Array.from({length:20}, (_,i)=>String(i))
+  const paths = ids.map(id=>library.entityPath('chapters',id))
+  for (const [i,name] of paths.entries()) files.set(name,JSON.stringify({table:'chapters',id:ids[i],revision:1,row:{id:ids[i]}}))
+  const original = fs.readFile
+  const lock = path.join(library.dir,'.lock')
+  let active = 0, calls = 0, late = false
+  fs.readFile = async name => {
+    if (!paths.includes(name)) return original(name)
+    active++
+    calls++
+    try {
+      if (name===paths[1]) throw Object.assign(Error('无权读取'),{code:'EACCES'})
+      await new Promise(resolve=>setImmediate(resolve))
+      if (name===paths[0]) return JSON.stringify({id:'0',table:'chapters',revision:0})
+      return await original(name)
+    } finally {
+      if (!files.has(lock)) late = true
+      active--
+    }
+  }
+  await assert.rejects(library.snapshot(),{code:'INVALID_ENTITY'})
+  assert.equal(active,0)
+  assert.equal(late,false)
+  assert.ok(calls > 1 && calls <= 8)
+  assert.equal(files.has(lock),false)
+  fs.readFile=original
+  assert.equal((await library.snapshot()).data.chapters.length,ids.length)
+})

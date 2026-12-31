@@ -8,7 +8,7 @@ import {
   useBoardRows,
   useOutlineBoard
 } from '../src/components/skins/latent/outline/useOutlineBoard.js'
-import { addBand, previewBandTransform } from '../src/components/skins/latent/outline/outline-bands.js'
+import { addBand, previewBandTransform, releaseBand } from '../src/components/skins/latent/outline/outline-bands.js'
 import { buildLayerLayout, projectRelations } from '../src/components/skins/latent/outline/outline-scope.js'
 import { flattenRelations } from '../src/components/skins/latent/outline/canvas-relations.js'
 
@@ -192,6 +192,135 @@ test('横纵栏预览不改原稿，交点与区域只投影真实伏笔，定�
   )
   assert.equal(work.nodes[0].canvasX, 174)
   assert.equal(work.nodes[2].canvasX, 670)
+})
+
+test('按可见窄栏画框打包和适应，单折叠线只连真实事件，展开还原', (t) => {
+  const { work, c, drag, story, data, live } = scene(t)
+  drag('row', 0, 60, 630, 460).end({}, true)
+  c.foldBand('row')
+  const g = drag('container', -10, 50, 640, 116)
+  assert.deepEqual(c.pick.value.bandIds, ['row'])
+  assert.deepEqual(c.pick.value.nodeIds, ['n0', 'n1'])
+  g.end({}, true)
+  assert.equal(Math.max(...data.bounds.value.map((b) => b.y + b.h)), 116)
+  assert.equal(data.areas.value.areas[0].counts.nodes, 2)
+  const s = data.scene.value
+  const { groups } = projectRelations(flattenRelations(live.value), s.nodes, null, s)
+  assert.deepEqual(groups.map((g) => [g.from, g.to, g.relations[0].rel.id]), [
+    [s.hidden.get('n0'), s.hidden.get('n1'), 'r0'],
+    [s.hidden.get('n1'), 'n2', 'r1']
+  ])
+  c.foldBand('row')
+  assert.equal(data.scene.value.hidden.size, 0)
+  assert.equal(data.areas.value.areas[0].box.h, 400)
+  assert.deepEqual(work.nodes, story)
+})
+
+test('多选框中栏后点选、取消散卡，Ctrl+G 跟随当前选择，按原归属打包', (t) => {
+  const { work, c, drag, story, picked, viewMulti, calls } = scene(t)
+  drag('row', 0, 60, 630, 260).end({}, true)
+  viewMulti.value = true
+  c.multi({ x: 0, y: 60, w: 630, h: 200 })
+  picked.add('n2')
+  assert.deepEqual(c.pick.value.nodeIds, ['n0', 'n1', 'n2'])
+  picked.delete('n2')
+  assert.deepEqual(c.pick.value.nodeIds, ['n0', 'n1'])
+  picked.add('n2')
+  c.groupSelected()
+  const { areas, bands, members } = work.olBoard
+  assert.equal(areas.length, 1)
+  assert.equal(bands[0].areaId, areas[0].id)
+  assert.equal(members.n2.areaId, areas[0].id)
+  assert.equal(members.n0.rowId, 'row')
+  assert.equal(members.n2.rowId, null)
+  assert.deepEqual(work.nodes, story)
+  assert.deepEqual(calls, ['write', 'write'])
+  assert.equal(c.pick.value, null)
+})
+
+test('栏头开启多选，追加框选不丢已选栏；取消栏头只移除随栏成员', (t) => {
+  const { c, work, drag, picked, viewMulti, calls } = scene(t)
+  drag('row', 0, 60, 630, 260).end({}, true)
+  drag('col', 120, 0, 361, 300).end({}, true)
+  c.toggleBand('row')
+  assert.equal(viewMulti.value, true)
+  picked.add('n2')
+  const previous = c.multiPick.value
+  c.multi({ x: 120, y: 0, w: 241, h: 300 }, previous)
+  assert.deepEqual(c.pick.value.bandIds, ['row', 'col'])
+  assert.deepEqual(c.pick.value.nodeIds, ['n0', 'n1', 'n2'])
+  c.toggleBand('row')
+  assert.deepEqual(c.pick.value.nodeIds, ['n0', 'n2'])
+  c.toggleBand('col')
+  assert.equal(c.pick.value, null)
+  assert.deepEqual([...picked], ['n2'])
+  c.toggleBand('col')
+  c.groupSelected()
+  assert.equal(work.olBoard.members.n1.areaId, null)
+  assert.equal(work.olBoard.members.n0.rowId, 'row')
+  assert.equal(work.olBoard.members.n0.colId, 'col')
+  assert.equal(work.olBoard.members.n2.areaId, work.olBoard.areas[0].id)
+  assert.deepEqual(calls, ['write', 'write', 'write'])
+})
+
+test('先点散卡再点折叠栏头，打包保留双轴归属，闭合区域不残留另一轴的标记', (t) => {
+  const { c, work, drag, data, story } = scene(t)
+  drag('row', 0, 60, 630, 260).end({}, true)
+  drag('col', 120, 0, 361, 300).end({}, true)
+  c.foldBand('col')
+  work.selOlnodeId = 'n2'
+  c.toggleBand('col')
+  assert.deepEqual(new Set(c.pick.value.nodeIds), new Set(['n0', 'n2']))
+  c.groupSelected()
+  const area = work.olBoard.areas[0].id
+  assert.equal(work.olBoard.members.n0.areaId, area)
+  assert.equal(work.olBoard.members.n2.areaId, area)
+  assert.equal(work.olBoard.members.n1.areaId, null)
+  c.foldArea(area)
+  c.foldBand('row')
+  assert.deepEqual([...data.cells.value.hiddenIds], ['n1'])
+  assert.equal(data.scene.value.proxies.size, 2)
+  assert.deepEqual(work.nodes, story)
+})
+
+test('右键删除已选栏后，仍能点选其他栏头并打包', (t) => {
+  const { c, work, drag } = scene(t)
+  drag('row', 0, 60, 630, 260).end({}, true)
+  drag('col', 120, 0, 361, 300).end({}, true)
+  c.toggleBand('row')
+  c.commit({ board: releaseBand(work.olBoard, 'row') })
+  c.toggleBand('col')
+  assert.deepEqual(c.pick.value?.bandIds, ['col'])
+  c.groupSelected()
+  assert.equal(work.olBoard.areas.length, 1)
+})
+
+test('卡片拖动只高亮当前层可见命中格，移出、Alt、取消或切层即清除', (t) => {
+  const { c, work, drag, data, calls, scopeId } = scene(t)
+  drag('row', 0, 60, 630, 260).end({}, true)
+  drag('col', 120, 0, 361, 300).end({}, true)
+  const n = work.nodes[2], r = data.cards.value[0]
+  c.previewDrop(n, r)
+  assert.deepEqual(c.dropZone.value, { x: 120, y: 60, w: 241, h: 200 })
+  const target = c.membership(n, r)
+  assert.deepEqual([target.members.n2.rowId, target.members.n2.colId], ['row', 'col'])
+  c.previewDrop(n, { ...r, x: 410 })
+  assert.deepEqual(c.dropZone.value, { x: 0, y: 60, w: 630, h: 200 })
+  c.previewDrop(n, data.cards.value[2])
+  assert.equal(c.dropZone.value, null)
+  c.previewDrop(n, r, true)
+  assert.equal(c.dropZone.value, null)
+  assert.equal(c.membership(n, r, true), work.olBoard)
+  c.foldBand('row')
+  c.previewDrop(n, r)
+  assert.deepEqual(c.dropZone.value, { x: 120, y: 0, w: 241, h: 300 })
+  c.previewDrop()
+  assert.equal(c.dropZone.value, null)
+  c.previewDrop(n, r)
+  scopeId.value = 'other'
+  assert.equal(c.dropZone.value, null)
+  assert.equal(work.olBoard.members.n2, undefined)
+  assert.deepEqual(calls, ['write', 'write'])
 })
 
 test('小画布内起笔限定边界，外层取消、换层及保存期间的旧预览均不可提交', async (t) => {

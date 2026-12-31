@@ -10,7 +10,17 @@ import { detailDrafts, useDetailEditor } from './useOutlineEditor'
 const props=defineProps({node:{type:Object,default:null},path:{type:Array,default:()=>[]},stats:{type:Object,default:()=>({total:0,done:0,blocks:0,depth:0})},connections:{type:Array,default:()=>[]},parent:{type:Object,default:null},isMini:Boolean})
 const emit=defineEmits(['close','edit-node','chapter','shape','status','color','enter','toggle-inline','move-out','remove','reveal','inline-edit','text'])
 const work=useWorkStore(),editing=ref(''),draft=ref(''),input=ref(null),showMore=ref(false),armed=ref(false)
-const {editor, blocked, expand, change} = useDetailEditor(props, emit)
+const {editor, blocked: editorBlocked, expand, change: applyChange} = useDetailEditor(props, emit)
+const blocked = computed(() => editorBlocked.value ||
+  (props.parent && !work.olnodeCanWrite(props.node) ? '当前层已在其他窗口打开，暂时只读' : ''))
+function change(event, value) {
+  const node = props.node
+  if (!node || blocked.value) return
+  // 画布收到字段事件就会压栈，先按 Store 的规则比较实际值。
+  if (event === 'chapter') value = value.trim()
+  if (['chapter', 'shape', 'status', 'color'].includes(event) && value === (node[event] || '')) return
+  return applyChange(event, value)
+}
 let original = null
 const conflicts = computed(() => detailDrafts.value.filter(item => item.workId === work.work?.id))
 function discard(item) {
@@ -59,14 +69,16 @@ async function edit(field) {
   await nextTick()
   input.value?.focus()
 }
-function commit() {
+function commit(event) {
+  if (event?.isComposing || event?.keyCode === 229) return
+  if (event?.key === 'Enter') event.preventDefault()
   if (!editing.value || !original) return
   const { node, key, value, scope, title } = original
   const field = editing.value
   editing.value = ''
   original = null
   if (draft.value === (value || '')) return
-  if (editor.reason(node) || node[key] !== value || scope !== work.canvasPrefs.scopeId ||
+  if (editor.reason(node) || (node === props.node && blocked.value) || node[key] !== value || scope !== work.canvasPrefs.scopeId ||
       (field === 'body' && node.html != null)) {
     detailDrafts.value.push({ workId: node.workId, id: node.id, title, field, value: draft.value })
     return
@@ -87,7 +99,7 @@ function armDelete(){if(!armed.value){armed.value=true;timer=setTimeout(()=>arme
     <textarea readonly class="detail-body-input" aria-label="未保存草稿" rows="3" :value="item.value" @focus="$event.target.select()" />
     <button type="button" class="btn plain" @click="discard(item)">放弃此草稿</button>
    </section>
-   <input v-if="editing==='title'" ref="input" v-model="draft" class="detail-title-input" data-edit="title" aria-label="标题" maxlength="45" @blur="commit" @keydown.enter.prevent="commit" @keydown.esc.prevent="editing=''"/>
+   <input v-if="editing==='title'" ref="input" v-model="draft" class="detail-title-input" data-edit="title" aria-label="标题" maxlength="45" @blur="commit" @keydown.enter.stop="commit" @keydown.esc.prevent="editing=''"/>
    <h2 v-else><button type="button" class="detail-title" :disabled="!!blocked || node.kind==='anchor'" aria-label="编辑标题" @click="edit('title')">{{node.title||'未命名'+kind}}</button></h2>
    <div v-if="isTaggable" :inert="!!blocked" class="detail-tags">
     <div v-if="nodeTags.length" class="detail-tags-list">
@@ -107,7 +119,7 @@ function armDelete(){if(!armed.value){armed.value=true;timer=setTimeout(()=>arme
      <button v-for="t in allWorkTags" :key="t.name" type="button" class="detail-tag-reuse-chip" :class="{chosen:(node.tags||[]).includes(t.name)}" :style="tagPillStyle(t)" @click="toggleTag(t.name)"><i :style="{background:t.color}"/>{{t.name}}</button>
     </div>
    </div>
-   <section><h3>{{isContainer?'故事摘要':isEvent?'情节梗概':'内容'}}<span v-if="node.html != null">富文本 · 点击展开</span></h3><textarea v-if="editing==='body'" ref="input" v-model="draft" class="detail-body-input" data-edit="body" aria-label="情节梗概" rows="6" @blur="commit" @keydown.ctrl.enter.prevent="commit" @keydown.esc.prevent="editing=''"/><button v-else type="button" class="detail-prose" aria-label="编辑情节梗概" @click="edit('body')"><p v-for="(line,i) in (node.text||'写下这一幕发生的事…').split('\n').filter(Boolean)" :key="i">{{line}}</p></button></section>
+   <section><h3>{{isContainer?'故事摘要':isEvent?'情节梗概':'内容'}}<span v-if="node.html != null">富文本 · 点击展开</span></h3><textarea v-if="editing==='body'" ref="input" v-model="draft" class="detail-body-input" data-edit="body" aria-label="情节梗概" rows="6" @blur="commit" @keydown.ctrl.enter.stop="commit" @keydown.esc.prevent="editing=''"/><button v-else type="button" class="detail-prose" aria-label="编辑情节梗概" @click="edit('body')"><p v-for="(line,i) in (node.text||'写下这一幕发生的事…').split('\n').filter(Boolean)" :key="i">{{line}}</p></button></section>
    <section v-if="isContainer" class="detail-container"><h3>容器故事 <span>{{stats.total}} 个事件</span></h3><div class="detail-container-actions"><button type="button" @click="emit('toggle-inline')">{{isMini?'收起内容':'就地展开'}}</button><button type="button" @click="emit('enter')">进入容器 ↗</button><button v-if="parent && !blocked" type="button" @click="change('move-out')">移出上一层</button></div><p>已完成 {{stats.done}} / {{stats.total}}<template v-if="stats.blocks"> · {{stats.blocks}} 个子容器</template></p></section>
    <section><h3>关联章节 <span>{{chapters.length}}</span></h3><button v-for="row in chapters" :key="row.chapter.id" type="button" class="relation-row" @click="work.navTo({kind:'chapter',workId:node.workId,id:row.chapter.id})"><Glyph name="anchor" :size="15"/><div>{{chapterTitle(row.chapter).heading}}<span>{{chapterTitle(row.chapter).sub}}</span></div><Glyph name="chevron" :size="13"/></button><p v-if="!chapters.length" class="detail-empty-note">暂无关联章节</p></section>
    <section><h3>故事关系 <span>{{relations.length}}</span></h3><button v-for="c in relations" :key="c.id+c.direction+c.otherId" type="button" class="relation-text" @click="emit('reveal',c.otherId)"><b>{{c.kind==='伏笔'?'铺垫':c.direction==='in'?'来自':'去向'}}</b><span>{{c.otherTitle}}</span><em>{{c.label||c.kind}}</em></button><p v-if="!relations.length" class="detail-empty-note">暂无故事关系</p></section>
@@ -116,6 +128,7 @@ function armDelete(){if(!armed.value){armed.value=true;timer=setTimeout(()=>arme
   <footer class="detail-bottom"><button type="button" class="btn light" @click="commit();expand()"><Glyph name="text" :size="16"/>{{ blocked ? '查看长文' : '编辑长文' }}</button><NPopover v-if="!blocked" v-model:show="showMore" trigger="click" :show-arrow="false" placement="top-end"><template #trigger><button type="button" class="btn plain" aria-label="更多节点操作">更多</button></template><div class="draft-node-more">
    <label v-if="isEvent">事件形状<select :value="node.shape||'process'" @change="change('shape',$event.target.value)"><option v-for="(s,key) in EVENT_SHAPES" :key="key" :value="key">{{s.label}}</option></select></label>
    <template v-if="isContainer"><label>章节标签<input :value="node.chapter||''" @input="change('chapter',$event.target.value)"/></label><div class="draft-color-row"><button v-for="[color,name] in CONTAINER_COLORS" :key="color" type="button" :style="{background:color}" :aria-label="name" @click="change('color',color)"></button><button type="button" @click="change('color','')">自动</button></div></template>
+   <button v-if="!isContainer && parent?.kind==='container'" type="button" @click="showMore=false;change('move-out')">移出上一层</button>
    <button v-if="node.html == null" type="button" @click="showMore=false;change('inline-edit')">在画布内编辑</button><div class="oc-drawer-foot"><button type="button" class="danger" @click="armDelete">{{armed?'再点一次确认删除':isContainer?'删除容器及内部':'删除模块'}}</button></div>
   </div></NPopover></footer>
  </aside>

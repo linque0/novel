@@ -1,3 +1,5 @@
+import { shapePorts } from './canvas-routing.js'
+
 // 子层世界坐标 → 当前层世界坐标。相机平移以视口左上角为原点，不含主画布缩放。
 export function miniToWorld(p, viewport, camera) {
   return {x: viewport.x + camera.x + p.x * camera.z, y: viewport.y + camera.y + p.y * camera.z}
@@ -20,7 +22,8 @@ export function miniMovePosition({node, local}, camera, start, point, snap) {
 }
 
 export function zoomMini(camera, viewport, anchor, factor) {
-  const p = worldToMini(anchor, viewport, camera)
+  const center = anchor ?? {x:viewport.x + viewport.w/2, y:viewport.y + viewport.h/2}
+  const p = worldToMini(center, viewport, camera)
   const z = Math.min(2.6, Math.max(Math.min(.01, camera.z), camera.z * factor))
   return {...panMini(camera, (camera.z - z) * p.x, (camera.z - z) * p.y), z}
 }
@@ -65,8 +68,61 @@ export function miniOpen(size, gate, dir, wasOpen) {
     (!/[ns]/.test(dir) || size.h >= gate.h - margin)
 }
 
+// 收起卡只展示确定的单向因果链，不从坐标或顺序推断剧情。
+export function miniChain(children, size) {
+  if (size.w < 268 || size.h < 158) return []
+  const story = children.filter(n => n.kind === 'event' || n.kind === 'container')
+  if (story.length < 2 || story.length > 5) return []
+  const nodes = new Map(story.map(n => [n.id, n]))
+  const next = new Map(), targets = new Set()
+  for (const n of story) {
+    if (!n.title?.trim()) return []
+    for (const rel of n.rels || []) {
+      if (rel._out?.length || rel.fromJunction || rel.toJunction) return []
+      if (rel.kind !== '因果' || !nodes.has(rel.toId)) continue
+      if ((rel.arrows && rel.arrows !== '->') || next.has(n.id) || targets.has(rel.toId)) return []
+      next.set(n.id, nodes.get(rel.toId))
+      targets.add(rel.toId)
+    }
+  }
+  if (next.size !== story.length - 1) return []
+  const path = []
+  let current = story.find(n => !targets.has(n.id))
+  while (current && path.length < story.length) {
+    path.push(current)
+    current = next.get(current.id)
+  }
+  return path.length === story.length ? path : []
+}
+
 export function miniContains(rect, p) {
   return !!rect && p.x >= rect.x && p.x <= rect.x + rect.w && p.y >= rect.y && p.y <= rect.y + rect.h
+}
+
+export function miniInsertPosition(view, point, size, snap) {
+  if (!miniContains(view?.rect, point)) return null
+  const p = worldToMini(point, view.rect, view.camera)
+  return {canvasX:snap(p.x - size.w/2), canvasY:snap(p.y - size.h/2)}
+}
+
+// 路由使用外层坐标，卡片上的拖线把手则在 scale 之前定位。
+export function miniPorts({node, rect, local}, viewport) {
+  const ports = shapePorts(rect, node.kind === 'event' ? node.shape : null)
+  return Object.entries(ports)
+    .filter(([, p]) => miniContains(viewport, p))
+    .map(([side, p]) => ({
+      side, x:(p.x - rect.x) * local.w / rect.w, y:(p.y - rect.y) * local.h / rect.h
+    }))
+}
+
+export function miniEditAction(e) {
+  const tag = e.target?.tagName
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null
+  if (e.isComposing || e.keyCode === 229 || e.target.composing) return 'ime'
+  if (e.key === 'Escape') return 'cancel'
+  if (e.key !== 'Enter') return null
+  if (e.ctrlKey || e.metaKey) return 'commit'
+  return tag === 'INPUT' ? 'body' : null
 }
 
 export function fitMiniCamera(rect, bounds) {

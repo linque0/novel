@@ -4,6 +4,8 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { scopePathIds } from '../src/components/skins/latent/outline/outline-scope.js'
+import { historyCaret, imagePoint } from '../src/components/skins/latent/outline/outline-image-range.js'
 import { createOutlineEditor } from '../src/services/outline-editor.js'
 import { outlinePlanByRef } from '../src/services/project/outline-connections.js'
 import { openReference } from '../src/services/search-navigation.js'
@@ -20,6 +22,7 @@ function fixture() {
     work: { id: 'w' }, tab: 'outline', outlineView: 'text', selOlnodeId: 'n',
     canvasPrefs: { expanded: [] }, canvasFocusTick: 0, activeChapter: chapter,
     chapters: [chapter], volumes: [], olnodes: [node, { workId: 'w', id: 'p', kind: 'container' }],
+    liveOlnodes() { return this.olnodes.filter(n=>!n.deletedAt) },
     olnodeByRef(id) { return outlinePlanByRef(this.olnodes, id) },
     ensureChapterAnchor(id) {
       calls.push('create')
@@ -219,7 +222,7 @@ function components() {
     defineProps: () => props, defineEmits: () => (...args) => events.push(args),
     useDetailEditor: () => ({ editor, blocked: computed(() => editor.reason(props.node)) }),
     provide: (key, value) => provided.set(key, value), inject: (key, fallback) => provided.get(key) ?? fallback,
-    OUTLINE_LAYOUT_KEY: 'layout', detailDrafts, window: { confirm: () => true }
+    scopePathIds, OUTLINE_LAYOUT_KEY: 'layout', detailDrafts, window: { confirm: () => true }
   }
   provided.set('layout', workspace)
   return { ...f, work, node, props, ui, events, scope, editor }
@@ -370,12 +373,116 @@ test('详情正常提交仅写原字段，未改动时变只读不留草稿', as
 })
 
 function sidebar(f) {
-  const center = handlers(latent + 'OutlineCenter', f.scope, 'textEditor,toCanvas')
+  const center = handlers(latent + 'OutlineCenter', f.scope,
+    'textEditor,toCanvas,readGroup,neighbors,navigateText,beforeOpenLink,textPath')
   const rich = handlers(latent + 'OutlineRichEditor', { ...f.scope, autosave: f.autosave, defineExpose() {} }, 'save,error')
   center.textEditor.value = rich
   const side = handlers(latent + 'OutlineSidebar', f.scope, 'pick,home,draftAction,remove')
   return { ...side, ...center, rich }
 }
+
+function imageEditor(f, bindings = {}) {
+  f.work.olnodeCanWrite = node => node === f.node && !f.locked
+  const scope = {
+    ...f.scope, autosave: f.autosave, defineExpose() {}, imagePoint, historyCaret,
+    DOMPurify: { sanitize: value => value },
+    readerImageFiles: () => [{}],
+    prepareReaderImages: async () => '<img class="lore-image">',
+    insertAtImagePoint: (el, point, images) => ({ html: el.innerHTML + images }),
+    saveOutlineImageChange(work, ui, node, html) {
+      f.events.push(['image', node.id])
+      node.html = html
+      return true
+    },
+    ...bindings
+  }
+  const rich = handlers(latent + 'OutlineRichEditor', scope,
+    'load,editorEl,imageTarget,insertImages,onPaste,changeImage,onHistoryKey,onHistoryInput,onInput')
+  rich.editorEl.value = {
+    innerHTML: '', isConnected: true, childNodes: [], focus() {}, ownerDocument: { getSelection() { return null } }
+  }
+  rich.load()
+  return rich
+}
+
+test('大纲插图保留富文本和已有选区，粘贴一次仅增加一个图片历史动作', async () => {
+  const root = { childNodes: [] }
+  const p = { parentNode: root, childNodes: [] }
+  const text = { parentNode: p }
+  root.childNodes.push(p)
+  p.childNodes.push({}, text)
+  assert.deepEqual(imagePoint(root, null), { path: [], offset: 1 })
+  root.contains = () => true
+  assert.deepEqual(imagePoint(root, { startOffset: 1, endContainer: text, endOffset: 4 }), { path: [0, 1], offset: 4 })
+  const f = components(), rich = imageEditor(f)
+  const original = { text: f.node.text, html: f.node.html }
+  await rich.onPaste({})
+  assert.equal(f.node.html, original.html + '<img class="lore-image">')
+  assert.equal(f.node.text, original.text)
+  rich.onInput()
+  assert.deepEqual(f.events, [['image', 'n']])
+  assert.deepEqual(f.calls, [])
+})
+
+test('大纲在保存失败、切换节点或页面、组字、移锁和内容变化时取消在途插图', async () => {
+  for (const invalidate of [
+    f => { f.work.tab = 'lore'; f.work.tab = 'outline' },
+    f => { f.work.outlineView = 'canvas'; f.work.outlineView = 'text' },
+    f => { f.work.selOlnodeId = 'p'; f.work.selOlnodeId = 'n' },
+    f => { f.work.work = { id: 'w' } },
+    f => { f.work.olnodes[0] = { ...f.node } },
+    f => { f.locked = true },
+    f => { f.autosave.composing = true },
+    f => { f.node.text = '同时修改' },
+    f => { f.ui.readMode = true },
+    f => { f.node.deletedAt = 1 }
+  ]) {
+    const f = components()
+    const rich = imageEditor(f, { prepareReaderImages: async () => { invalidate(f); return '<img>' } })
+    const html = f.node.html
+    await rich.onPaste({})
+    assert.equal(f.node.html, html)
+    assert.deepEqual(f.events, [])
+  }
+  const f = components(), rich = imageEditor(f)
+  f.autosave.flushStrict = async () => { throw Error('写入失败') }
+  await rich.onPaste({})
+  assert.deepEqual(f.events, [])
+})
+
+test('重复插图只移除指定的一处，过期操作不能按旧序号修改，插图后使用节点撤销与重做', async () => {
+  const f = components()
+  f.node.html = '<img><b>文字</b><img>'
+  const rich = imageEditor(f, {
+    changeReaderImage: item => item.index === 1 ? '<img><b>文字</b>' : null
+  })
+  f.work.olnodeUndo = () => f.calls.push('undo')
+  f.work.olnodeRedo = () => f.calls.push('redo')
+  const event = { ctrlKey: true, key: 'z', preventDefault() {}, stopPropagation() {} }
+  rich.onHistoryKey(event)
+  assert.deepEqual(f.calls, [])
+  const item = { node: f.node, html: f.node.html, index: 1 }
+  await rich.changeImage(item, { remove: true })
+  assert.equal(f.node.html, '<img><b>文字</b>')
+  await rich.changeImage(item, { remove: true })
+  assert.deepEqual(f.events, [['image', 'n']])
+  rich.onHistoryKey(event)
+  rich.onHistoryKey({ ...event, shiftKey: true })
+  rich.onHistoryKey({ ...event, isComposing: true })
+  rich.onHistoryInput({ inputType: 'historyUndo', preventDefault() {} })
+  assert.deepEqual(f.calls, ['undo', 'redo', 'undo'])
+})
+
+test('仅含图片的节点可以移除最后一张图，空 HTML 是合法结果', async () => {
+  const f = components()
+  f.node.html = '<img class="lore-image">'
+  f.node.text = ''
+  const rich = imageEditor(f, { changeReaderImage: () => '' })
+  await rich.changeImage({ node: f.node, html: f.node.html, index: 0 }, { remove: true })
+  assert.equal(f.node.html, '')
+  assert.equal(f.node.text, '')
+  assert.deepEqual(f.events, [['image', 'n']])
+})
 
 test('文本页保存失败时，侧栏选节点、回全书、添加与删除均留在原处', async () => {
   for (const action of ['pick', 'home', 'draftAction', 'remove']) {
@@ -418,5 +525,70 @@ test('侧栏等待保存时不重复切换，失败后可以重试', async () =>
   f.autosave.flushStrict = async () => ({ ok: true })
   await s.toCanvas()
   await nextTick()
-  assert.deepEqual([f.work.selOlnodeId, f.work.outlineView, f.work.canvasFocusTick], ['n', 'canvas', 1])
+  assert.deepEqual([f.work.selOlnodeId, f.work.outlineView, f.work.canvasFocusTick], ['n', 'canvas', 0])
+})
+
+test('从文本直接返回画布保留选中、父层与缩放，不触发强制定位或回根层',async()=>{
+  for (const id of ['n',null]) {
+    const f=components(),s=sidebar(f)
+    f.work.selOlnodeId=id
+    const before={scopeId:'p',expanded:[],cameras:{p:{tx:-410,ty:162,zoom:.8}}}
+    f.work.canvasPrefs=structuredClone(before)
+    await s.toCanvas()
+    await nextTick()
+    assert.deepEqual([f.work.outlineView,f.work.selOlnodeId,f.work.canvasFocusTick],['canvas',id,0])
+    assert.deepEqual(f.work.canvasPrefs,before)
+  }
+})
+
+test('本组连读按目录排序，跳过无效、异书、异层节点，切换显示方式不写稿', async () => {
+  const f = components(), s = sidebar(f)
+  f.node.sortOrder = 10
+  const sibling = (id, sortOrder, options) => ({ workId: 'w', id, kind: 'note', parentId: 'p', sortOrder, ...options })
+  f.work.olnodes.push(sibling('after', 15), sibling('old', 11, { deletedAt: 1 }), sibling('line', 12, { kind: 'arrow' }),
+    sibling('other', 13, { workId: 'x' }), sibling('elsewhere', 9, { parentId: 'x' }), sibling('before', 1))
+  assert.equal(s.neighbors.value.previous.id, 'before')
+  assert.equal(s.neighbors.value.next.id, 'after')
+  s.readGroup.value = false
+  assert.deepEqual(s.neighbors.value, {})
+  s.readGroup.value = true
+  await s.navigateText(s.neighbors.value.next)
+  assert.equal(f.work.selOlnodeId, 'after')
+  assert.equal(s.neighbors.value.next, undefined)
+  assert.equal(s.neighbors.value.previous, f.node)
+  assert.equal(f.work.canvasFocusTick, 0)
+  assert.deepEqual(f.calls, [])
+})
+
+test('大纲文本导航和打开完整设定均先严格保存，失败、组字或切页后返回时不跳转', async () => {
+  for (const reason of ['failure', 'composing', 'returned']) {
+    const f = components(), s = sidebar(f)
+    f.autosave.composing = reason === 'composing'
+    f.autosave.flushStrict = async () => {
+      if (reason === 'failure') throw Error('未保存')
+      f.work.tab = 'lore'
+      f.work.tab = 'outline'
+      return { ok: true }
+    }
+    await s.navigateText(s.textPath.value[0].node)
+    assert.equal(f.work.selOlnodeId, 'n')
+    assert.ok(!await s.beforeOpenLink())
+    if (reason !== 'returned') assert.ok(s.rich.error.value)
+    f.autosave.composing = false
+    f.autosave.flushStrict = async () => ({ ok: true })
+    assert.equal(await s.beforeOpenLink(), true)
+    assert.equal(f.work.selOlnodeId, 'n')
+  }
+})
+
+test('阅读期间路径循环可终止，保存后不跳入被同名替换的其他对象', async () => {
+  const f = components(), s = sidebar(f)
+  f.work.olnodes[1].parentId = 'n'
+  assert.deepEqual(s.textPath.value.map(item => item.node.id), ['p'])
+  f.autosave.flushStrict = async () => {
+    f.work.olnodes[1] = { ...f.work.olnodes[1] }
+    return { ok: true }
+  }
+  await s.navigateText(s.textPath.value[0].node)
+  assert.equal(f.work.selOlnodeId, 'n')
 })

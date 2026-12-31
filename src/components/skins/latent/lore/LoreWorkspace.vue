@@ -1,48 +1,49 @@
-<!-- 设定工作区外壳（面板矩阵，三单共用）——结构与度量对照设计稿 docs/前端美化/设定-融合总稿-20261105/：
-     nav 列 | 16px 分隔 | [B: 同层列 | 16px] main | [C: 16px | 摘要列]；页头住在 main pane 内（原型 fusion-head）。
-     三列各自可收起成 40px 竖排细轨（nav 的细轨由 MubuTree 自己输出），列宽可拖拽/键盘调整并落库。
-     状态唯一真源在 ui store：loreView / loreActiveId / loreMapMode / loreNavWidth… / loreNavClosed… / loreScope。
-     ≤1099 不再有顶部移动栏：窄档默认是完整正文页，「条目列表」入口在 LoreDetail 的
-     return-tools 里（仅窄档渲染），点它才切到 list 屏；宽档不渲染。
-     A 条目编写（MubuView：整棵森林）/ B 设定详情（LoreEntryList + LoreDetail）/ C 视觉导图（LoreTreeMap + LoreInspector / LoreGalaxy）。 -->
+<!-- 节点大纲和关系星系用目录列，阅读页让目录、同级列表和预览共用一列。
+     层级导图保留独立摘要列。窄窗的目录和阅读侧栏以抽屉呈现。 -->
 <script setup>
 import '../../../../styles/skins/latent/lore-free-tree.css'
 import { autosave } from '../../../../services/autosave'
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { NPopover } from 'naive-ui'
 import OIcon from '../../../OIcon.vue'
 import MubuView from './MubuView.vue'
 import MubuTree from './MubuTree.vue'
 import LoreDetail from './LoreDetail.vue'
 import { resolveLoreFocus, resolveLoreGalaxy } from '../../../../services/lore-core.js'
+import { crystalLocation, graphStyleFor } from '../../../../services/lore-graph.js'
 import { parseTarget, targetById } from '../../../../services/doublelinks'
 import LoreReferences from './LoreReferences.vue'
 import LorePeek from './LorePeek.vue'
 import LoreHead from './LoreHead.vue'
+import LoreMapModes from './LoreMapModes.vue'
+import LoreGraphBar from './LoreGraphBar.vue'
 import LoreEntryList from './LoreEntryList.vue'
 import LoreGalaxy from './planets/LoreGalaxy.vue'
 import LoreTreeMap from './LoreTreeMap.vue'
 import LoreImageControls from '../../../LoreImageControls.vue'
 import LoreInspector from './LoreInspector.vue'
 import LoreDivider from './LoreDivider.vue'
-import { loreWidths } from './lore-layout.js'
+import { enterLoreReader } from '../../../../services/search-navigation.js'
+import { loreWidths, clampWidth, RAIL_W } from './lore-layout.js'
 import { jumpTo, jumpToOutlineCitation } from '../../../../services/doublelinks'
 import { popOut } from '../../../../services/panelwindows'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
 
+const LoreCrystal = defineAsyncComponent(() => import('./crystal/LoreCrystal.vue'))
 const work = useWorkStore()
 const ui = useUiStore()
 
 const mubu = ref(null) // A 视图实例：新建 / 定位 / 滚动
 const treeMap = ref(null) // C 层级导图实例：缩放 / 适应 / 聚焦
 const drawer = ref(false) // ≤1099：nav 变抽屉（原型 drawer）
-const screen = ref('main') // ≤1099 两屏流程：main | list | insp（宽档不生效）
+const screen = ref('main') // 窄窗层级导图：main | insp
 const mainPane = ref(null)
 const imageSurface = ref(null)
 const innerWidth = ref(typeof window === 'undefined' ? 1440 : window.innerWidth)
 
 /* ---------- 面板矩阵的列宽（纯函数算，结果写成 CSS 变量） ---------- */
+const reading = computed(() => ui.loreView === 'detail')
 const widths = computed(() => loreWidths({
   view: ui.loreView === 'map' && ui.loreMapMode === 'relations' ? 'write' : ui.loreView,
   innerWidth: innerWidth.value,
@@ -54,7 +55,9 @@ const widths = computed(() => loreWidths({
   detailClosed: ui.loreDetailClosed
 }))
 const shellStyle = computed(() => ({
-  '--lore-nav-w': widths.value.nav + 'px',
+  '--lore-nav-w': (reading.value
+    ? readerRail.value ? RAIL_W : clampWidth('list', ui.loreListWidth)
+    : widths.value.nav) + 'px',
   '--lore-list-w': widths.value.list + 'px',
   '--lore-detail-w': widths.value.detail + 'px'
 }))
@@ -63,27 +66,54 @@ function onResize() {
   innerWidth.value = window.innerWidth
   if (!narrow.value) drawer.value = false
 }
-function openList() {
-  ui.setPref('loreListClosed', false)
+const readingTab = ref('tree')
+const readFocused = ref(false)
+const tagFilter = ref('')
+watch(() => work.mubuIndex.byId.get(ui.loreActiveId)?.parentId, () => { tagFilter.value = '' })
+const readerClosed = ref(false)
+const readerRail = computed(() => narrow.value ? !drawer.value : readerClosed.value)
+const showSiblings = computed(() => reading.value && readingTab.value === 'siblings')
+const dockPeek = computed(() => reading.value && !readFocused.value && !readerRail.value && !narrow.value)
+const showingPeek = computed(() => dockPeek.value && !!ui.lorePeek)
+const overlayReferences = computed(() => narrow.value || (ui.loreView !== 'write' && innerWidth.value < 1440))
+function filterReaderTag(tag) {
+  readFocused.value = false
+  ui.lorePeek = null
+  readingTab.value = 'siblings'
+  tagFilter.value = tag
+  toggleReaderSide(true)
 }
+function toggleReaderSide(open) {
+  if (narrow.value) drawer.value = open
+  else readerClosed.value = !open
+}
+function toggleReadingFocus() {
+  readFocused.value = !readFocused.value
+  drawer.value = false
+}
+watch(reading, active => {
+  if (!active) {
+    readFocused.value = false
+    tagFilter.value = ''
+  }
+})
 function openInspector() {
   ui.setPref('loreDetailClosed', false)
 }
-/** 窄档三屏互切：main（阅读区 / 导图）· list（同级条目）· insp（条目摘要）；宽档不产生任何影响 */
+/** 窄档在层级导图与条目摘要之间切换。 */
 function toScreen(next) {
   screen.value = next
 }
-/** 切视图时重置两屏：三视图一律从主屏起步（detail → 正文页、map → 导图页、write → 编写页）。
-    旧实现让窄档的 detail 默认停在 'list'，main pane 被整块 display:none，
-    页头 / 正文 / 关联关系 / 子条目 / 页脚全部离屏（用户报的「设定详情界面不全」）。 */
 function resetScreen() {
   screen.value = 'main'
 }
-/** 同级条目列点条目：列内既有逻辑（写 loreActiveId）之后，窄档回到阅读区 */
+/** 阅读页内的选择只记录一次历史，跨分支时同步目录。 */
 function pickEntry(id) {
-  if (id) ui.navigateLore({ activeId: id, selectedId: id })
-  syncSet(id)
-  if (narrow.value) screen.value = 'main'
+  if (!id || !work.mubuIndex.byId.has(id)) return
+  const outside = ui.loreScope === 'set' && ui.loreRootId && !work.mubuPath(id).some(n => n.id === ui.loreRootId)
+  ui.navigateLore({ ...(outside ? { scope: 'all', rootId: null, rootPath: [] } : {}), activeId: id, selectedId: id })
+  selectNode(id)
+  drawer.value = false
 }
 
 /* ---------- 头部：页头已抽成 LoreHead.vue（只发事件），范围切换仍由外壳落库 ---------- */
@@ -108,6 +138,7 @@ function fallbackId() {
   return ui.loreActiveId || ui.mubuSelectedId || work.mubuRoots()[0]?.id || null
 }
 function captureScroll() {
+  if (ui.loreView === 'detail') return mainPane.value?.querySelector('.lore-detail-reader')?.scrollTop ?? 0
   return ui.loreView === 'write' ? mubu.value?.getScroll() ?? 0 : 0
 }
 function switchView(next) {
@@ -174,12 +205,12 @@ function selectNode(id) {
 }
 async function navigateFromTree(id, created = false) {
   if (!id) return
+  if (reading.value) return pickEntry(id)
   const searching = Boolean(String(ui.mubuQuery || '').trim())
   if (ui.loreScope !== 'all' && ui.loreRootId && !work.mubuPath(id).some(node => node.id === ui.loreRootId)) {
     if (searching && !created) ui.navigateLore({ rootId: null, rootPath: [], scope: 'all' })
     else showAllEntries()
   }
-  if (ui.loreView === 'detail') ui.navigateLore({ activeId: id, selectedId: id })
   selectNode(id)
   await nextTick()
   if (ui.loreView === 'map') treeMap.value?.focusActive()
@@ -192,11 +223,31 @@ async function navigateFromTree(id, created = false) {
 /* ---------- C 视觉导图 ---------- */
 const mapMode = computed(() => ui.loreMapMode)
 const isGalaxy = computed(() => ui.loreView === 'map' && mapMode.value === 'relations')
+const glass = computed(() => graphStyleFor(ui.loreGraphStyle,work.work?.id) === 'crystal')
+// 专注只控制本次查看的界面，不进入作品偏好和视角历史，也不重建画布。
+const graphFocused = ref(false)
+function toggleGraphFocus() {
+  graphFocused.value = !graphFocused.value
+  nextTick(() => mainPane.value?.querySelector('.lpn-stage canvas, .rl-orbit')?.focus({ preventScroll: true }))
+}
+function leaveGraphFocus(event) {
+  if (!graphFocused.value || event.defaultPrevented || event.isComposing || ui.loreRelationPanel || ui.lorePeek || ui.searchOpen) return
+  event.preventDefault()
+  toggleGraphFocus()
+}
 const galaxyHeading = ref(null)
 const galaxyLocation = computed(() => ({ rootId: ui.loreRootId, activeId: ui.loreActiveId }))
+const graphHeader = computed(() => {
+  if (!glass.value) return galaxyHeading.value || {path:[],title:'条目总览',stats:''}
+  const path = work.mubuPath(ui.loreRootId).map(n => ({id:n.id,title:(n.text || '').split('\n')[0] || '未命名条目'}))
+  return { path }
+})
+// 琉璃总览可选中任意深度，切回两级星轨时只为其视图换算可见中心。
+const orbitLocation = computed(() => resolveLoreGalaxy(work.mubu,galaxyLocation.value,work.work?.id))
+const resolveGraph = location => (glass.value ? crystalLocation : resolveLoreGalaxy)(work.mubu,location,work.work?.id)
 
 function navigateGalaxy({ rootId, activeId }) {
-  const location = resolveLoreGalaxy(work.mubu, { rootId, activeId }, work.work?.id)
+  const location = resolveGraph({rootId,activeId})
   ui.navigateLore(location)
 }
 
@@ -213,7 +264,7 @@ async function pickGalaxyNode(id) {
   drawer.value = false
   if (returnFocus) {
     await nextTick()
-    mainPane.value?.querySelector('.lpn-stage canvas')?.focus({ preventScroll: true })
+    mainPane.value?.querySelector('.lpn-stage canvas, .rl-orbit')?.focus({ preventScroll: true })
   }
 }
 const mapFocus = computed(() => ui.loreScope === 'all' ? null : ui.loreRootId)
@@ -241,9 +292,9 @@ function setMapMode(mode) {
     ui.navigateLore({ mapMode: 'hierarchy', rootId: null, rootPath: [], scope: 'all' })
   } else ui.setLoreMapMode(mode)
 }
-function openRelPanel(id) {
+function openRelPanel(id, graph) {
   if (!id) return
-  ui.loreRelationPanel = { kind: 'mubu', id, x: Math.max(8, window.innerWidth / 2 - 170), y: 110 }
+  ui.loreRelationPanel = { kind: 'mubu', id, graph, x: Math.max(8, window.innerWidth / 2 - 170), y: 110 }
 }
 const GALAXY_PANEL_KIND = {
   character: 'characters',
@@ -266,7 +317,12 @@ function openGalaxyTarget(target) {
 /* ---------- 会话恢复：按作品记视图/条目/模式（刷新后回来还是走到的位置） ---------- */
 let saveTimer = null
 const ownerWorkId = work.work?.id
+// 先恢复折叠与跳转目标，避免把整棵目录挂上再移除，也不让中间状态覆盖偏好。
+const navReady = ref(false)
+let disposed = false
+const currentOwner = () => !disposed && work.work?.id === ownerWorkId
 function schedulePersist() {
+  if (!navReady.value || !currentOwner()) return
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => ui.persistLoreState(ownerWorkId), 300)
 }
@@ -274,6 +330,7 @@ watch(() => [ui.loreView, ui.loreRootId, ui.loreActiveId, ui.mubuSelectedId, ui.
 watch(() => [ui.loreRootId, ui.loreRestoreTick], () => { drawer.value = false; screen.value = 'main'; const id = ui.loreRootId || ui.loreActiveId; if (id) syncSet(id) })
 watch([isGalaxy, () => ui.loreActiveId, () => ui.loreRootId, () => ui.loreRestoreTick], async ([enabled, activeId, rootId]) => {
   if (!enabled) {
+    graphFocused.value = false
     galaxyHeading.value = null
     return
   }
@@ -289,7 +346,7 @@ watch([isGalaxy, () => ui.loreActiveId, () => ui.loreRootId, () => ui.loreRestor
 })
 watch(() => work.mubu.map(n => [n.id,n.parentId,n.deletedAt].join(':')).join('|'), () => {
   if (isGalaxy.value) {
-    const location = resolveLoreGalaxy(work.mubu, { ...galaxyLocation.value, rootPath: ui.loreRootPath }, work.work?.id)
+    const location = resolveGraph({ ...galaxyLocation.value, rootPath: ui.loreRootPath })
     ui.navigateLore(location, { replace: true })
     ui.loreRootPath = location.rootPath
     return
@@ -317,16 +374,21 @@ function onNavClick(e) {
   if (e.target.closest('.category, .nav-entry, .lore-nav-node')) drawer.value = false
 }
 function onKeydown(e) {
-  if (e.isComposing) return
+  if (e.isComposing || e.defaultPrevented) return
   if (e.altKey && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
     e.preventDefault()
     moveHistory(e.key === 'ArrowLeft' ? 'back' : 'forward')
     return
   }
-  if (e.key === 'Escape' && ui.lorePeek) { ui.lorePeek = null; return }
-  if (e.key === 'Escape' && ui.loreLinksOpen && narrow.value) { ui.loreLinksOpen = false; return }
+  if (e.key === 'Escape' && (ui.lorePeek || ui.loreRelationPanel || ui.searchOpen)) return
+  if (e.key === 'Escape' && ui.loreLinksOpen && !readFocused.value && overlayReferences.value) { ui.loreLinksOpen = false; return }
   if (e.key === 'Escape' && drawer.value) {
     drawer.value = false
+    e.preventDefault()
+    return
+  }
+  if (e.key === 'Escape' && readFocused.value) {
+    toggleReadingFocus()
     e.preventDefault()
   }
 }
@@ -345,12 +407,21 @@ function unbindLoreListeners() {
 }
 onMounted(async () => {
   bindLoreListeners()
+  const requestedView = ui.loreView
   const requested = ui.loreWorkId !== work.work?.id && ui.loreRootId && work.liveMubu().some(n => n.id === ui.loreRootId) ? ui.loreRootId : null
-  await ui.restoreLoreState(work.work?.id)
-  if (requested) ui.focusLoreNode(requested, work.mubuPath(requested))
+  await ui.restoreLoreState(ownerWorkId, currentOwner)
+  if (!currentOwner() || ui.loreWorkId !== ownerWorkId) return
+  if (requested && requestedView === 'detail') enterLoreReader(ui, requested, work.mubuPath(requested))
+  else if (requested) ui.focusLoreNode(requested, work.mubuPath(requested))
   const resolved = resolveLoreFocus(work.mubu, ui.loreRootId, ui.loreRootPath, work.work?.id)
   if (resolved !== ui.loreRootId) { ui.loreRootId = resolved; ui.loreScope = resolved ? 'set' : 'all' }
-  if (!ui.loreNavSeeded) { const keep = new Set(work.mubuPath((isGalaxy.value && ui.loreActiveId) || ui.loreRootId || work.mubuSetId).map(n => n.id)); ui.loreNavFold = work.liveMubu().filter(n => !keep.has(n.id) && work.mubuChildren(n.id).length).map(n => n.id); ui.loreNavSeeded = true }
+  if (!ui.loreNavSeeded) {
+    const keep = new Set(work.mubuPath((isGalaxy.value && ui.loreActiveId) || ui.loreRootId || work.mubuSetId).map(n => n.id))
+    const { live, children } = work.mubuIndex
+    ui.loreNavFold = live.filter(n => !keep.has(n.id) && children.get(n.id)?.length).map(n => n.id)
+    ui.loreNavSeeded = true
+  }
+  navReady.value = true
   nextTick(() => mubu.value?.restorePosition())
   /* 恢复的条目可能属于别的作品或被删：无效就退回条目编写 */
   const id = ui.loreActiveId
@@ -363,23 +434,29 @@ onMounted(async () => {
     if (!ui.loreActiveId) ui.loreView = 'write'
   }
   resetScreen()
-  // Default categories are seeded only for a new work, never restored on entry.
+  // 恢复仅更新视图，不修改作品节点。
 })
 onActivated(() => {
   bindLoreListeners()
   onResize()
 })
-onDeactivated(() => {
-  mubu.value?.rememberPosition(); void ui.persistLoreState(ownerWorkId)
+function leaveWorkspace() {
+  graphFocused.value = false
+  if (navReady.value) {
+    mubu.value?.rememberPosition()
+    void ui.persistLoreState(ownerWorkId)
+  }
   clearTimeout(saveTimer)
   unbindLoreListeners()
-})
+}
+onDeactivated(leaveWorkspace)
 onBeforeUnmount(() => {
-  mubu.value?.rememberPosition(); void ui.persistLoreState(ownerWorkId)
-  clearTimeout(saveTimer)
-  unbindLoreListeners()
+  disposed = true
+  if (!navReady.value && ui.loreWorkId === ownerWorkId) ui.loreWorkId = null
+  leaveWorkspace()
 })
 function onLinkClick(e) {
+  if (e.target.tagName === 'IMG' && e.target.closest('.lore-peek-panel, .lore-detail-reader')) return
   const link = e.target.closest?.('[data-dl-target]')
   if (!link) return
   const t = parseTarget(link.dataset.dlTarget); if (!t) return
@@ -392,59 +469,57 @@ function rememberReading(e) {
   if (ui.loreView === 'write' || !e.target.matches?.('.lore-detail-reader,.lore-detail-main')) return
   ui.lorePositions[ui.lorePositionKey()] = { scroll: e.target.scrollTop }
 }
-watch(() => ui.loreRestoreTick, () => nextTick(() => {
-  if (ui.loreView === 'write') return
-  const el = document.querySelector('.lore-detail-reader'), position = ui.lorePositions[ui.lorePositionKey()]
-  if (el && position) el.scrollTop = position.scroll || 0
-}))
+function restoreReadingPosition() {
+  if (!reading.value || !navReady.value) return
+  const el = mainPane.value?.querySelector('.lore-detail-reader')
+  if (el) el.scrollTop = ui.lorePositions[ui.lorePositionKey()]?.scroll ?? 0
+}
+watch([navReady, () => ui.loreRestoreTick, () => ui.loreActiveId], restoreReadingPosition, { flush: 'post' })
+onActivated(() => nextTick(restoreReadingPosition))
 </script>
 
 <template>
   <div ref="imageSurface" class="lore-shell-wrap" @click.capture="onLinkClick" @scroll.capture="rememberReading">
     <LoreImageControls :surface="imageSurface" :enabled="ui.loreView === 'write'" />
-    <div class="lore-shell" :data-view="ui.loreView" :data-map-mode="ui.loreMapMode" :data-screen="screen" :data-drawer="drawer ? 'nav' : null" :data-narrow="narrow ? 'true' : null" :style="shellStyle">
-      <aside class="lore-pane" data-pane="nav" :data-closed="ui.loreNavClosed ? 'true' : null" @click="onNavClick">
-        <MubuTree @galaxy-pick="pickGalaxyNode" @scope-all="showAllEntries" @focus-branch="focusBranch"
+    <div class="lore-shell" :class="{ 'is-reading': reading, 'is-read-focused': readFocused }" :data-view="ui.loreView" :data-map-mode="ui.loreMapMode" :data-screen="screen" :data-drawer="drawer ? 'nav' : null" :data-narrow="narrow ? 'true' : null" :style="shellStyle">
+      <aside v-show="!readFocused" class="lore-pane" data-pane="nav" :data-closed="(reading ? readerRail : ui.loreNavClosed) ? 'true' : null" @click="onNavClick">
+        <button v-if="reading && readerRail" class="lore-rail" type="button" aria-label="展开阅读侧栏" @click.stop="toggleReaderSide(true)">
+          <OIcon name="rows" :size="16" /><span>阅读目录</span>
+        </button>
+        <LorePeek v-model:peek="ui.lorePeek" :reader="reading" :docked="dockPeek" @open-detail="pickEntry" @link-click="onLinkClick" />
+        <div v-if="reading && !readerRail && !showingPeek" class="reader-tabs">
+          <nav class="lore-switch" aria-label="阅读侧栏">
+            <button type="button" :class="{ on: !showSiblings }" :aria-pressed="!showSiblings" @click="readingTab = 'tree'">目录</button>
+            <button type="button" :class="{ on: showSiblings }" :aria-pressed="showSiblings" @click="readingTab = 'siblings'">同级</button>
+          </nav>
+          <button class="lore-icon" type="button" aria-label="收起阅读侧栏" title="收起阅读侧栏" @click="toggleReaderSide(false)"><OIcon name="back" :size="15" /></button>
+        </div>
+        <MubuTree v-if="navReady" v-show="!reading || (!readerRail && !showSiblings && !showingPeek)" @galaxy-pick="pickGalaxyNode" @scope-all="showAllEntries" @focus-branch="focusBranch"
           @select="navigateFromTree" @created="id => navigateFromTree(id, true)" @moved="navigateFromTree" />
+        <LoreEntryList v-if="showSiblings && !readerRail" v-show="!showingPeek" v-model:tag-filter="tagFilter" @pick="pickEntry" />
       </aside>
-      <LoreDivider size="nav" />
+      <LoreDivider v-show="!readFocused" :size="reading ? 'list' : 'nav'" />
 
-      <template v-if="ui.loreView === 'detail'">
-        <aside class="lore-pane" data-pane="list" :data-closed="ui.loreListClosed ? 'true' : null">
-          <!-- 窄档两屏流程：列表屏独占一屏，必须自带页头（宽档不出现第二份） -->
-          <LoreHead
-            v-if="narrow && ui.loreView === 'detail' && screen === 'list'"
-            compact
-            @view="switchView"
-            @navigate="navigatePath"
-            @history="moveHistory"
-            @new="newEntry"
-          />
-          <LoreEntryList @pick="pickEntry" />
-          <button class="lore-rail" data-rail="list" type="button" title="展开同级条目" aria-label="展开同级条目" @click="openList">
-            <OIcon name="rows" :size="16" />
-            <span>同级条目</span>
-          </button>
-        </aside>
-        <LoreDivider size="list" />
-      </template>
-
-      <main ref="mainPane" class="lore-pane lore-main" data-pane="main">
+      <main ref="mainPane" class="lore-pane lore-main" data-pane="main" :class="{ 'lore-graph-focused': graphFocused }">
         <!-- 页头：结构与类名在 LoreHead.vue（契约要求住在 main pane 内、是其直接子元素） -->
         <LoreHead
+          v-show="!graphFocused"
           @view="switchView"
           @new="newEntry"
           @navigate="navigatePath"
           @history="moveHistory"
-          :galaxy="isGalaxy ? galaxyHeading || { path: [], title: '条目总览', stats: '' } : null"
+          :galaxy="isGalaxy ? graphHeader : null"
           @galaxy-center="enterGalaxyCenter"
         >
-          <template v-if="ui.loreView === 'map'" #map-tools>
+          <template #reading-tools>
+            <button type="button" class="lore-icon reader-focus" :aria-pressed="readFocused"
+              :title="readFocused ? '退出专注（Esc）' : '专注阅读'" :aria-label="readFocused ? '退出专注' : '专注阅读'" @click="toggleReadingFocus">
+              <OIcon name="expand" :size="16" />
+            </button>
+          </template>
+          <template v-if="ui.loreView === 'map' && mapMode === 'hierarchy'" #map-tools>
           <div class="lore-map-subbar">
-            <div class="lore-map-modes" role="tablist" aria-label="导图模式">
-              <button type="button" role="tab" :class="{ on: mapMode === 'hierarchy' }" :aria-selected="mapMode === 'hierarchy'" @click="setMapMode('hierarchy')">层级导图</button>
-              <button type="button" role="tab" :class="{ on: mapMode === 'relations' }" :aria-selected="mapMode === 'relations'" @click="setMapMode('relations')">关系星系</button>
-            </div>
+            <LoreMapModes :mode="mapMode" @change="setMapMode" />
             <div v-if="mapMode === 'hierarchy'" class="lore-map-modes lore-map-scope" role="group" aria-label="层级导图范围">
               <button type="button" :class="{ on: !mapFocus }" :aria-pressed="!mapFocus" @click="showAllEntries()">全部条目</button>
               <button type="button" :class="{ on: !!mapFocus }" :aria-pressed="!!mapFocus" :disabled="!mapFocus && !ui.loreActiveId" @click="focusBranch()">聚焦分支</button>
@@ -470,12 +545,19 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
 
         <!-- B 设定详情：阅读区（同级条目列已在左侧独立 pane） -->
         <div v-if="ui.loreView === 'detail'" class="lore-views">
-          <LoreDetail :can-back="ui.loreReturn.length > 0" :list-back="narrow" @back="moveHistory('back')" @list="toScreen('list')" @locate="locate" @map="openMap" />
+          <div v-if="ui.autosave.error" class="lore-free-save-error" role="alert">保存失败，修改仍保留。<button @click="autosave.flushAll()">重试保存</button></div>
+          <LoreDetail @open="pickEntry" @tag="filterReaderTag" @locate="locate" @map="openMap" />
         </div>
 
         <!-- C 视觉导图：导图子条 + 图区 + 底部工具（摘要列在右侧独立 pane） -->
         <div v-if="ui.loreView === 'map'" class="lore-views lore-map-view">
-          <div class="lore-map-stage">
+          <div class="lore-map-stage" @keydown.esc="leaveGraphFocus">
+            <LoreGraphBar v-if="isGalaxy && !glass" class="lore-orbit-toolbar" :focused="graphFocused"
+              @change="setMapMode" @toggle="toggleGraphFocus">
+              <button v-if="graphFocused && graphHeader.path.length" class="lore-orbit-overview" type="button"
+                @click="enterGalaxyCenter(null)">返回总览</button>
+              <span class="lore-orbit-stats" :title="graphHeader.stats">{{ graphHeader.stats }}</span>
+            </LoreGraphBar>
             <LoreTreeMap
               v-if="mapMode === 'hierarchy'"
               ref="treeMap"
@@ -486,8 +568,14 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
               @select="selectNode"
               @move="afterMapMove"
             />
-            <LoreGalaxy v-else :location="galaxyLocation" @navigate="navigateGalaxy" @heading="galaxyHeading = $event" @open-entry="openDetail"
-              @open-target="openGalaxyTarget" @edit-relations="openRelPanel" />
+            <KeepAlive v-else :key="ownerWorkId" :max="2">
+              <LoreCrystal v-if="glass" :location="galaxyLocation" :focused="graphFocused"
+                @change-mode="setMapMode" @toggle-focus="toggleGraphFocus"
+                @navigate="navigateGalaxy" @locate="locate"
+                @open-target="openGalaxyTarget" @edit-relations="openRelPanel" />
+              <LoreGalaxy v-else :location="orbitLocation" @navigate="navigateGalaxy" @heading="galaxyHeading = $event"
+                @open-entry="openDetail" @open-target="openGalaxyTarget" @edit-relations="openRelPanel" />
+            </KeepAlive>
           </div>
           <div v-if="mapMode === 'hierarchy'" class="lore-map-foot">
             <span class="lore-map-legend">
@@ -525,9 +613,8 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
             </div>
           </div>
         </div>
-        <LoreReferences v-if="ui.loreLinksOpen" :overlay="narrow || (ui.loreView !== 'write' && innerWidth < 1440)" />
+        <LoreReferences v-if="ui.loreLinksOpen && !graphFocused && !readFocused" :overlay="overlayReferences" />
       </main>
-      <LorePeek @link-click="onLinkClick" />
 
       <template v-if="ui.loreView === 'map' && mapMode === 'hierarchy'">
         <LoreDivider size="detail" />
@@ -547,6 +634,31 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
 </template>
 
 <style scoped>
+:global(html body[data-skin='dsh'] .lore-shell[data-view='detail'].is-reading) {
+  grid-template-columns: var(--lore-nav-w) 16px minmax(0, 1fr);
+}
+:global(html body[data-skin='dsh'] .lore-shell[data-view='detail'].is-read-focused) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.is-read-focused :deep(.lore-links-toggle) { display: none }
+.reader-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--lore-line);
+  gap: 4px;
+}
+.is-reading .reader-tabs > .lore-switch { flex: 0 1 auto; min-width: 0; width: auto; order: 0 }
+.reader-tabs .lore-switch button { padding: 4px 10px }
+.is-reading :deep(.nav-pane > .nav-head) { display: none }
+.is-reading :deep(.nav-pane > .nav-search) { margin-top: 12px }
+.is-reading :deep(.lore-detail-list-head) { padding: 12px 16px }
+.is-reading :deep(.lore-detail-list-title) { margin-top: 4px }
+.is-reading :deep(.lore-detail-filter) { margin-top: 8px }
+.is-reading :deep(.lore-detail-entry) { padding: 14px 16px }
+.is-reading :deep(.reader-focus[aria-pressed=true]) { color: var(--lore-green); background: var(--lore-hover) }
 /* 面板矩阵的纵向容器：外壳原本是父级 flex 列的直接子项（.lore-shell 自带 flex:1），
    多隔一层后由本容器承担同一个 flex:1，继续让外壳撑满可用高度。 */
 .lore-shell-wrap { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
@@ -554,8 +666,43 @@ watch(() => ui.loreRestoreTick, () => nextTick(() => {
   grid-template-columns: var(--lore-nav-w, 220px) 16px minmax(0, 1fr);
 }
 :global(html body[data-skin='dsh'] .lore-shell[data-view='map'][data-map-mode='relations'] .lore-map-stage) {
-  padding: 10px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  padding: 0 14px 14px;
   box-sizing: border-box;
+}
+:global(html body[data-skin='dsh'] .lore-shell[data-view='map'][data-map-mode='relations'] .lore-graph-focused .lore-map-stage) {
+  padding: 0;
+}
+@media (max-width: 559px) {
+  :global(html body[data-skin='dsh'] .lore-shell[data-view='map'][data-map-mode='relations'] .lore-map-stage) {
+    padding-inline: 0;
+  }
+}
+.lore-map-stage > :deep(.lpn-embedded) {
+  flex: 1;
+  height: auto;
+}
+.lore-orbit-toolbar {
+  container-type: inline-size;
+  padding-inline: 2px;
+  color: var(--canvas-muted);
+}
+.lore-orbit-stats {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+.lore-orbit-overview {
+  flex: none;
+  background: var(--canvas-control);
+  color: var(--canvas-title);
+  border: 0;
+  border-radius: 999px;
+  padding: 5px 10px;
+  cursor: pointer;
 }
 .lore-map-view > .lore-map-foot {
   height: auto;

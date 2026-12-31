@@ -18,6 +18,7 @@ import { clampWidth as clampLoreWidth } from '../components/skins/latent/lore/lo
 import { normalizeCharPrefs, normalizeCharState } from '../components/skins/latent/characters/char-layout.js'
 import { useWorkStore } from './work'
 import { resolveLoreFocus, resolveLoreGalaxy } from '../services/lore-core.js'
+import { crystalLocation, graphStyleFor, normalizeGraphStyles } from '../services/lore-graph.js'
 import { applySnipSnapshot, createSnippetPersistence } from '../services/snippet-persistence.js'
 import { editorDrafts } from '../services/editor-drafts.js'
 import { SNIP_CARD_SIZE } from '../components/skins/latent/snippets/snippet-model.js'
@@ -73,6 +74,7 @@ function snippetsFor(store) {
 const paintingManagers = new Map()
 const preferenceLoads = new Map()
 const flowPreferenceWrites = new WeakMap()
+const graphStyleWrites = new WeakMap()
 const pendingPaintingReloads = new Set()
 function paintingManager(ui) {
   const storeId=ui.$id
@@ -157,6 +159,7 @@ export const useUiStore = defineStore('ui', {
     loreView: 'write',
     loreActiveId: null,
     loreMapMode: 'hierarchy', // map 视图的两种模式：hierarchy 层级导图 / relations 关系网络
+    loreGraphStyle: normalizeGraphStyles(),
     loreTreeDirection: 'single',
     loreTreeEdgeStyle: 'elbow', // 层级导图连线形式：elbow 折线 / curve 曲线
     loreReturn: [],
@@ -242,6 +245,7 @@ export const useUiStore = defineStore('ui', {
       const manager = paintingManager(this)
       const paintingRevision = manager.revision
       const flowBackgroundAtLoad = this.flowBackground
+      const graphStyleAtLoad = this.loreGraphStyle
       try {
         const rows = await db.appconfig.toArray()
         if (preferenceLoads.get(storeId) !== load) return
@@ -263,6 +267,9 @@ export const useUiStore = defineStore('ui', {
         }
         if (map.topbarAutoHide !== undefined) this.topbarAutoHide = map.topbarAutoHide === true
         this.pageTransitions = normalizePageTransition(map.pageTransitions)
+        if (!graphStyleWrites.has(this.$state) && !this.prefsDirty.loreGraphStyle && this.loreGraphStyle === graphStyleAtLoad) {
+          this.loreGraphStyle = normalizeGraphStyles(map.loreGraphStyle)
+        }
         this.experimentalFeatures = map.experimentalFeatures === true
         if (!flowPreferenceWrites.has(this.$state) && !this.prefsDirty.flowBackground && this.flowBackground === flowBackgroundAtLoad) {
           this.flowBackground = normalizeFlowBackground(map.flowBackground)
@@ -313,7 +320,8 @@ export const useUiStore = defineStore('ui', {
     applyLoreLocation(v) {
       const work = useWorkStore()
       if (work.work?.id && v.view === 'map' && v.mapMode === 'relations') {
-        v = { ...v, ...resolveLoreGalaxy(work.mubu, v, work.work.id) }
+        const resolve = graphStyleFor(this.loreGraphStyle, work.work.id) === 'crystal' ? crystalLocation : resolveLoreGalaxy
+        v = { ...v, ...resolve(work.mubu, v, work.work.id) }
       } else if (work.work?.id) {
         const rootId = resolveLoreFocus(work.mubu, v.rootId, v.rootPath || [], work.work.id)
         const live = id => work.mubu.some(n => n.id === id && !n.deletedAt && n.workId === work.work.id)
@@ -362,7 +370,7 @@ export const useUiStore = defineStore('ui', {
       const value = { ...this.captureLoreLocation(), treeDirection: this.loreTreeDirection, treeEdgeStyle: this.loreTreeEdgeStyle, navFold: this.loreNavFold, linksOpen: this.loreLinksOpen, referenceTab: this.loreReferenceTab, positions: this.lorePositions }
       try { await db.appconfig.put({ key: 'lorestate:' + workId, value: JSON.parse(JSON.stringify(value)) }) } catch { /* keep the current position in memory */ }
     },
-    async restoreLoreState(workId) {
+    async restoreLoreState(workId, current = () => true) {
       if (this.loreWorkId === workId) return
       this.loreWorkId = workId; this.loreReturn = []; this.loreForward = []
       this.lorePositions = {}; this.loreNavFold = []; this.loreNavSeeded = false; this.loreLinksOpen = false; this.loreReferenceTab = 'backlinks'
@@ -371,7 +379,7 @@ export const useUiStore = defineStore('ui', {
       this.applyLoreLocation({ view: 'write', scope: 'all' })
       try {
         const row = await db.appconfig.get('lorestate:' + workId)
-        if (this.loreWorkId !== workId || !row?.value) return
+        if (!current() || this.loreWorkId !== workId || !row?.value) return
         const v = row.value; this.lorePositions = v.positions || {}
         this.loreTreeDirection = v.treeDirection === 'double' ? 'double' : 'single'
         this.loreTreeEdgeStyle = v.treeEdgeStyle === 'curve' ? 'curve' : 'elbow'
@@ -474,6 +482,7 @@ export const useUiStore = defineStore('ui', {
     },
     async setPref(key, value) {
       if (key === 'skin') return this.setSkin(value)
+      if (key === 'loreGraphStyle') value = normalizeGraphStyles(value)
       if (key === 'writingPaperStyle') return this.setWritingPaperStyle(value)
       if (key === 'glazePainting') return this.setGlazePainting(value)
       if (key === 'pageTransitions') value = normalizePageTransition(value)
@@ -535,6 +544,8 @@ export const useUiStore = defineStore('ui', {
         speedWrites.set(this.$state, speedWrite)
         delete this.prefsDirty[key]
       }
+      const isGraph = key === 'loreGraphStyle'
+      if (isGraph) value = normalizeGraphStyles(value)
       const isFlow = key === 'flowBackground'
       if (isFlow) value = normalizeFlowBackground(value)
       if (key === 'pageTransitions') value = normalizePageTransition(value)
@@ -542,25 +553,26 @@ export const useUiStore = defineStore('ui', {
       this[key] = value
       const current = this[key]
       // 自身也会收到偏好广播。在写入或等待重试期间，旧库值不能覆盖正在预览的颜色。
-      if (isFlow) {
-        flowPreferenceWrites.set(this.$state, current)
+      const tracked = isGraph ? graphStyleWrites : isFlow ? flowPreferenceWrites : null
+      if (tracked) {
+        tracked.set(this.$state, current)
         delete this.prefsDirty[key]
       }
       try {
         await db.appconfig.put({ key, value: plainPref(value) })
       } catch {
         if (speedWrite && speedWrites.get(this.$state) !== speedWrite) return false
-        if (isFlow && this[key] !== current) return false
+        if (tracked && this[key] !== current) return false
         this.prefsSave.pending = true
         this.prefsSave.error = SETTINGS_SAVE_ERROR
         this.prefsDirty[key] = value
         return false
       } finally {
         if (speedWrite) speedWrite.pending = false
-        if (isFlow && flowPreferenceWrites.get(this.$state) === current) flowPreferenceWrites.delete(this.$state)
+        if (tracked && tracked.get(this.$state) === current) tracked.delete(this.$state)
       }
       if (speedWrite && speedWrites.get(this.$state) !== speedWrite) return true
-      if (!isFlow || this[key] === current) delete this.prefsDirty[key]
+      if (!tracked || this[key] === current) delete this.prefsDirty[key]
       if (!Object.keys(this.prefsDirty).length) {
         this.prefsSave.pending = false
         this.prefsSave.error = ''

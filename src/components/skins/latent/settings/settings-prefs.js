@@ -6,6 +6,7 @@
 
 /* 素材：思源宋体/霞鹜文楷/京华老宋体/朝华标题/云游手书/Gothic One 均已本地化（src/assets/fonts） */
 import { normalizeFlowBackground } from '../../../../services/latent/flow-palette.js'
+import { normalizeGraphStyles } from '../../../../services/lore-graph.js'
 
 export const CJK_FONTS = {
   song: { label: '思源宋体', stack: '"Noto Serif SC", "SimSun", serif' },
@@ -101,7 +102,8 @@ export function normalizeSettingsPrefs(p = {}) {
     ...normalizeEditorPrefs(src),
     uiFontScale: normalizeUiFontScale(src.uiFontScale),
     topbarAutoHide: src.topbarAutoHide === true,
-    pageTransitions: normalizePageTransition(src.pageTransitions)
+    pageTransitions: normalizePageTransition(src.pageTransitions),
+    loreGraphStyle: normalizeGraphStyles(src.loreGraphStyle)
   }
 }
 
@@ -133,5 +135,5 @@ export function createSettingsHistory({ limit = SETTINGS_HISTORY_LIMIT } = {}) {
 
 /* 恢复默认外观，不动作品数据与正文。 */
 export function resetAppearancePrefs() {
-  return { ...SETTINGS_DEFAULTS, flowBackground: normalizeFlowBackground() }
+  return { ...SETTINGS_DEFAULTS, flowBackground: normalizeFlowBackground(), loreGraphStyle: normalizeGraphStyles() }
 }

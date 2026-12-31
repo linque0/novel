@@ -37,8 +37,16 @@ function waitForSelection(work, ui, field, id, previous, active, watch, handoff)
   })
 }
 
+// 首次进入设定时工作区会异步恢复偏好，恢复后也要使用同一个阅读位置。
+export function enterLoreReader(ui, id, path) {
+  ui.navigateLore({
+    view: 'detail', rootId: id, rootPath: path.map(n => n.id),
+    activeId: id, selectedId: id, scope: 'set', query: ''
+  })
+}
+
 export async function openReference(work, ui, target, {
-  autosave, watch, nextTick, panel, locked, notify, isCurrent = () => true
+  autosave, watch, nextTick, panel, locked, notify, isCurrent = () => true, reader = false
 }) {
   const owner = work.work, source = work.tab, chapter = work.selChapterId
   const active = () => isCurrent() && work.work === owner && work.tab === source &&
@@ -116,6 +124,10 @@ export async function openReference(work, ui, target, {
         includeAliases: current.includeAliases, matchIndex: current.matchIndex
       })
     } else if (ui.chapterSearch.active) ui.clearChapterSearch()
+  } else if (kind === 'olnode' && reader && ui.skin === 'dsh') {
+    // 从阅读侧栏打开大纲时保留画布相机、展开层级和定位信号。
+    work.outlineView = 'text'
+    work.selOlnodeId = id
   } else if (kind === 'olnode') {
     work.outlineView = 'canvas'
     work.selOlnodeId = id
@@ -130,7 +142,8 @@ export async function openReference(work, ui, target, {
     work.setMubuSet(path[0]?.id)
     ui.loreDetailId = null
     ui.mubuSelectedId = id
-    if (ui.skin === 'dsh') ui.focusLoreNode(id, path)
+    if (ui.skin === 'dsh' && reader) enterLoreReader(ui, id, path)
+    else if (ui.skin === 'dsh') ui.focusLoreNode(id, path)
     else {
       ui.mubuQuery = ''
       for (const ancestor of path.slice(0, -1)) if (ancestor.fold) work.mubuToggleFold(ancestor.id)

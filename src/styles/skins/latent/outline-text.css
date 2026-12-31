@@ -1,0 +1,218 @@
+/* 文本页与画布长文浮窗共用编辑器，仅调整文本页的排版。 */
+#app .ow-workspace .outline-text-head,
+#app .ow-workspace .outline-text-body {
+  --text-gutter: clamp(14px, 3cqi, 36px);
+  --text-inset: max(var(--text-gutter), (100% - 860px) / 2);
+  color: var(--text);
+}
+#app .ow-workspace .outline-text-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  padding: 9px var(--text-gutter);
+  border-bottom: 1px solid var(--border);
+}
+#app .ow-workspace .outline-text-head .ol-path {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+#app .ow-workspace .ol-path :is(span, button) {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#app .ow-workspace .ol-path .ol-book { flex-shrink: 2; }
+#app .ow-workspace .ol-path button {
+  border: none;
+  border-radius: 6px;
+  background: none;
+  padding: 4px 5px;
+}
+#app .ow-workspace .ol-path button:last-child { color: var(--text); font-weight: 500; }
+#app .ow-workspace .outline-text-head :is(.viewtoggle, .ol-read-mode) {
+  position: static;
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 3px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+#app .ow-workspace .outline-text-head :is(.viewtoggle, .ol-read-mode) button {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 4px 13px;
+  background: none;
+  border: none;
+  border-radius: 999px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+#app .ow-workspace .outline-text-head .viewtoggle .on { background: var(--text); color: var(--bg-panel); }
+#app .ow-workspace .outline-text-head .ol-read-mode { border: none; background: none; }
+#app .ow-workspace .outline-text-head .ol-read-mode button { padding-inline: 10px; }
+#app .ow-workspace .ol-read-mode button[aria-pressed="true"] { background: var(--bg-hover); color: var(--text); }
+#app .ow-workspace .ol-read-mode button:hover { color: var(--text); }
+@container (max-width: 500px) {
+  #app .ow-workspace .outline-text-head { gap: 4px; padding-inline: 10px; }
+  #app .ow-workspace .outline-text-head :is(.viewtoggle, .ol-read-mode) button { padding-inline: 7px; }
+  #app .ow-workspace .ol-path > :not(:last-child) { display: none; }
+}
+#app .ow-workspace .outline-text-body {
+  container: outline-text / inline-size;
+  padding: 14px var(--text-inset) 16px !important;
+  scrollbar-width: thin;
+}
+#app .ow-workspace :is(.outline-text-head, .outline-text-body) button { cursor: pointer; }
+#app .ow-workspace .outline-text-body :is(.long-meta, .ol-editor-row, .ol-toolbar) {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px 10px;
+  flex-wrap: wrap;
+}
+#app .ow-workspace .outline-text-body .long-meta { margin-bottom: 5px; line-height: 1.55; }
+#app .ow-workspace .outline-text-body .ol-meta-tag { color: var(--accent); }
+#app .ow-workspace .outline-text-body .source { flex: 0 1 auto; min-width: 0; max-width: 22%; }
+#app .ow-workspace .outline-text-body .ol-meta-actions { display: flex; gap: 5px; }
+#app .ow-workspace .outline-text-body .ol-meta-actions button {
+  display: inline-flex;
+  width: auto;
+  height: auto;
+  flex: none;
+  color: inherit;
+  gap: 4px;
+  align-items: center;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px 10px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+#app .ow-workspace .outline-text-body .ol-kids-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+#app .ow-workspace .outline-text-body .ol-editor-head { flex: 1 1 180px; min-width: 0; margin-bottom: 0; }
+#app .ow-workspace .outline-text-body :is(.ol-title-input, .ol-title-static) {
+  display: block;
+  padding: 3px 0;
+  font: 600 22px/1.6 var(--oc-serif);
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+#app .ow-workspace .outline-text-body .ol-title-input:focus { box-shadow: inset 0 -1px var(--accent); outline: none; }
+#app .ow-workspace .outline-text-body .ol-toolbar { max-width: 100%; gap: 3px; padding: 0; border: 0; background: transparent; }
+#app .ow-workspace .outline-text-body .ol-tb { height: 28px; min-width: 28px; color: var(--text-dim); font-size: 13px; }
+#app .ow-workspace .outline-text-head .ol-path button:hover,
+#app .ow-workspace .outline-text-body :is(.ol-meta-actions button, .ol-tb):is(:hover, [aria-expanded="true"]) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+#app .ow-workspace .outline-text-body .ol-tb-hint { margin: 4px 0; font-size: 12px; color: var(--text-dim); }
+#app .ow-workspace .outline-text-body .ol-editor {
+  margin-top: 8px;
+  padding: 12px 16px;
+  font: 16px/1.95 var(--editor-font, var(--oc-serif));
+  border-radius: 10px;
+  scrollbar-width: thin;
+}
+#app .ow-workspace .outline-text-body .ol-editor:focus { border-color: color-mix(in srgb, var(--accent) 58%, transparent); }
+#app .ow-workspace .ol-editor img {
+  vertical-align: middle;
+  max-width: 100%;
+  height: auto;
+  margin-block: 6px;
+  border-radius: 6px;
+  cursor: zoom-in;
+}
+#app .ow-workspace .ol-editor img:not([width]) { max-height: min(360px, 45vh); }
+#app .ow-workspace .ol-editor img[data-lore-image-hidden="true"] { display: none; }
+#app .ow-workspace .ol-editor img:hover { outline: 1px solid var(--accent); }
+#app .ow-workspace .ol-toolbar .ol-image-add { display: inline-grid; place-items: center; color: var(--accent); }
+#app .ow-workspace .ol-toolbar .ol-image-add[aria-busy="true"] { cursor: progress; }
+#app .ow-workspace .ol-toolbar .ol-tb:disabled { opacity: .44; cursor: default; }
+#app .ow-workspace .ol-toolbar > input[hidden] { display: none; }
+#app .ow-workspace .ol-kid-head .ol-kid-type { flex-shrink: 0; }
+#app .ow-workspace .outline-text-body .ol-kids { min-height: 74px; }
+#app .ow-workspace .outline-text-body .ol-kid { background: transparent; flex: none; }
+#app .ow-workspace .outline-text-body .ol-kid:hover { background: var(--bg-hover); }
+#app .ow-workspace .outline-text-body .ol-neighbor {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 12px;
+  padding: 10px 4px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  text-align: left;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-dim);
+  background: transparent;
+}
+#app .ow-workspace .outline-text-body .ol-neighbor.previous {
+  margin: 0 0 12px;
+  padding: 0 4px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+}
+#app .ow-workspace .ol-neighbor-head { display: flex; gap: 10px; align-items: center; }
+#app .ow-workspace .ol-neighbor-head small { flex: none; font-size: 12px; color: var(--text-faint); }
+#app .ow-workspace .ol-neighbor-head strong { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#app .ow-workspace .ol-neighbor-head svg { margin-left: auto; }
+#app .ow-workspace .ol-neighbor:hover .ol-neighbor-head { color: var(--accent); }
+#app .ow-workspace .ol-excerpt {
+  display: flex;
+  height: 1.65em;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-family: var(--editor-font, var(--oc-serif));
+}
+#app .ow-workspace .ol-neighbor.previous .ol-excerpt { align-items: flex-end; }
+#app .ow-workspace .ol-text-links {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  padding: 6px 4px 0;
+  overflow-x: auto;
+  color: var(--accent);
+  scrollbar-width: thin;
+}
+#app .ow-workspace .ol-text-links button {
+  flex: none;
+  padding: 3px 0;
+  max-width: 18em;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#app .ow-workspace .ol-text-links button:is(:hover, [aria-pressed="true"]) { text-decoration: underline; text-underline-offset: 3px; }
+#app .ow-workspace .ow-left:has(> .lore-peek-panel.docked) > .draft-tree { display: none; }
+#app .ow-workspace .ow-left .lore-peek-panel button { cursor: pointer; }
+#app .ow-workspace .ow-left .lore-peek-panel > footer button {
+  padding-inline: 8px;
+  font-size: 13px;
+  color: var(--lore-primary-ink);
+}
+@container outline-text (max-width: 420px) {
+  #app .ow-workspace .outline-text-body .ol-toolbar { gap: 0; }
+  #app .ow-workspace .outline-text-body .ol-editor { padding: 8px 10px; }
+  #app .ow-workspace .outline-text-body :is(.ol-title-input, .ol-title-static) { font-size: 19px; }
+}

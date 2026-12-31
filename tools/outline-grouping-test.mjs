@@ -80,6 +80,22 @@ test('栏头中心及 79% × 75% 均需命中，带上框外和不可见成员�
   assert.deepEqual(manual.bandIds, ['c'])
 })
 
+test('折叠栏按可见栏头和覆盖比例框选，隐藏成员随栏一次，原始矩形不变', () => {
+  const b = board()
+  b.bands = [band('r', 'row'), band('c', 'col')]
+  b.members = { a: member('r', 'c'), far: member('r') }
+  const l = { ...layer(), foldedBands: ['r', 'c'] }
+  const pick = box => pickContainer(box, l, b)
+  const row = pick(rect(316, 35, -316, -35))
+  assert.deepEqual(row.bandIds, ['r'])
+  assert.deepEqual(row.nodeIds, ['a', 'far'])
+  assert.deepEqual(pick(rect(0, 0, 40, 150)).bandIds, ['c'])
+  assert.equal(pick(rect(0, 0, 315, 34)).kind, 'empty')
+  assert.equal(pick(rect(0, 46, 400, 154)).kind, 'empty')
+  assert.deepEqual(pick(rect(0, 0, 400, 200)).nodeIds, ['a', 'far'])
+  assert.deepEqual(b.bands.map(item => item.rect), [rect(0, 0, 400, 200), rect(0, 0, 400, 200)])
+})
+
 test('完整区域优先，命中父区时排除子区及其内容，折叠看卡片中心', () => {
   const b = board()
   b.areas = [{ id: 'sub', parentAreaId: 'top', scopeId: null }, { id: 'top', scopeId: null }]

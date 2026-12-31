@@ -165,6 +165,22 @@ test('旧稿没留白仍包住卡和栏，嵌套外圈包含子标签，收起�
   assert.ok(folded.outline.w < outer.outline.w)
 })
 
+test('折叠时外圈按窄栏和可见端点计算，保留手绘留白、成员数和展开位置', () => {
+  const { board, cards, pack } = scene()
+  const one = pack(board, '序章', { bandIds: ['r'], foldedBands: ['r'], rect: rect(-12, 40, 524, 71) })
+  const before = structuredClone({ one, cards })
+  const project = (folded) => projectAreas(one, null, cards, [], folded).areas[0]
+  const row = project(['r'])
+  assert.deepEqual(row.box, rect(0, 50, 500, 46))
+  assert.deepEqual(row.outline, rect(-12, 40, 524, 71))
+  assert.equal(row.counts.nodes, 2)
+  assert.deepEqual(project([]).box, rect(0, 50, 610, 200))
+  assert.deepEqual({ one, cards }, before)
+  // 交叉点落在本区域的分栏外，也必须收入外圈。
+  one.bands[1].rect.x = 720
+  assert.deepEqual(project(['r', 'c']).box, rect(0, 50, 756, 46))
+})
+
 test('整包位移从初始真实坐标重算，交叉节点一次，改名与解包不写树或关系', () => {
   const { board, cards, pack } = scene()
   const one = pack(board, '序章', { bandIds: ['r'] })

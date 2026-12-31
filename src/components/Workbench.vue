@@ -25,17 +25,7 @@ import {useStoryStore} from '../stores/story.js'
 const story=useStoryStore()
 import { autosave, SAVE_LABEL } from '../services/autosave.js'
 import { requestWritingPreview } from '../services/writing-preview.js'
-import OutlineCenter from './OutlineCenter.vue'
-import CharacterCenter from './CharacterCenter.vue'
-import MubuView from './MubuView.vue'
-import MubuTree from './MubuTree.vue'
-import SnippetCenter from './SnippetCenter.vue'
-/* 隐现（dsh）皮肤专用的完整工作区：自带面板矩阵 / 画布 / 详情，
- * 仅在 isLatentSkin 为真时渲染，四套旧皮肤仍走上面的 Center 组件。 */
-import LatentOutlineCenter from './skins/latent/outline/OutlineCenter.vue'
-import CharactersWorkspace from './skins/latent/characters/CharactersWorkspace.vue'
-import LoreWorkspace from './skins/latent/lore/LoreWorkspace.vue'
-import SnippetsWorkspace from './skins/latent/snippets/SnippetsWorkspace.vue'
+import views, { prepareWorkspaceTab, scheduleAdjacentViews } from './workspace-views.js'
 import { isLatentSkin } from '../skins/registry'
 /* 隐现皮肤的流动背板（正文/大纲/设定/人物/灵感共用同一个 flow 引擎） */
 import { mountFlowBackdrop } from '../services/latent/flow.js'
@@ -43,8 +33,6 @@ import { flowPaletteKey, resolveFlowPalette } from '../services/latent/flow-pale
 import { flowTransition, runFlowTransition } from '../services/latent/flow-transition.js'
 import RightPanel from './RightPanel.vue'
 import WritingSidePanels from './writing-layout/WritingSidePanels.vue'
-import AiAssistantPanel from './ai/AiAssistantPanel.vue'
-import ShallowDreamPanel from './skins/latent/ai/ShallowDreamPanel.vue'
 const nsPlugin = __NS_PLUGIN__
 import DLinkPopover from './DLinkPopover.vue'
 import InspirationPrompt from './InspirationPrompt.vue'
@@ -61,6 +49,17 @@ import GlazeLightingToggle from './GlazeLightingToggle.vue'
 import { useGlazeMuseum } from '../composables/useGlazeMuseum'
 import { useGlazeDrawers } from '../composables/useGlazeDrawers'
 
+const OutlineCenter = defineAsyncComponent(views.OutlineCenter)
+const CharacterCenter = defineAsyncComponent(views.CharacterCenter)
+const MubuTree = defineAsyncComponent(views.MubuTree)
+const MubuView = defineAsyncComponent(views.MubuView)
+const SnippetCenter = defineAsyncComponent(views.SnippetCenter)
+const LatentOutlineCenter = defineAsyncComponent(views.LatentOutlineCenter)
+const CharactersWorkspace = defineAsyncComponent(views.CharactersWorkspace)
+const LoreWorkspace = defineAsyncComponent(views.LoreWorkspace)
+const SnippetsWorkspace = defineAsyncComponent(views.SnippetsWorkspace)
+const AiAssistantPanel = defineAsyncComponent(() => import('./ai/AiAssistantPanel.vue'))
+const ShallowDreamPanel = defineAsyncComponent(() => import('./skins/latent/ai/ShallowDreamPanel.vue'))
 const work = useWorkStore()
 const ui = useUiStore()
 const { mode: editorMode, switchMode, canEnterMode } = useEditorMode(ui, work)
@@ -92,8 +91,9 @@ let outlineCanvasSeeded = false
 watch(() => latentSkin.value && work.tab === 'outline', (on) => {
   if (!on || outlineCanvasSeeded) return
   outlineCanvasSeeded = true
+  // 在切入时先应用默认值，避免异步覆盖随后指定的「打开大纲文本」。
   if (work.outlineView === 'text') work.outlineView = 'canvas'
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
 const showNotes = computed(() => !!work.activeChapter && !crimson.value && editorMode.value === 'edit' && !modulePopped.value && work.tab === 'chapters')
 /* 目录栏（正文页即章节栏）开合：大纲模块沿用自有开合，其余模块共用 sidePanelOpen */
 const dirVisible = computed(() => (work.tab === 'outline' ? ui.outlineSideOpen : ui.sidePanelOpen))
@@ -151,9 +151,16 @@ function onBookmarkSelect(key) {
 }
 
 const tabs = WORK_NAVIGATION
+let tabRequest = 0
 function selectTab(key) {
+  const request = ++tabRequest
   if (work.tab === key) return flowTransition.cancelPending()
-  void runFlowTransition(() => {
+  const owner = work.work, from = work.tab
+  const loading = prepareWorkspaceTab(key, latentSkin.value)
+  void runFlowTransition(async () => {
+    const ready = !loading || await loading
+    if (request !== tabRequest || work.work !== owner || work.tab !== from) return
+    if (!ready) return msg.error('页面加载失败，请重试')
     ui.loreDetailId = null
     work.tab = key
   }, {
@@ -423,6 +430,13 @@ watch(() => ui.workbenchMode, () => { mountFlow() }, { flush: 'post' })
 watch(() => ui.skin, () => { mountFlow() }, { flush: 'post' })
 watch(() => flowPaletteKey(ui.flowBackground, work.work), applyFlowPalette)
 
+watch([() => work.tab, latentSkin, () => work.work?.id, () => ui.workbenchMode],
+  ([tab, latent, workId, mode], _, onCleanup) => {
+    if (!workId || mode !== 'writing') return
+    onCleanup(scheduleAdjacentViews(tab, latent, () =>
+      !document.hidden && !autosave.composing && !ui.autosave.pending && !ui.autosave.saving &&
+      !ui.autosave.restoring && !ui.autosave.error && !ui.snipPersistence?.pending))
+  }, { immediate: true, flush: 'post' })
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   narrowMq = window.matchMedia('(max-width: 559px)')
@@ -430,6 +444,7 @@ onMounted(() => {
   mountStudioBackdrop()
 })
 onBeforeUnmount(() => {
+  tabRequest++
   window.removeEventListener('keydown', onKeydown)
   narrowMq?.removeEventListener('change', syncNarrowView)
   unmountStudioBackdrop()

@@ -173,7 +173,8 @@ export function searchChapters({
   aliasSuggestion = null,
   includeAliases = false,
   bookmarkedIds = null,
-  includeOccurrences = false
+  includeOccurrences = false,
+  occurrenceLimit = Infinity
 } = {}) {
   const cleanQuery = String(query || '').trim()
   const tokens = parseChapterQuery(cleanQuery)
@@ -219,8 +220,25 @@ export function searchChapters({
 
     const titleHit = highlightTerms.some(term => titleLow.includes(term))
     const volumeHit = Boolean(volumeTitle && highlightTerms.some(term => volLow.includes(term)))
-    const occurrences = findTermOccurrences(plain, highlightTerms)
-    const bodyHitCount = occurrences.length
+    const remaining = Math.max(0, occurrenceLimit - totalHits)
+    let occurrences, bodyHitCount
+    if (Number.isFinite(remaining) && highlightTerms.length === 1) {
+      // 全局搜索需要精确总数，但当前页以外的高频词命中无需逐个分配对象。
+      const term = highlightTerms[0]
+      occurrences = []
+      bodyHitCount = 0
+      for (let from = 0; from < plainLow.length;) {
+        const start = plainLow.indexOf(term, from)
+        if (start < 0) break
+        from = start + term.length
+        if (bodyHitCount < remaining) occurrences.push({ start, end: from, term })
+        bodyHitCount++
+      }
+    } else {
+      occurrences = findTermOccurrences(plain, highlightTerms)
+      bodyHitCount = occurrences.length
+      if (bodyHitCount > remaining) occurrences.length = remaining
+    }
     if (!bodyHitCount && !titleHit && !volumeHit) continue
 
     totalHits += bodyHitCount
@@ -235,7 +253,7 @@ export function searchChapters({
       volumeHit,
       bodyHitCount,
       ...(includeOccurrences ? { occurrences } : {}),
-      excerpts: buildExcerpts(plain, occurrences, 2)
+      excerpts: Number.isFinite(occurrenceLimit) ? [] : buildExcerpts(plain, occurrences, 2)
     })
   }
 

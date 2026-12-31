@@ -68,6 +68,7 @@ const emptyUsage = () => ({
 });
 
 const sessions = new Map();
+const sourceRefreshes = new Map();
 let kbAbort = null;
 
 /**
@@ -1613,10 +1614,24 @@ export const useAiStore = defineStore("ai", {
       const state = await presetRepo.presetState(this.workId);
       await presetRepo.commitState({ ...state, local: {} }, null);
     },
-    async refreshKnowledge() {
+    async refreshKnowledge({ fromSource = false } = {}) {
       const work = useWorkStore();
       if (!work.work || this.workId !== work.work.id) return;
       const workId = this.workId;
+      if (fromSource) {
+        // 单次保存会产生多条通知。只合并短时间内的自动刷新，手动查询不排队。
+        if (!sourceRefreshes.has(workId)) {
+          const run = new Promise(resolve => setTimeout(resolve, 150)).then(() => {
+            sourceRefreshes.delete(workId);
+            if (this.workId === workId && work.work?.id === workId &&
+                useUiStore().experimentalAiEnabled && !useUiStore().autosave.restoring) {
+              return this.refreshKnowledge();
+            }
+          });
+          sourceRefreshes.set(workId, run);
+        }
+        return sourceRefreshes.get(workId);
+      }
       const snap = await knowledgeSnapshot(snapshotWork(work));
       try{
         const projection=await ensureProjection(workId);
@@ -1642,9 +1657,11 @@ export const useAiStore = defineStore("ai", {
       this.kb.total = snap.chapters.length;
       this.kb.stale = snap.stale.length;
       this.kb.missing = snap.missing.length;
-      this.kb.summaries = await db.aisum.where('workId').equals(workId).toArray();
+      const summaries = await db.aisum.where('workId').equals(workId).toArray();
+      if (this.workId !== workId) return;
+      this.kb.summaries = summaries;
       const job = await aiRepo.jobById("knowledge:" + workId);
-      if (job && !kbAbort)
+      if (this.workId === workId && job && !kbAbort)
         this.kb.progress =
           job.status === "running" && job.leaseUntil < Date.now()
             ? { ...job, status: "paused" }

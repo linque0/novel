@@ -39,33 +39,22 @@ const kindLabel = { cite: '引用', volume: '卷' }
 const kindIcon = { cite: 'link', volume: 'rows' }
 const emptyLabel = { event: '（空事件）', note: '（空便签）', cite: '（空引用）', volume: '（空卷）' }
 const card = ref(null)
-const eventTitle = ref(null)
 const titleInputEl = ref(null)
 const bodyInputEl = ref(null)
 const size = shallowRef(null)
-const titleLines = ref(null)
 let observer
 onMounted(() => {
   const frame = card.value.parentElement
-  const measure = () => {
-    const w = frame.offsetWidth
-    const h = frame.offsetHeight
+  const measure = box => {
+    const w = box ? Math.round(box.inlineSize) : frame.offsetWidth
+    const h = box ? Math.round(box.blockSize) : frame.offsetHeight
     if (w && h && (w !== size.value?.w || h !== size.value?.h)) size.value = { w, h }
   }
-  measure()
+  if (!props.rect?.w || !props.rect?.h) measure()
   // The parent can be transitioning to its new size. Measure in canvas pixels,
   // so the same layout works during resize and at every canvas zoom level.
-  observer = new ResizeObserver((entries) => {
-    for (const { target, contentRect } of entries) {
-      if (target === frame) measure()
-      else if (contentRect.height) {
-        const lineHeight = parseFloat(getComputedStyle(target).lineHeight)
-        titleLines.value = Math.round(contentRect.height / lineHeight)
-      }
-    }
-  })
+  observer = new ResizeObserver(([entry]) => measure(entry?.borderBoxSize?.[0]))
   observer.observe(frame, { box: 'border-box' })
-  if (eventTitle.value) observer.observe(eventTitle.value)
 })
 onBeforeUnmount(() => observer?.disconnect())
 watch(() => [props.rect?.w, props.rect?.h], ([w, h]) => {
@@ -79,12 +68,6 @@ const hasSummary = computed(() => (props.editing ? true : Boolean(props.summary 
 const normalizedTags = computed(() => (Array.isArray(props.tags) ? props.tags.filter((t) => t && t.name) : []))
 const visibleTags = computed(() => normalizedTags.value.slice(0, 2))
 const extraTagCount = computed(() => Math.max(0, normalizedTags.value.length - visibleTags.value.length))
-watch(eventTitle, (el, prev) => {
-  if (!observer) return
-  if (prev) observer.unobserve(prev)
-  if (el) observer.observe(el)
-  else titleLines.value = null
-})
 function focusInputEl(el) {
   if (!el) return
   el.focus()
@@ -279,7 +262,7 @@ const bandStyle = (band) => ({
       </div>
       <template v-else>
         <div v-if="hasTitle && layout.title" class="oc-event-title" :style="{ ...bandStyle(layout.title), height: layout.title.height + 'px' }">
-          <div ref="eventTitle" class="oc-fit-title" :title="title">{{ title }}</div>
+          <div class="oc-fit-title" :title="title">{{ title }}</div>
         </div>
         <div v-if="summary && layout.summary" class="oc-fit-summary oc-event-summary"
           :style="{ ...bandStyle(layout.summary), '--card-summary-lines': layout.summary.lines }" :title="summary">{{ summary }}</div>

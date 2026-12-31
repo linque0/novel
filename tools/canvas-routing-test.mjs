@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { routeEdge, pointAtT, projectOnRoute, flattenRoute, shapePorts, trimEdgeD } from '../src/components/outline/canvas-model.js'
 import { CanvasRouteCache } from '../src/components/outline/canvas-route-cache.js'
+import { CanvasRouteCache as LatentCache } from '../src/components/skins/latent/outline/canvas-route-cache.js'
 
 let count = 0
 const test = (name, fn) => { fn(); console.log('PASS', name); count++ }
@@ -117,4 +118,55 @@ test('curved branches separate from the visible host corridor after the shared s
  const shared=samples.slice(1).reduce((n,p,i)=>n+(Math.abs(p.y)<6&&Math.abs(samples[i].y)<6&&p.x<300?Math.abs(p.x-samples[i].x):0),0)
  assert.ok(shared<48,`near-overlapping visible span ${shared}`)
 })
+for (const [skin, Cache] of [['original', CanvasRouteCache], ['latent', LatentCache]]) {
+  test(skin + ' shares snapshots and invalidates additions, removals, moved and blocked paths after gesture rollback', () => {
+    const cache = new Cache(), rect = { id: 'card', x: 400, y: 100, w: 20, h: 20 }
+    const geometry = status => ({ a: {x:0,y:0}, b: {x:200,y:0}, status })
+    const render = list => {
+      const frame = cache.prepare(list)
+      for (const id of ['a','b','blocked']) cache.get(id, 'ports', frame, () => geometry(id === 'blocked' ? 'blocked' : 'ok'))
+      assert.equal(new Set([...cache.entries.values()].map(e => e.obstacles)).size, 1)
+    }
+    render([rect])
+    const saved = new Map(cache.entries)
+    rect.x = 450
+    render([rect])
+    assert.equal(cache.misses, 4)
+    rect.x = 110
+    rect.y = 0
+    render([rect])
+    assert.equal(cache.misses, 7)
+    render([])
+    assert.equal(cache.misses, 10)
+    render([rect])
+    assert.equal(cache.misses, 13)
+    cache.entries = saved
+    render([{ ...rect, x:400, y:100 }])
+    assert.equal(cache.misses, 13)
+    render([{ ...rect, x:110, y:0 }])
+    assert.equal(cache.misses, 16)
+    cache.prune(new Set(['a']))
+    assert.deepEqual([...cache.entries.keys()], ['a'])
+  })
+  test(skin + ' groups equivalent obstacle sets, preserving endpoint containers, clip boundaries and reparenting', () => {
+    const nodes = new Map([['box', {}], ['inner', {parentId:'box'}], ['a',{parentId:'inner'}],
+      ['b',{parentId:'inner'}], ['other', {}], ['x',{parentId:'other'}], ['out', {}]]
+      .map(([id, value]) => [id, {id, ...value}]))
+    const mini = skin === 'latent' ? new Map([['a',{local:true,clipId:'inner'}],
+      ['b',{local:true,clipId:'inner'}], ['x',{local:true,clipId:'other'}]]) : null
+    const rects = [...nodes.values()].map((n,i) => ({id:n.id,x:i*80,y:0,w:60,h:60}))
+    const layers = new Cache().layers(rects, new Set(['box','inner','other']), nodes, mini)
+    const ids = (...args) => layers(...args).rects.map(r => r.id)
+    assert.equal(layers('a','out'), layers('b','out'))
+    assert.deepEqual(ids('a','out'), mini ? ['a','b','other','out'] : ['a','b','other','x','out'])
+    assert.ok(ids('a','inner').includes('inner'))
+    if (mini) {
+      assert.deepEqual(ids('a','b','inner'), ['a','b'])
+      assert.deepEqual(ids('a','x','other'), ['x'])
+    }
+    nodes.get('a').parentId = 'other'
+    assert.ok(ids('a','out').includes('box'))
+    assert.ok(!ids('a','out').includes('other'))
+  })
+}
 console.log(`${count}/${count} routing tests passed`)

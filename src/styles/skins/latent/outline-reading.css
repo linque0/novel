@@ -55,7 +55,7 @@
     600 20px/1.45 'Noto Serif SC',
     'Songti SC',
     serif;
-  max-width: min(16em, 36%);
+  max-width: 12em;
   text-overflow: ellipsis;
   overflow: hidden;
   margin-left: 4px;
@@ -99,6 +99,42 @@
     13px/1.2 'Microsoft YaHei UI',
     sans-serif;
   white-space: nowrap;
+}
+#app .oc-reading .or-view-switch {
+  flex: 0 0 auto;
+  display: inline-flex;
+  gap: 1px;
+  margin-inline: 4px;
+  border-radius: 18px;
+  border: 1px solid var(--or-edge);
+  padding: 2px;
+  background: var(--or-hover);
+}
+#app .oc-reading .or-view-switch button {
+  color: var(--or-ink);
+  border: none;
+  background: transparent;
+  line-height: 1.2;
+  font-family: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  padding: 0 12px;
+  border-radius: 16px;
+  height: 27px;
+  cursor: pointer;
+}
+#app .oc-reading .or-view-switch button[aria-pressed='true'] {
+  color: #302832;
+  background: #f8f5f8;
+  cursor: default;
+  font-weight: 600;
+}
+#app .oc-reading .or-view-switch button[aria-pressed='false']:hover {
+  background: var(--or-hover);
+}
+#app .oc-reading .or-view-switch button:focus-visible {
+  outline: 2px solid var(--or-ink);
+  outline-offset: 2px;
 }
 #app .oc-reading .or-action {
   width: 32px;
@@ -177,6 +213,11 @@
   scrollbar-width: none;
   overscroll-behavior: contain;
 }
+/* 侧栏展开或窗口恢复时，缩放组始终保留右侧位置。 */
+#app .oc-dock-row .oc-dock {
+  width: min(var(--dock-width), 100% - var(--zoom-space) - 8px);
+  left: max(8px, min((100% - var(--dock-width)) / 2, 100% - var(--zoom-space) - var(--dock-width)));
+}
 #app .oc-dock-row .oc-dock button {
   flex-direction: column;
   gap: 4px;
@@ -220,23 +261,32 @@
   left: 16px;
   transform: translateY(-50%);
   display: flex;
-  gap: 14px;
+  gap: 10px;
   color: var(--or-dim);
   font-size: 11px;
 }
 #app .oc-dock-legend span::before {
   content: '';
   display: inline-block;
-  width: 19px;
+  width: 16px;
   vertical-align: middle;
   margin-right: 6px;
   border-top: 2px solid #e3c6a1;
 }
-#app .oc-dock-legend span + span::before {
-  border-color: #9cd6c8;
+#app .oc-dock-legend .foreshadow::before {
+  border-color: #91daca;
   border-top-style: dashed;
 }
+#app .oc-dock-legend .conflict::before {
+  border-color: #f29c91;
+}
+#app .oc-dock-legend .related::before {
+  border-color: #c8c4e4;
+  border-top-style: dotted;
+}
 @container (max-width: 580px) {
+  #app .oc-reading .or-view-switch { margin-inline: 1px; }
+  #app .oc-reading .or-view-switch button { padding-inline: 7px; }
   #app .oc-reading .draft-canvas-head {
     gap: 1px;
     padding-inline: 5px;
@@ -328,6 +378,89 @@
   text-overflow: ellipsis;
   overflow: hidden;
   overflow-wrap: anywhere;
+}
+/* 收起后以剧情和摘要为主。下钻入口和展开开关放在同一排。 */
+#app .oc-reading .oc-container[data-folded-box] {
+  container: outline-frame / size;
+  box-shadow:
+    0 -5px 0 -2px #50434b,
+    0 -6px 0 -2px #ad8f67,
+    0 -10px 0 -5px #50434b,
+    0 -11px 0 -5px #967a5b,
+    0 6px 16px #170e2226;
+}
+#app .oc-reading .oc-container[data-folded-box] .oc-cmeta {
+  padding-right: 99px;
+  min-height: 30px;
+}
+#app .oc-reading .oc-container[data-folded-box] .oc-cchapter {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#app .oc-reading .oc-container[data-folded-box] .oc-inline-toggle,
+#app .oc-reading .oc-container .or-open-scope {
+  position: absolute;
+  z-index: 3;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #f6d49f;
+  top: 6px;
+  right: 34px;
+  font: 500 12px/22px 'Microsoft YaHei UI', sans-serif;
+  padding: 0 4px;
+  height: 23px;
+  cursor: pointer;
+}
+#app .oc-reading .oc-container .or-open-scope {
+  right: 9px;
+  font-size: 16px;
+  width: 24px;
+}
+#app .oc-reading .oc-container[data-folded-box] :is(.oc-inline-toggle,.or-open-scope):hover {
+  background: #ffe3b61a;
+}
+#app .oc-reading .oc-container[data-folded-box] .oc-chead {
+  height: 33px;
+  min-height: 33px;
+}
+#app .oc-reading .oc-container[data-folded-box] .oc-ctitle {
+  font-size: clamp(17px, 9cqw, 22px);
+  font-weight: 600;
+}
+#app .oc-reading .oc-container[data-folded-box] .or-count {
+  font-size: 12px;
+}
+#app .oc-reading .oc-container[data-folded-box] .oc-csummary {
+  height: auto;
+  max-height: calc(var(--digest-lines) * 20px);
+  color: #f2e8e8;
+  font-size: 14px;
+  line-height: 20px;
+  -webkit-line-clamp: var(--digest-lines);
+  white-space: pre-line;
+}
+#app .oc-reading .oc-container[data-folded-box] .oc-csummary-editing {
+  height: max(32px, calc(var(--digest-lines) * 20px));
+  max-height: none;
+}
+@container outline-frame (width < 212px) or (height < 126px) {
+  #app .oc-reading .oc-container[data-folded-box][data-mini-box=closed] .oc-chead {
+    padding-right: 91px;
+  }
+}
+@container outline-frame (width < 182px) {
+  #app .oc-reading .oc-container[data-folded-box] .oc-inline-toggle {
+    font-size: 0;
+    right: 26px;
+  }
+  #app .oc-reading .oc-container[data-folded-box] .oc-inline-toggle::after { content: '+'; font-size: 15px; }
+  #app .oc-reading .oc-container[data-folded-box] .or-open-scope { right: 4px; }
+  #app .oc-reading .oc-container[data-folded-box][data-mini-box=closed] .oc-chead {
+    padding: 0 52px 0 7px;
+  }
 }
 #app .oc-reading .oc-container .oc-cfoot {
   height: 34px;

@@ -4,7 +4,7 @@
  * 并汇集显式关联关系（lorelinks）及跨模块（人物/大纲/画布/正文/灵感）双向引用作为卫星节点（satellites）。
  */
 import { entryCircleGlyphs } from './entry-circles.js'
-import { referenceTargets } from '../../../../../services/lore-core.js'
+import { indexReferenceTargets, referenceTargets } from '../../../../../services/lore-core.js'
 import { characterBiographyText } from '../../../../../services/character-biographies.js'
 import { doublelinkTitle } from '../../../../../services/doublelink-titles.js'
 import { stripTags } from '../../../../../services/wordcount.js'
@@ -49,7 +49,8 @@ function outlineTitle(refId, extras) {
   return doublelinkTitle('outline', { id: refId }, workLike) || '大纲'
 }
 
-export function lorePlanetData(entries = [], relationships = [], characters = [], extras = {}) {
+// 两种样式共用同一套存活端点和跨模块标题。星轨按卫星去重，琉璃保留每条关系的方向与来源。
+export function lorePlanetSources(entries = [], characters = [], extras = {}) {
   const live = new Map(entries.map(entry => [entry.id, entry]))
   const rootIds = new Map()
   for (const entry of entries) {
@@ -64,7 +65,7 @@ export function lorePlanetData(entries = [], relationships = [], characters = []
     for (const id of path) rootIds.set(id, root)
   }
 
-  const sets = [], nodes = [], links = [], satellites = []
+  const sets = [], nodes = []
   const mubuTargets = []
   const workLike = {
     mubu: entries,
@@ -221,6 +222,13 @@ export function lorePlanetData(entries = [], relationships = [], characters = []
     }
   }
 
+  return { sets, nodes, people, rootIds, moduleTargetMap, externalSources, mubuTargets }
+}
+
+export function lorePlanetData(entries = [], relationships = [], characters = [], extras = {}) {
+  const { sets, nodes, people, rootIds, moduleTargetMap, externalSources, mubuTargets } =
+    lorePlanetSources(entries, characters, extras)
+  const links = [], satellites = []
   const seenSatellites = new Map()
   function pushSatellite(nodeId, target, { id, label, description, direction } = {}) {
     if (!rootIds.get(nodeId) || !target?.id || !target.kind) return
@@ -279,8 +287,9 @@ export function lorePlanetData(entries = [], relationships = [], characters = []
   }
 
   // 2. 跨模块传入引用（人物小传 / 总纲卷纲章纲 / 大纲画布节点 / 正文 / 灵感 -> 设定）
+  const mubuIndex = indexReferenceTargets(mubuTargets)
   for (const src of externalSources) {
-    for (const hit of referenceTargets(src, mubuTargets)) {
+    for (const hit of referenceTargets(src, mubuTargets, mubuIndex)) {
       if (hit.kind !== 'mubu' || !rootIds.has(hit.id)) continue
       pushSatellite(hit.id, src.target, {
         label: DEFAULT_INCOMING_REL[src.kind],
@@ -292,10 +301,11 @@ export function lorePlanetData(entries = [], relationships = [], characters = []
   // 3. 设定条目的主动向外引用（设定 -> 人物 / 大纲 / 画布 / 正文 / 灵感）
   const allModuleTargets = [...moduleTargetMap.values()]
   if (allModuleTargets.length) {
+    const moduleIndex = indexReferenceTargets(allModuleTargets)
     for (const entry of entries) {
       if (!rootIds.has(entry.id)) continue
       if (!entry.html && !String(entry.text || '').includes('[[')) continue
-      for (const hit of referenceTargets({ html: entry.html, text: entry.text }, allModuleTargets)) {
+      for (const hit of referenceTargets(entry, allModuleTargets, moduleIndex)) {
         const target = moduleTargetMap.get(`${hit.kind}:${hit.id}`)
         if (!target) continue
         pushSatellite(entry.id, target, {

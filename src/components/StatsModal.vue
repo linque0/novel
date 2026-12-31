@@ -5,7 +5,6 @@ import { useOriginalAppearance } from '../composables/useOriginalAppearance.js'
 const { originalOverlayClass } = useOriginalAppearance()
 import { ref, watch, onBeforeUnmount, nextTick } from 'vue'
 import { NModal, NAlert, NButton } from 'naive-ui'
-import * as echarts from 'echarts'
 import { useUiStore } from '../stores/ui'
 import { useWorkStore } from '../stores/work'
 import { useShelfStore } from '../stores/shelf'
@@ -34,9 +33,11 @@ function cssVar(name, fallback) {
   return v || fallback
 }
 
-async function render() {
+let renderId = 0
+async function render(id) {
   const workId = work.loaded ? work.work?.id : null
-  const logs = await getWordLogs(workId)
+  const [logs, echarts] = await Promise.all([getWordLogs(workId), import('echarts')])
+  if (id !== renderId || !ui.statsOpen) return
   const daily = new Map()
   for (const l of logs) daily.set(l.date, (daily.get(l.date) || 0) + l.delta)
 
@@ -112,17 +113,18 @@ function onResize() {
   heatChart?.resize()
 }
 async function refreshStats() {
+  const id = ++renderId
   loading.value = true
   error.value = ''
   barChart?.clear()
   heatChart?.clear()
   try {
     await nextTick()
-    await render()
+    if (id === renderId) await render(id)
   } catch (e) {
-    error.value = '统计读取失败：' + (e?.message || e)
+    if (id === renderId) error.value = '统计读取失败：' + (e?.message || e)
   } finally {
-    loading.value = false
+    if (id === renderId) loading.value = false
   }
 }
 
@@ -130,15 +132,18 @@ watch(
   () => ui.statsOpen,
   async (open) => {
     if (open) {
+      window.addEventListener('resize', onResize)
       await refreshStats()
-      if (ui.statsOpen) window.addEventListener('resize', onResize)
     } else {
+      renderId++
+      loading.value = false
       window.removeEventListener('resize', onResize)
     }
   }
 )
 watch(() => ui.theme, () => { if (ui.statsOpen) refreshStats() })
 onBeforeUnmount(() => {
+  renderId++
   barChart?.dispose()
   heatChart?.dispose()
   window.removeEventListener('resize', onResize)

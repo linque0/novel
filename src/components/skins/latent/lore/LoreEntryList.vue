@@ -1,21 +1,21 @@
-<!-- 同级条目列（原型 .list-pane）——从 LoreDetail 的 list 列原样拆出的独立 pane：
-     同级条目·N 项 / 集名 / 全部标签 / 条目卡 / 新建条目。
-     收起（data-closed）与细轨由外层 LoreWorkspace 的 aside 负责，本组件只管列内容。 -->
+<!-- 阅读侧栏的同级列表。目录切换和收起由 LoreWorkspace 统一处理。 -->
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import OIcon from '../../../OIcon.vue'
+import ReadingThumb from '../reading/ReadingThumb.vue'
 import LoreWeightIcon from '../../../LoreWeightIcon.vue'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
 import { tagColor } from '../../../../services/tagcolors'
-import { entryWeightMeta } from '../../../../services/lore-weights.js'
 
 const emit = defineEmits(['pick'])
 const work = useWorkStore()
 const ui = useUiStore()
 
-const tagFilter = ref('')
-const node = computed(() => (ui.loreActiveId ? work.mubu.find((n) => n.id === ui.loreActiveId && !n.deletedAt) || null : null))
+const tagFilter = defineModel('tagFilter', { type: String, required: true })
+const list = ref(null)
+const limit = ref(50)
+const node = computed(() => work.mubuIndex.byId.get(ui.loreActiveId))
 /** 同级：有当前条目取它的父层，没有就取设定集列表（换作 B 视图时不至于空列） */
 const allSiblings = computed(() => {
   const n = node.value
@@ -31,11 +31,22 @@ const siblings = computed(() => (tagFilter.value ? allSiblings.value.filter((s) 
 const parentName = computed(() => {
   const n = node.value
   if (!n || !n.parentId) return '顶层条目'
-  const p = work.mubu.find((x) => x.id === n.parentId && !x.deletedAt)
+  const p = work.mubuIndex.byId.get(n.parentId)
   return (p && p.text) || '父条目'
 })
+// 只渲染相邻的一批。打开很深处的条目时也能直接看见选中项。
+const start = ref(0)
+watch([siblings, () => node.value?.id], async ([rows, id]) => {
+  const index = rows.findIndex(row => row.id === id)
+  if (index < start.value || index >= limit.value || !list.value) {
+    start.value = Math.max(0, index - 20)
+    limit.value = start.value + 50
+  }
+  await nextTick()
+  list.value?.querySelector('.selected')?.scrollIntoView({ block: 'nearest' })
+}, { immediate: true })
 function relCountOf(id) {
-  return work.loreLinksOf('mubu', id).length
+  return work.loreLinkSummary.get('mubu:' + id)?.count || 0
 }
 /** 摘要：叶子正文优先——向下最多两层收集「没有子节点」的条目文字；没有叶子才退回子条目标题，再退回父级名 */
 function descOf(n) {
@@ -65,20 +76,17 @@ function tagStyle(t) {
   }
 }
 function goTo(id) {
-  if (!id) return
-  ui.navigateLore({ activeId: id, selectedId: id })
-  emit('pick', id)
+  if (id) emit('pick', id)
 }
 function build() {
   const n = node.value
   if (!n) return
   work.mubuCheckpoint()
   const row = work.mubuAdd(n.parentId || null, n.id, '新节点')
-  if (row) ui.loreActiveId = row.id
-}
-/** 收起整列（宽度交给 lore-layout.js 压到 40px 细轨） */
-function collapse() {
-  ui.setPref('loreListClosed', true)
+  if (row) {
+    tagFilter.value = ''
+    goTo(row.id)
+  }
 }
 </script>
 
@@ -88,7 +96,6 @@ function collapse() {
       <div class="lore-detail-context">同级条目<span class="lore-detail-dot" />{{ siblings.length }} 项</div>
       <div class="lore-detail-list-title">
         <h2 :title="parentName">{{ parentName }}</h2>
-        <button class="lore-icon" type="button" title="收起条目列表" aria-label="收起条目列表" @click="collapse"><OIcon name="caret-right" :size="14" /></button>
       </div>
       <div class="lore-detail-filter">
         <OIcon name="rows" :size="12" />
@@ -98,9 +105,10 @@ function collapse() {
         </select>
       </div>
     </header>
-    <div class="lore-detail-entries">
+    <div ref="list" class="lore-detail-entries">
+      <button v-if="start > 0" class="lore-btn block" type="button" @click="start = Math.max(0, start - 50)">查看前面的条目</button>
       <button
-        v-for="s in siblings"
+        v-for="s in siblings.slice(start, limit)"
         :key="s.id"
         type="button"
         class="lore-detail-entry"
@@ -113,6 +121,7 @@ function collapse() {
             <LoreWeightIcon v-if="work.mubuEntryWeight(s) !== 'standard'" :weight="work.mubuEntryWeight(s)" :size="12" class="lore-inline-wi" />
             <span>{{ (s.text || '').trim() || '（空节点）' }}</span>
           </h3>
+          <ReadingThumb :node="s" />
           <OIcon v-if="node && s.id === node.id" name="caret-right" :size="12" />
         </div>
         <p class="lore-detail-desc">{{ descOf(s) }}</p>
@@ -124,6 +133,7 @@ function collapse() {
           <span>{{ relCountOf(s.id) }} 关联</span>
         </div>
       </button>
+      <button v-if="siblings.length > limit" class="lore-btn block" type="button" @click="limit += 50">查看更多条目</button>
       <p v-if="!siblings.length" class="lore-detail-tiny" style="padding: 16px 20px">这一层没有匹配的条目</p>
     </div>
     <footer class="lore-detail-list-bottom">

@@ -8,6 +8,7 @@ import { autosave, SAVE_LABEL } from '../services/autosave.js'
 import { popOut } from '../services/panelwindows'
 import { SKINS, isLatentSkin } from '../skins/registry'
 import { APP_NAVIGATION, WORK_NAVIGATION } from './app-navigation'
+import { prepareWorkspaceTab } from './workspace-views.js'
 import { desktopSmallIcon } from '../services/desktop-brand.js'
 import DreamModeEntries from './agent/DreamModeEntries.vue'
 /* 隐现皮肤顶栏右簇的统计圆钮（与插件版同一个组件） */
@@ -29,6 +30,10 @@ const ui = useUiStore()
 const work = useWorkStore()
 const nsPlugin = __NS_PLUGIN__
 const latent = computed(() => isLatentSkin(ui.skin))
+function prepareTab(item) {
+  if (props.hasWork && !props.navigationLabel && !props.busy && item.key !== props.active)
+    void prepareWorkspaceTab(item.key, latent.value)
+}
 const brandSuffix = computed(() => SKINS.find(skin => skin.id === ui.skin)?.label || '幻流')
 const navItems = computed(() => (latent.value
   ? APP_NAVIGATION.filter(item => item.key !== 'settings')
@@ -126,10 +131,22 @@ function title(item) {
   if (props.active !== 'shelf' || ['shelf', 'settings'].includes(item.key)) return item.label
   return props.hasWork ? `打开《${props.targetTitle}》的${item.label}` : '请先创建或选择作品'
 }
-watch(() => [props.active, ui.skin], async () => {
-  await nextTick()
-  nav.value?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-})
+watch(() => [props.active, ui.skin], (_, __, onCleanup) => {
+  const root = nav.value
+  const active = root?.querySelector('[aria-current="page"]')
+  if (!active) return
+  // 模块刚挂载时避免强制同步布局，只在当前标签被横向裁剪时滚动。
+  const observer = new IntersectionObserver(([entry]) => {
+    observer.disconnect()
+    const bounds = entry?.rootBounds
+    if (!bounds || !active.isConnected || !active.hasAttribute('aria-current')) return
+    const rect = entry.boundingClientRect
+    if (rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5)
+      active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, { root })
+  observer.observe(active)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
 </script>
 
 <template>
@@ -146,7 +163,7 @@ watch(() => [props.active, ui.skin], async () => {
       </button>
       <nav ref="nav" class="app-topnav" :role="navigationLabel ? 'tablist' : undefined" :aria-label="navigationLabel || '功能模块'">
         <slot name="navigation">
-        <button v-for="item in navItems" :key="item.key" type="button" class="app-topnav-item" :data-nav="item.key" :class="{ active: active === item.key }" :aria-current="active === item.key ? 'page' : undefined" :aria-haspopup="canSplit(item.key) ? 'menu' : undefined" :disabled="disabled(item.key)" :title="title(item) + (canSplit(item.key) ? '（右键拆窗）' : '')" @click="navigate(item.key)" @contextmenu="showSplitMenu($event, item)" @keydown.shift.f10="showSplitMenu($event, item)">{{ item.label }}</button>
+        <button v-for="item in navItems" :key="item.key" type="button" class="app-topnav-item" :data-nav="item.key" :class="{ active: active === item.key }" :aria-current="active === item.key ? 'page' : undefined" :aria-haspopup="canSplit(item.key) ? 'menu' : undefined" :disabled="disabled(item.key)" :title="title(item) + (canSplit(item.key) ? '（右键拆窗）' : '')" @pointerenter="prepareTab(item)" @focus="prepareTab(item)" @click="navigate(item.key)" @contextmenu="showSplitMenu($event, item)" @keydown.shift.f10="showSplitMenu($event, item)">{{ item.label }}</button>
         </slot>
       </nav>
       <NDropdown v-if="!navigationLabel && latent && mainWindow" trigger="manual" placement="bottom-start"

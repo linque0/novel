@@ -3,7 +3,7 @@ import { emptyBoard } from '../../../../services/outline-board.js'
 import { relationTransaction } from '../../../outline/canvas-relations.js'
 import { planGroup } from '../../../../services/outline-grouping.js'
 import { pickContainer } from './outline-selection.js'
-import { hitBands, projectFoldedCells, ROW_FOLD, COL_FOLD } from './outline-bands.js'
+import { bandDropZone, hitBands, visibleBandRect } from './outline-bands.js'
 import { packArea, areaPath, projectAreas } from './outline-areas.js'
 import {
   composeScene,
@@ -46,31 +46,20 @@ export function useBoardData(work, reading, scopeId, layout, live, rectOf, previ
       return rect ? [{ ...rect, id: n.id, n, open: layout.value.mini.views.has(n.id) }] : []
     })
   )
-  const areas = computed(() => projectAreas(board.value, scopeId.value, cards.value, closed.value))
+  const areas = computed(() =>
+    projectAreas(board.value, scopeId.value, cards.value, closed.value, folded.value, live.value)
+  )
   const bands = computed(() =>
     board.value.bands.filter((b) => isSameLayer(b, scopeId.value) && !areas.value.hiddenBands.includes(b.id))
   )
-  const cells = computed(() =>
-    projectFoldedCells(
-      board.value,
-      scopeId.value,
-      cards.value,
-      folded.value,
-      live.value,
-      areas.value.hiddenBands
-    )
-  )
+  const cells = computed(() => areas.value.cells)
   const scene = computed(() =>
     composeScene(live.value, layout.value, scopeId.value, areas.value, cells.value)
   )
   const bounds = computed(() => [
     ...areas.value.bounds,
     ...cells.value.pins,
-    ...bands.value.map((b) =>
-      folded.value.includes(b.id)
-        ? { ...b.rect, ...(b.axis === 'row' ? { h: ROW_FOLD } : { w: COL_FOLD }) }
-        : b.rect
-    )
+    ...bands.value.map((b) => visibleBandRect(b, folded.value.includes(b.id)))
   ])
   return { current, board, folded, closed, cards, areas, bands, cells, scene, bounds }
 }
@@ -98,6 +87,7 @@ export function useOutlineBoard(ctx) {
   const areaRef = ref(null),
     bandRef = ref(null)
   const source = shallowRef(null)
+  const dropZone = shallowRef(null)
   const tool = ref(''),
     box = shallowRef(null),
     draft = shallowRef(null),
@@ -114,7 +104,15 @@ export function useOutlineBoard(ctx) {
       (!features.value.bands && current.value.bands.length > 0)
   )
   const warn = (msg) => window.$msg?.warning(msg)
-  const pick = computed(() => draft.value || (viewMulti.value ? multiPick.value : null))
+  // 只保留显式选中的栏和区域。点选卡由 picked 管理，随栏成员随时按当前归属重算。
+  const pick = computed(() => {
+    if (draft.value) return draft.value
+    if (!viewMulti.value || !multiPick.value) return null
+    const { bandIds, areaIds, rect } = multiPick.value
+    const nodeIds = [...picked].filter((id) => !scene.value.hidden.has(id))
+    const selection = pickContainer(null, { ...layer(null), bandIds, areaIds, nodeIds }, current.value)
+    return selection?.kind === 'area' ? { ...selection, rect } : null
+  })
   const hints = computed(() => {
     if (!tool.value) return ''
     const band = tool.value !== 'container'
@@ -177,6 +175,7 @@ export function useOutlineBoard(ctx) {
     box.value = null
     draft.value = null
     multiPick.value = null
+    dropZone.value = null
   }
   function begin(kind, from = null) {
     const cancel = tool.value === kind
@@ -203,11 +202,21 @@ export function useOutlineBoard(ctx) {
     if (!ok) warn('布局已变化或当前不可编辑，请重新选择')
     return ok
   }
+  const available = computed(() =>
+    bands.value.map((b) => (folded.value.includes(b.id) ? { ...b, off: true } : b))
+  )
+  function dropHit(n, rect, skip) {
+    if (skip || !n || !rect || !reading.value || !bands.value.length || (n.parentId || null) !== scopeId.value)
+      return null
+    return hitBands(available.value, center(rect), current.value.members[n.id])
+  }
+  function previewDrop(n, rect, skip = false) {
+    const hit = dropHit(n, rect, skip || disabled.value)
+    dropZone.value = hit ? bandDropZone(available.value, center(rect), hit) : null
+  }
   function membership(n, rect, altKey = false) {
-    const old = current.value
-    if (!reading.value || !bands.value.length || altKey || (n.parentId || null) !== scopeId.value) return old
-    const available = bands.value.map((b) => (folded.value.includes(b.id) ? { ...b, off: true } : b))
-    return boardMembership(old, n.id, hitBands(available, center(rect), old.members[n.id]))
+    const hit = dropHit(n, rect, altKey)
+    return hit ? boardMembership(current.value, n.id, hit) : current.value
   }
   // 拖入已平移或缩放的自由容器时，落点中心转换到局部坐标。只提交一次父级与位置变化。
   function dropInside(n, host, rect) {
@@ -252,6 +261,7 @@ export function useOutlineBoard(ctx) {
         scopeId: scopeId.value,
         areas: areas.value.areas,
         hiddenBands: areas.value.hiddenBands,
+        foldedBands: folded.value,
         cards: cards.value.filter((c) => !scene.value.hidden.has(c.id))
       }
     return {
@@ -267,19 +277,47 @@ export function useOutlineBoard(ctx) {
         .map((i) => toLocalCard({ ...i.rect, id: i.node.id, n: i.node }, (p) => ctx.miniLocalPoint(host, p)))
     }
   }
-  function multi(rect) {
+  // 右键删栏、解除打包或收起上级后，旧 ID 不能阻止剩余对象继续多选。
+  watch([current, closed], () => {
+    const previous = multiPick.value
+    if (!previous) return
+    const bandIds = previous.bandIds.filter((id) => bands.value.some((b) => b.id === id))
+    const areaIds = previous.areaIds.filter((id) => areas.value.areas.some((a) => a.id === id))
+    if (bandIds.length === previous.bandIds.length && areaIds.length === previous.areaIds.length) return
+    multiPick.value = bandIds.length || areaIds.length ? { bandIds, areaIds, rect: null } : null
+  }, { flush: 'sync' })
+  function toggleBand(id) {
+    if (disabled.value || !features.value.areas || tool.value || !bands.value.some((b) => b.id === id)) return
+    if (!viewMulti.value) {
+      const selected = work.selOlnodeId
+      ctx.resetSelection()
+      if (selected && scene.value.layer.some((n) => n.id === selected)) picked.add(selected)
+      viewMulti.value = true
+    }
+    activeMiniId.value = null
+    const bandIds = toggle(multiPick.value?.bandIds || [], id)
+    const areaIds = multiPick.value?.areaIds || []
+    multiPick.value = bandIds.length || areaIds.length ? { bandIds, areaIds, rect: null } : null
+  }
+  function multi(rect, previous = null) {
     if (!features.value.areas) return
-    const selected = pickContainer(rect, layer(null), current.value)
-    multiPick.value = selected?.kind === 'area' ? selected : null
+    const selected = pickContainer(rect, {
+      ...layer(null), bandIds: previous?.bandIds, areaIds: previous?.areaIds
+    }, current.value)
+    multiPick.value = selected?.kind === 'area'
+      ? { bandIds: selected.bandIds, areaIds: selected.areaIds, rect: previous ? null : selected.rect }
+      : null
     return selected
   }
   function group(selection, options = {}) {
     if (disabled.value || !selection) return
     if (selection.kind === 'area') {
       if (source.value) return warn('分支只能连到故事节点，请避开栏头重新画框')
-      if (!features.value.areas) return warn('当前预览阶段未启用区域打包')
+      if (!features.value.areas) return warn('当前画布不支持区域打包')
       const prev = current.value
-      const next = packArea(prev, { ...selection, cards: cards.value, projection: areas.value }, '新区域')
+      const next = packArea(prev, {
+        ...selection, cards: cards.value, closedIds: closed.value, foldedBands: folded.value
+      }, '新区域')
       if (next === prev || !commit({ board: next })) return
       const id = next.areas.at(-1).id
       ctx.resetSelection()
@@ -324,7 +362,7 @@ export function useOutlineBoard(ctx) {
     })
   }
   function groupSelected(options = {}) {
-    if (multiPick.value) return group(multiPick.value, options)
+    if (multiPick.value) return group(pick.value, options)
     if (picked.size < 2) return warn('请在本层多选至少两个模块')
     group(pickContainer(null, { ...layer(null), nodeIds: [...picked] }, current.value), {
       autoFrame: true,
@@ -432,9 +470,12 @@ export function useOutlineBoard(ctx) {
     foldBand,
     foldArea,
     areaAction,
+    dropZone,
+    previewDrop,
     membership,
     dropInside,
     attach,
+    toggleBand,
     multi,
     multiPick,
     groupSelected,

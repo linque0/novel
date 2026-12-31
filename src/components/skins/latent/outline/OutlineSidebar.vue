@@ -11,14 +11,28 @@ import { useAiStore } from '../../../../stores/ai'
 import { targetById } from '../../../../services/doublelinks'
 import { STATUS } from './outline-paper'
 import { scopeStats, nodeStats, scopePathIds } from './outline-scope.js'
+import { useOutlineEditor } from './useOutlineEditor'
+import { searchOutlineRows } from './outline-search.js'
 
 import { OUTLINE_LAYOUT_KEY } from './outline-layout.js'
 const outlineWorkspace=inject(OUTLINE_LAYOUT_KEY,null)
 const leaveText = inject('outlineLeaveText', null)
 const work = useWorkStore()
+const editor = useOutlineEditor()
 const ui = useUiStore()
 const ai = useAiStore()
-const q = ref('')
+const canvasQuery = ref('')
+const textQuery = outlineWorkspace?.textQuery || ref('')
+const textMode = computed(() => outlineWorkspace && work.outlineView === 'text')
+const q = computed({
+  get: () => textMode.value ? textQuery.value : canvasQuery.value,
+  set: value => { if (textMode.value) textQuery.value = value; else canvasQuery.value = value }
+})
+const searchingText = computed(() => textMode.value && !!textQuery.value.trim())
+const searchInput = ref(null)
+const resultsList = ref(null)
+const pageSize = 40
+const resultLimit = ref(pageSize)
 const typeFilter = ref('全部')
 const showBroken = ref(false)
 const typeManage = ref(false)
@@ -26,7 +40,8 @@ const newTypeName = ref('')
 const advancedOpen = ref(false)
 const treeState = ref(new Map())
 const bookStats = computed(() => scopeStats(work.liveOlnodes(), null))
-const nodeCount = computed(() => work.liveOlnodes().length)
+const nodes = computed(() => work.liveOlnodes())
+const nodeCount = computed(() => nodes.value.length)
 const bookMark = computed(() => Array.from(work.work?.title || '故事').filter(c => /[\p{L}\p{N}]/u.test(c)).slice(0,2))
 const bookSubtitle = computed(() => work.liveVolumes.find(v => v.id === work.selVolumeId)?.title || work.liveVolumes[0]?.title || '故事大纲')
 const treeIsOpen = n => treeState.value.has(n.id) ? treeState.value.get(n.id) : !n.fold
@@ -42,7 +57,7 @@ function home() {
     work.canvasFocusTick++
   })
 }
-watch(() => work.work?.id, () => { treeState.value = new Map(); q.value = ''; typeFilter.value = '全部' })
+watch(() => work.work?.id, () => { treeState.value = new Map(); canvasQuery.value = textQuery.value = ''; typeFilter.value = '全部' })
 const statsOf = n => nodeStats(work.liveOlnodes(), n.id)
 
 const customTypes = computed(() => work.olTypes)
@@ -52,6 +67,8 @@ const canvasScopeId = computed(() => {
   if (!id) return null
   return work.liveOlnodes().some((n) => n.id === id && n.kind === 'container') ? id : null
 })
+const readOnly = computed(() => !!editor.reason())
+const addBlocked = computed(() => readOnly.value || !!editor.reason(editor.find(canvasScopeId.value)))
 /* 当前层直接子项已包含在故事结构树里：进入容器时自动展开当前容器及其祖先。 */
 watch([canvasScopeId, () => work.work?.id], ([id]) => {
   if (!id) return
@@ -60,7 +77,8 @@ watch([canvasScopeId, () => work.work?.id], ([id]) => {
   next.set(id, true)
   treeState.value = next
 }, { immediate: true })
-function addType() {
+function addType(event) {
+  if (readOnly.value || event?.isComposing || event?.keyCode === 229) return
   const t = work.olTypeAdd(newTypeName.value)
   if (t) newTypeName.value = ''
 }
@@ -79,12 +97,10 @@ const TYPE_META = {
 }
 const TYPES = computed(() => ['全部', '事件', '便签', '引用', '文本框', '容器', '章节', '卷', ...customTypes.value.map((t) => t.name)])
 
-function chapterOf(n) {
-  return n.kind === 'anchor' ? work.chapters.find((c) => c.id === n.refId && !c.deletedAt) : null
-}
-function volumeOf(n) {
-  return n.kind === 'volume' ? work.volumes.find((v) => v.id === n.refId && !v.deletedAt) : null
-}
+const chapters = computed(() => new Map(work.chapters.filter(c => !c.deletedAt).map(c => [c.id, c])))
+const volumes = computed(() => new Map(work.volumes.filter(v => !v.deletedAt).map(v => [v.id, v])))
+const chapterOf = n => n.kind === 'anchor' ? chapters.value.get(n.refId) : null
+const volumeOf = n => n.kind === 'volume' ? volumes.value.get(n.refId) : null
 function labelOf(n) {
   if (n.kind === 'anchor') return chapterOf(n)?.title || '（已删章节）'
   if (n.kind === 'volume') return volumeOf(n)?.title || n.title || '（已删卷）'
@@ -93,7 +109,7 @@ function labelOf(n) {
     const target = t ? targetById(t[1], t[2]) : null
     return n.title || target?.title || '（未选择目标）'
   }
-  return n.title || (n.text || '').split('\n').find((x) => x.trim())?.trim().slice(0, 20) || '（空模块）'
+  return n.title || n.text?.trimStart().split('\n', 1)[0].trim().slice(0, 20) || '（空模块）'
 }
 function typeLabel(n) {
   if (n.kind === 'anchor') return '章节'
@@ -104,7 +120,14 @@ function typeIcon(n) {
   return TYPE_META[n.kind]?.icon || '◆'
 }
 
+const summaryOf = n => ({
+  n, label: labelOf(n), type: typeLabel(n), mtype: n.mtype || '',
+  tags: Array.isArray(n.tags) ? n.tags : []
+})
+
+// 桌面故事树不展示逐行诊断与关系计数，避免在筛选时反复扫描全书。
 const metaOf = (n, depth) => {
+  if (outlineWorkspace) return { ...summaryOf(n), depth }
   const ch = chapterOf(n)
   const broken = work.olBroken
   const isTail = broken.tails.some((t) => t.id === n.id)
@@ -131,12 +154,11 @@ const metaOf = (n, depth) => {
 
 const modules = computed(() => {
   const kw = q.value.trim().toLowerCase()
-  const nodes = work.liveOlnodes()
   const match = (m) =>
     (typeFilter.value === '全部' || m.type === typeFilter.value || m.mtype === typeFilter.value) &&
     (!kw || m.label.toLowerCase().includes(kw) || m.tags.some((t) => t.toLowerCase().includes(kw)))
   const byParent = new Map()
-  for (const n of nodes) {
+  for (const n of nodes.value) {
     const p = n.parentId || null
     if (!byParent.has(p)) byParent.set(p, [])
     byParent.get(p).push(n)
@@ -154,7 +176,7 @@ const modules = computed(() => {
   // 搜索 / 筛选时补充被折叠容器隐藏的匹配项（平铺呈现，带所属容器前缀）
   if (kw || typeFilter.value !== '全部') {
     const seen = new Set(out.map((m) => m.n.id))
-    for (const n of nodes) {
+    for (const n of nodes.value) {
       if (seen.has(n.id)) continue
       const m = metaOf(n, 0)
       if (match(m)) out.push(m)
@@ -165,28 +187,84 @@ const modules = computed(() => {
 
 const brokenCount = computed(() => work.olBroken.tails.length + work.olBroken.missing.length)
 
+const searchRows = computed(() => {
+  const rows = nodes.value.map(summaryOf)
+  const titles = new Map(rows.map(row => [row.n.id, row.label]))
+  for (const row of rows) row.parentLabel = titles.get(row.n.parentId)
+  return rows
+})
+const results = computed(() => searchOutlineRows(searchRows.value, textQuery.value, typeFilter.value, resultLimit.value))
+watch([textQuery, typeFilter], () => {
+  resultLimit.value = pageSize
+  if (resultsList.value) resultsList.value.scrollTop = 0
+})
+function clearQuery() {
+  textQuery.value = ''
+  searchInput.value?.focus()
+}
+function searchKey(event) {
+  if (!searchingText.value || event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    return clearQuery()
+  }
+  if (event.key === 'Enter' && event.target === searchInput.value) {
+    event.preventDefault()
+    if (results.value.hits.length) return pick(results.value.hits[0])
+  }
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+  event.preventDefault()
+  const items = [...resultsList.value.querySelectorAll('.ol-text-hit .tree-name, .ol-text-more')]
+  const current = items.indexOf(event.target)
+  const next = current + (event.key === 'ArrowDown' ? 1 : -1)
+  if (next < 0) searchInput.value.focus()
+  else items[next]?.focus()
+}
+
 function pick(m) {
+  const fromSearch = searchingText.value
   return navigate(() => {
     work.selOlnodeId = m.n.id
-    work.canvasFocusTick++
+    // 文本搜索只滚动编辑器。主动点击普通目录仍保留原有的画布定位行为。
+    if (fromSearch) outlineWorkspace.textLocate.value++
+    else work.canvasFocusTick++
+    if (textMode.value && outlineWorkspace.narrow?.value) outlineWorkspace.close('left')
     if(!outlineWorkspace)work.outlineView = 'canvas'
   }, m.n)
 }
-function rename(m) {
-  /* Electron 不支持 window.prompt（实测抛异常），改用弹窗输入 */
-  renameState.value = { show: true, id: m.n.id, value: m.label }
+function rowOptions(m, withAi = false) {
+  const disabled = !!editor.reason(m.n) || !work.olnodeCanWrite(m.n)
+  return [
+    { key: 'rename', label: '重命名', disabled: disabled || m.n.kind === 'anchor' },
+    ...(withAi && ui.experimentalAiEnabled ? [{ key: 'ai', label: '发送给恍然梦', disabled: !ai.ready }] : []),
+    { key: 'remove', label: '删除', disabled }
+  ]
 }
-function confirmRename() {
+function rename(m) {
+  if (m.n.kind === 'anchor' || editor.reason(m.n) || !work.olnodeCanWrite(m.n)) return
+  /* Electron 不支持 window.prompt（实测抛异常），改用弹窗输入 */
+  renameState.value = { show: true, owner: work.work, node: m.n, title: m.n.title, label: m.label, value: m.label }
+}
+function confirmRename(event) {
   const r = renameState.value
-  if (!r.value.trim()) return
-  work.olnodeSetTitle(r.id, r.value.trim())
-  renameState.value = { show: false, id: null, value: '' }
+  if (!r.show || event?.isComposing || event?.keyCode === 229 || renameBlocked.value) return
+  const title = r.value.trim()
+  if (!title) return
+  if (title !== r.title && title !== r.label.trim()) {
+    work.olnodeSetTitle(r.node.id, title, { recordUndo: true })
+  }
+  r.show = false
 }
 function remove(m) {
+  if (editor.reason(m.n)) return
   const hasKids = work.olnodeChildren(m.n.id).length
   if (hasKids && !window.confirm(`删除「${m.label}」及其 ${hasKids} 个子条目？`)) return
   if (!hasKids && !window.confirm(`删除「${m.label}」？`)) return
-  return navigate(() => work.olnodeRemove(m.n.id), m.n)
+  return navigate(() => {
+    if (editor.reason(m.n)) return
+    if (work.olnodeRemove(m.n.id) === false) window.$msg?.warning('无法删除，请检查子项和关联模块是否已在其他窗口打开')
+  }, m.n)
 }
 
 /* 附带选中大纲节点并打开对话。 */
@@ -199,22 +277,30 @@ function aiPlan(m) {
 const structuralModules = computed(()=>modules.value.filter(m=>!['note','cite','anchor'].includes(m.n.kind)))
 const auxiliaryModules = computed(()=>modules.value.filter(m=>['note','cite','anchor'].includes(m.n.kind)))
 const draftAddOptions = computed(()=>[
- ...['event','note','cite','textbox','anchor','volume','container'].map(key=>({key,label:'添加'+({event:'事件',note:'便签',cite:'引用',textbox:'文本框',anchor:'章节',volume:'卷',container:'容器'})[key]})),
+ ...['event','note','cite','textbox','anchor','volume','container'].map(key=>({key,disabled:addBlocked.value,label:'添加'+({event:'事件',note:'便签',cite:'引用',textbox:'文本框',anchor:'章节',volume:'卷',container:'容器'})[key]})),
  {type:'divider',key:'divider'},{key:'filters',label:'类型筛选与管理'},{key:'broken',label:'断线检查 · '+brokenCount.value},{key:'collapse',label:'收起故事结构'}
 ])
 async function draftAction(key){
  if(key==='collapse')outlineWorkspace.close('left')
  else if(key==='filters')advancedOpen.value=!advancedOpen.value
  else if(key==='broken')showBroken.value=!showBroken.value
- else return navigate(async () => {
+ else if (!addBlocked.value) return navigate(async () => {
+  if (addBlocked.value) return
   const owner = work.work
   if(work.outlineView!=='canvas'){work.outlineView='canvas';await nextTick()}
-  if (work.work !== owner || work.tab !== 'outline' || work.outlineView !== 'canvas') return
+  if (work.work !== owner || work.tab !== 'outline' || work.outlineView !== 'canvas' || addBlocked.value) return
   outlineWorkspace.actions.value?.add(key)
  })
 }
 
-const renameState = ref({ show: false, id: null, value: '' })
+const renameState = ref({ show: false, value: '' })
+const renameBlocked = computed(() => {
+  const r = renameState.value
+  if (!r.show) return ''
+  if (work.work !== r.owner || r.node.title !== r.title || r.node.kind === 'anchor') return '模块已变化，请重新打开'
+  return editor.reason(r.node) || (!work.olnodeCanWrite(r.node) ? '当前模块只读' : '')
+})
+watch(() => work.work, () => { renameState.value = { show: false, value: '' } })
 
 onMounted(() => {
   if (!ai.loaded) ai.loadSettings() // 保障入口置灰判定基于已装载的配置（幂等）
@@ -230,14 +316,30 @@ onMounted(() => {
      </button>
      <NDropdown trigger="click" :options="draftAddOptions" @select="draftAction"><button type="button" aria-label="添加模块"><Glyph name="plus" :size="16"/></button></NDropdown>
    </div>
-   <label v-if="nodeCount" class="tree-search"><Glyph name="search" :size="14"/><input v-model="q" placeholder="搜索事件、标签、章节…" aria-label="侧栏搜索模块"/></label>
-   <div v-if="advancedOpen" class="draft-tree-filters"><button v-for="t in TYPES" :key="t" type="button" :aria-pressed="typeFilter===t" @click="typeFilter=t">{{t}}</button><input v-model="newTypeName" placeholder="新类型名称" @keydown.enter="addType"/><button type="button" @click="addType">添加类型</button><button v-for="t in customTypes" :key="t.name" type="button" @click="work.olTypeRemove(t.name)">移除 {{t.name}}</button></div>
+   <div v-if="nodeCount || searchingText" class="tree-search" :class="{ 'ol-text-search': textMode }" @keydown="searchKey" @click.self="searchInput?.focus()">
+     <Glyph name="search" :size="14"/>
+     <input ref="searchInput" v-model="q" :placeholder="textMode ? '搜索标题、正文、标签…' : '搜索事件、标签、章节…'" aria-label="侧栏搜索模块"/>
+     <button v-if="searchingText" class="ol-text-clear" type="button" aria-label="清除大纲搜索" title="清除搜索（Esc）" @click="clearQuery"><OIcon name="close" :size="12"/></button>
+   </div>
+   <div v-if="advancedOpen" class="draft-tree-filters"><button v-for="t in TYPES" :key="t" type="button" :aria-pressed="typeFilter===t" @click="typeFilter=t">{{t}}</button><input v-model="newTypeName" :disabled="readOnly" placeholder="新类型名称" @keydown.enter="addType"/><button type="button" :disabled="readOnly" @click="addType">添加类型</button><button v-for="t in customTypes" :key="t.name" type="button" :disabled="readOnly" @click="work.olTypeRemove(t.name)">移除 {{t.name}}</button></div>
    <button v-if="nodeCount" type="button" class="tree-topline" @click="home">全书情节 <span class="count">{{nodeCount}}</span></button>
-   <div class="draft-tree-scroll" aria-label="故事结构树">
+   <div v-if="searchingText" ref="resultsList" class="draft-tree-scroll ol-text-results" aria-label="大纲搜索结果" @keydown="searchKey">
+     <p class="ol-text-count" role="status">{{ results.count ? '找到 ' + results.count + ' 项' : '没有匹配的模块' }}</p>
+     <div v-for="m in results.hits" :key="m.n.id" class="tree-item ol-text-hit" :class="{selected: work.selOlnodeId === m.n.id}" :data-story-id="m.n.id">
+       <button type="button" class="tree-name" :title="'定位：' + m.label" @click="pick(m)">
+         <small>{{ m.parentLabel ? m.type + ' · ' + m.parentLabel : m.type }}</small>
+         <span><template v-for="(part,i) in m.heading" :key="i"><mark v-if="part.mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+         <span v-if="m.excerpt.length" class="ol-text-excerpt"><template v-for="(part,i) in m.excerpt" :key="i"><mark v-if="part.mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+       </button>
+       <NDropdown trigger="click" :options="rowOptions(m)" @select="key=>key==='rename'?rename(m):remove(m)"><button class="tree-row-more" type="button" :aria-label="m.label+'的操作'">⋯</button></NDropdown>
+     </div>
+     <button v-if="results.count > resultLimit" type="button" class="ol-text-more" @click="resultLimit += pageSize">显示更多结果</button>
+   </div>
+   <div v-else class="draft-tree-scroll" aria-label="故事结构树">
     <div v-for="m in structuralModules" :key="m.n.id" class="tree-item" :class="{selected:work.selOlnodeId===m.n.id,'tree-container':m.n.kind==='container'}" :data-story-id="m.n.id" :style="{'--depth':m.depth}">
      <button v-if="m.n.kind==='container'" type="button" class="tree-fold" :aria-label="(treeIsOpen(m.n)?'收起':'展开')+m.label+'结构'" :aria-expanded="treeIsOpen(m.n)" @click="toggleTree(m.n)"><Glyph name="chevron" :size="11"/></button><Glyph v-else :name="m.n.kind==='event'?'event':m.n.kind==='textbox'?'text':m.n.kind" :size="12"/>
      <button type="button" class="tree-name" :title="'定位：'+m.label" @click="pick(m)">{{m.label}}</button>
-     <NDropdown trigger="click" :options="[{key:'rename',label:'重命名'},{key:'remove',label:'删除'}]" @select="key=>key==='rename'?rename(m):remove(m)"><button class="tree-row-more" type="button" :aria-label="m.label+'的操作'">⋯</button></NDropdown>
+     <NDropdown trigger="click" :options="rowOptions(m)" @select="key=>key==='rename'?rename(m):remove(m)"><button class="tree-row-more" type="button" :aria-label="m.label+'的操作'">⋯</button></NDropdown>
     </div>
     <p v-if="!structuralModules.length && !auxiliaryModules.length" class="draft-tree-empty">{{ nodeCount ? '没有匹配的模块' : '暂无故事模块' }}</p>
     <template v-if="auxiliaryModules.length">
@@ -258,10 +360,10 @@ onMounted(() => {
       <div class="ol-side-section"><span>故事结构</span><span>{{ bookStats.total ? bookStats.done + ' / ' + bookStats.total : '0' }} 事件</span></div>
       <label class="ol-story-search"><OIcon name="search" :size="13" /><input v-model="q" placeholder="查找模块…" aria-label="侧栏搜索模块" /><button type="button" :aria-expanded="advancedOpen" title="类型筛选与管理" @click.prevent="advancedOpen = !advancedOpen"><OIcon name="gear" :size="13" /></button></label>
       <div v-if="advancedOpen" class="ol-story-filters">
-        <div class="ol-typefilter"><button v-for="t in TYPES" :key="t" type="button" class="om-chip" :class="{on:typeFilter===t}" :aria-pressed="typeFilter===t" @click="typeFilter=t">{{ t }}</button><button class="om-chip" type="button" title="管理自定义类型" :aria-expanded="typeManage" @click="typeManage=!typeManage"><OIcon name="plus" :size="11" /> 类型</button></div>
-        <div v-if="typeManage" class="ol-type-manage">
+        <div class="ol-typefilter"><button v-for="t in TYPES" :key="t" type="button" class="om-chip" :class="{on:typeFilter===t}" :aria-pressed="typeFilter===t" @click="typeFilter=t">{{ t }}</button><button class="om-chip" type="button" title="管理自定义类型" :disabled="readOnly" :aria-expanded="typeManage && !readOnly" @click="typeManage=!typeManage"><OIcon name="plus" :size="11" /> 类型</button></div>
+        <div v-if="typeManage && !readOnly" class="ol-type-manage">
           <div v-for="t in customTypes" :key="t.name" class="ol-type-row"><span class="om-mtype" :style="{color:t.color,borderColor:t.color}">{{ t.name }}</span><button class="ol-op" :title="'删除类型 '+t.name" @click="work.olTypeRemove(t.name)"><OIcon name="close" :size="11" /></button></div>
-          <div class="ol-type-row"><input v-model="newTypeName" class="rp-input" placeholder="新类型名…" @keyup.enter="addType" /><button class="ol-op" title="添加类型" @click="addType"><OIcon name="plus" :size="11" /></button></div>
+          <div class="ol-type-row"><input v-model="newTypeName" class="rp-input" placeholder="新类型名…" @keydown.enter="addType" /><button class="ol-op" title="添加类型" @click="addType"><OIcon name="plus" :size="11" /></button></div>
         </div>
       </div>
       <div class="ol-story-tree" aria-label="故事结构树">
@@ -270,7 +372,7 @@ onMounted(() => {
           <button class="ol-tree-name" type="button" :title="'定位：'+m.label" @click="pick(m)">{{ m.label }}</button>
           <span v-if="canvasScopeId===m.n.id" class="ol-tree-current">本层</span>
           <span v-if="m.n.kind==='container'" class="ol-tree-count">{{ statsOf(m.n).total }}</span><i v-else class="ol-tree-state" :class="m.n.status || ''" :title="STATUS[m.n.status] || m.type"></i>
-          <NDropdown trigger="click" :options="[{key:'rename',label:'重命名'},...(ui.experimentalAiEnabled?[{key:'ai',label:'发送给恍然梦',disabled:!ai.ready}]:[]),{key:'remove',label:'删除'}]" @select="key=>key==='rename'?rename(m):key==='ai'?aiPlan(m):remove(m)"><button class="ol-tree-more" type="button" :aria-label="m.label+'的操作'" @click.stop>⋯</button></NDropdown>
+          <NDropdown trigger="click" :options="rowOptions(m, true)" @select="key=>key==='rename'?rename(m):key==='ai'?aiPlan(m):remove(m)"><button class="ol-tree-more" type="button" :aria-label="m.label+'的操作'" @click.stop>⋯</button></NDropdown>
         </div>
         <p v-if="!modules.length" class="ol-side-empty">{{ q || typeFilter!=='全部'?'没有匹配的模块。':'使用画布工具条添加模块，开始搭建故事。' }}</p>
       </div>
@@ -279,10 +381,38 @@ onMounted(() => {
 
   </div>
     <NModal v-model:show="renameState.show" preset="dialog" title="重命名模块">
-      <NInput v-model:value="renameState.value" placeholder="模块名称" @keyup.enter="confirmRename" />
+      <NInput v-model:value="renameState.value" :readonly="!!renameBlocked" placeholder="模块名称" @keydown.enter.stop="confirmRename" />
+      <p v-if="renameBlocked" role="status">{{ renameBlocked }}</p>
       <template #action>
         <NButton size="small" @click="renameState.show = false">取消</NButton>
-        <NButton size="small" type="primary" @click="confirmRename">确定</NButton>
+        <NButton size="small" type="primary" :disabled="!!renameBlocked || !renameState.value.trim()" @click="confirmRename">确定</NButton>
       </template>
     </NModal>
 </template>
+
+<style>
+#app .draft-tree .ol-text-search:focus-within { border-color: var(--accent); }
+#app .draft-tree .ol-text-clear { flex: none; display: grid; place-items: center; padding: 3px; }
+#app .draft-tree .ol-text-clear:hover { color: var(--accent); }
+#app .draft-tree .ol-text-count { margin: 0 0 6px; color: var(--text-dim); font-size: 12px; }
+#app .draft-tree .ol-text-hit { height: auto; padding-block: 7px; gap: 4px; }
+#app .draft-tree .ol-text-hit .tree-name { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+#app .draft-tree .ol-text-hit .tree-name > * { overflow: hidden; text-overflow: ellipsis; line-height: 1.5; }
+#app .draft-tree .ol-text-hit .tree-name:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+#app .draft-tree .ol-text-hit small { color: var(--text-dim); font-size: 11px; }
+#app .draft-tree .ol-text-excerpt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+#app .draft-tree .ol-text-hit mark {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--text);
+  border-radius: 2px;
+}
+#app .draft-tree .ol-text-more { width: 100%; padding: 8px; color: var(--text-dim); font-size: 12px; }
+</style>

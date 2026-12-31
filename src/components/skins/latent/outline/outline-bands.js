@@ -16,6 +16,12 @@ export const COL_HEAD = 54
 export const ROW_FOLD = 46
 export const COL_FOLD = 50
 
+// 收展只改变画布占位，命中、外圈和适应视野共用它，拖动仍使用原矩形。
+export function visibleBandRect(band, folded) {
+  if (!folded) return band.rect
+  return band.axis === 'row' ? { ...band.rect, h: ROW_FOLD } : { ...band.rect, w: COL_FOLD }
+}
+
 export function bandStyle(axis, input = {}) {
   const row = axis === 'row'
   const ink = row ? '#a47039' : '#407e7b'
@@ -51,6 +57,17 @@ export function hitBands(bands, center, overrides = {}) {
     out[key] = prior && hit(prior) ? prior.id : (pool.findLast(hit)?.id ?? null)
   }
   return out
+}
+
+// 自由横纵栏不一定贯穿彼此。只画实际相交的部分，手动锁在远处的轴不高亮。
+export function bandDropZone(bands, center, hit) {
+  const target = (id) => bands.find((b) => b.id === id && !b.off && contains(b.rect, center))?.rect
+  const row = target(hit.rowId), col = target(hit.colId)
+  if (!row || !col) return row || col || null
+  const x = Math.max(row.x, col.x), y = Math.max(row.y, col.y)
+  const w = Math.min(row.x + row.w, col.x + col.w) - x
+  const h = Math.min(row.y + row.h, col.y + col.h) - y
+  return { x, y, w, h }
 }
 
 export function addBand({ board, scopeId, cards }, axis, rect, id) {
@@ -232,15 +249,18 @@ function layoutStrip(band, list) {
   let left = start
   let group = []
   function flush(right) {
+    if (!group.length) return
     const span = Math.max(0, right - left)
     const slot = Math.max(22, span / group.length)
-    const length = Math.min(124, slot - 6)
+    // 紧凑时也为真实连线的两端箭头留空，空间充足时仍就近对齐原卡中心。
+    const gap = Math.min(22, slot / 3)
+    const length = Math.min(124, slot - gap)
     let cursor = left
     group.forEach((pin, i) => {
-      const limit = right - (length + 6) * (group.length - i)
+      const limit = right - (length + gap) * (group.length - i)
       pin[pos] = clamp(pin[pos] - length / 2, cursor, Math.max(cursor, limit))
       pin[dim] = length
-      cursor = pin[pos] + length + 6
+      cursor = pin[pos] + length + gap
     })
     group = []
   }
@@ -300,7 +320,7 @@ function traceRelations(byId, owners) {
   }
 }
 
-export function projectFoldedCells(board, scopeId, cards, folded, nodes, hiddenBands = []) {
+export function projectFoldedCells(board, scopeId, cards, folded, nodes, hiddenBands = [], hiddenIds) {
   const result = { pins: [], anchors: new Map(), hiddenIds: new Set() }
   const off = new Set(folded),
     hidden = new Set(hiddenBands)
@@ -310,17 +330,17 @@ export function projectFoldedCells(board, scopeId, cards, folded, nodes, hiddenB
   )
   if (!bands.size) return result
   const hiddenAreas = new Set(board.bands.filter((b) => hidden.has(b.id) && b.areaId).map((b) => b.areaId))
-  const byId = new Map(
+  const byId = nodes && new Map(
     nodes.filter((n) => !n.deletedAt && (!n.workId || n.workId === board.workId)).map((n) => [n.id, n])
   )
   const cells = new Map(),
     strips = new Map(),
     owners = new Map()
   for (const card of cards) {
-    const n = byId.get(card.id)
+    const n = byId ? byId.get(card.id) : card.n
     if (!local(n, board, scopeId)) continue
     const m = board.members[n.id]
-    if (!m || card.areaHidden || hiddenAreas.has(m.areaId)) continue
+    if (!m || card.areaHidden || hiddenIds?.has(n.id) || hiddenAreas.has(m.areaId)) continue
     const row = bands.get(m.rowId),
       col = bands.get(m.colId)
     const r = row?.axis === 'row' ? row : null
@@ -365,6 +385,6 @@ export function projectFoldedCells(board, scopeId, cards, folded, nodes, hiddenB
       result.hiddenIds.add(n.id)
     }
   }
-  if (owners.size) traceRelations(byId, owners)
+  if (owners.size && byId) traceRelations(byId, owners)
   return result
 }

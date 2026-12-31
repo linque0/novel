@@ -12,6 +12,13 @@ export function projectGraph(bundle, docs, decisions = []) {
   const live = (t) => (bundle[t] || []).filter((r) => !r.deletedAt && (!r.workId || r.workId === workId))
   const docMap=new Map(docs.filter(d=>d.sourceType!=='outlineconnection').map((d)=>[d.sourceTable+':'+d.sourceId,d]))
   const docFor = (t, id) => docMap.get(t+':'+id)
+  const byDocId = new Map(docs.map(d => [d.id, d]))
+  const rows = new Map()
+  const sourceOf = doc => {
+    const table = doc.sourceTable
+    if (!rows.has(table)) rows.set(table, new Map((bundle[table] || []).map(r => [r.id, r])))
+    return rows.get(table).get(doc.sourceId)
+  }
   const addEntity = (kind, row, type, title) => {
     const id = `${type}:${row.id}`, doc = docFor(type === 'character' ? 'characters' : 'mubu', row.id)
     entities.push({ id, workId, kind, name: title, aliases: String(row.aliases || '').split(/[、，,\s/]+/).filter(Boolean), refType: type, refId: row.id,
@@ -24,7 +31,7 @@ export function projectGraph(bundle, docs, decisions = []) {
     edges.push({ id, workId, fromId, toId, kind, label, semanticClass, docId: doc?.id, chapterId: doc?.meta.chapterId || null,
       dependencies: doc?.deps || [], temporalStatus: semanticClass === 'fact' ? 'chapter' : 'unknown', ...details })
   }
-  for(const entity of entities)if(entity.docId)edge(entity.id,entity.docId,'profile',docs.find((d)=>d.id===entity.docId))
+  for(const entity of entities)if(entity.docId)edge(entity.id,entity.docId,'profile',byDocId.get(entity.docId))
   for (const r of live('relations')) {
     const d = docFor('relations',r.id)
     if (d) edge('character:' + r.fromId, 'character:' + r.toId, 'relationship', d, r.label)
@@ -54,7 +61,7 @@ export function projectGraph(bundle, docs, decisions = []) {
   const titleTargets=new Map()
   for(const d of docs) {
     if(d.sourceType==='outlineconnection')continue
-    const row=(bundle[d.sourceTable]||[]).find(r=>r.id===d.sourceId)
+    const row=sourceOf(d)
     const alias=['outline','olnode'].includes(d.sourceType)?doublelinkTitle('outline',{id:d.meta.refId||d.sourceId},bundle):row?doublelinkTitle(d.sourceType,row,bundle):''
     for(const title of new Set([d.title,alias].filter(Boolean).map(t=>normalizeText(t,'text').toLowerCase()))) {
       if(!titleTargets.has(title))titleTargets.set(title,[])
@@ -68,7 +75,7 @@ export function projectGraph(bundle, docs, decisions = []) {
   }
   for (const doc of docs) {
     if(doc.sourceType==='outlineconnection')continue
-    const source=(bundle[doc.sourceTable]||[]).find((r)=>r.id===doc.sourceId)
+    const source=sourceOf(doc)
     const raw=[source?.content,source?.html,source?.text,...(source?.textboxes||[]).map((b)=>b.text)].filter(Boolean).join('\n')
     if(doc.sourceType==='snippet')for(const link of source?.aiLinks||[]) {
       const targets=targetDocs(link.type,link.id)
@@ -86,7 +93,7 @@ export function projectGraph(bundle, docs, decisions = []) {
       else issues.push({type:targets.length?'ambiguous-doublelink':'missing-doublelink',sourceId:doc.sourceId,title:match[1]})
     }
     if (doc.meta.parentId) {
-      const parent = docs.find((d) => d.sourceType === doc.sourceType && d.sourceId === doc.meta.parentId)
+      const parent = docFor(doc.sourceTable, doc.meta.parentId)
       if (parent) edge(doc.id, parent.id, 'parent', doc)
     }
     if (doc.meta.refId) {

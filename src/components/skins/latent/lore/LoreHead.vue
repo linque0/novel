@@ -6,18 +6,29 @@ import OIcon from '../../../OIcon.vue'
 import LoreBreadcrumbs from './LoreBreadcrumbs.vue'
 import { useWorkStore } from '../../../../stores/work'
 import { useUiStore } from '../../../../stores/ui'
-defineProps({ compact: Boolean, galaxy: Object })
+const props = defineProps({ compact: Boolean, galaxy: Object })
 const emit = defineEmits(['view', 'new', 'navigate', 'history', 'galaxy-center'])
 const work = useWorkStore(), ui = useUiStore()
+const views = [
+  { id: 'write', label: '节点大纲' },
+  { id: 'detail', label: '阅读视图' },
+  { id: 'map', label: '视觉导图' }
+]
 const current = computed(() => work.mubuIndex.byId.get(ui.loreView === 'write' ? ui.loreRootId : ui.loreActiveId))
+const reading = computed(() => ui.loreView === 'detail')
 const all = computed(() => ui.loreScope === 'all' && ui.loreView === 'write')
 const title = computed(() => ui.loreView === 'map' ? '视觉导图' : all.value ? '全部条目' : current.value?.text || '世界设定')
 const path = computed(() => all.value ? [] : work.mubuPath(current.value?.id).filter(n => !n.deletedAt))
+// 作品名返回星系总览，「全部设定」保留原来的回大纲动作。沿用路径栏的宽度测量和折叠菜单。
+const galaxyPath = computed(() => [
+  { id: null, text: work.work?.title || '条目总览' },
+  ...props.galaxy.path.map(({ id, title }) => ({ id, text: title }))
+])
 const childCount = computed(() => work.mubuChildren(current.value?.id).length)
 const descendantCount = computed(() => work.mubuDescendants(current.value?.id).length)
 </script>
 <template>
-  <header class="lore-head lore-free-head" :class="{ 'lore-head--compact': compact, 'lore-head--map': ui.loreView === 'map' }">
+  <header class="lore-head lore-free-head" :class="{ 'lore-head--compact': compact, 'lore-head--reading': reading, 'lore-head--galaxy': galaxy, 'lore-head--map': ui.loreView === 'map' }">
     <div class="lore-head-main">
       <div class="lore-crumbs lore-free-crumbs">
         <div class="lore-history">
@@ -29,30 +40,62 @@ const descendantCount = computed(() => work.mubuDescendants(current.value?.id).l
         <button type="button" class="lore-crumb-nav" :aria-current="all ? 'page' : undefined"
           :title="all ? '返回顶部' : '返回全部设定并定位当前节点'" @click="emit('navigate', null)">全部设定</button>
         <LoreBreadcrumbs v-if="!galaxy && path.length" :path="path" @navigate="emit('navigate', $event)" />
-        <nav v-if="galaxy" class="lore-galaxy-crumbs" aria-label="星系层级">
-          <button v-if="galaxy.path.length" type="button" @click="emit('galaxy-center', null)">{{ work.work?.title || '条目总览' }}</button>
-          <span v-else aria-current="location">{{ work.work?.title || '条目总览' }}</span>
-          <template v-for="(item, index) in galaxy.path" :key="item.id">
-            <i aria-hidden="true">›</i>
-            <span v-if="index === galaxy.path.length - 1" aria-current="location">{{ item.title }}</span>
-            <button v-else type="button" @click="emit('galaxy-center', item.id)">{{ item.title }}</button>
-          </template>
-        </nav>
+        <LoreBreadcrumbs v-if="galaxy" class="lore-galaxy-crumbs" aria-label="星系层级"
+          :path="galaxyPath" @navigate="emit('galaxy-center', $event)" />
       </div>
-      <template v-if="galaxy">
-        <h1 class="lore-h1">{{ galaxy.title }}</h1>
-        <p v-if="galaxy.stats" class="lore-meta">{{ galaxy.stats }}</p>
-      </template>
-      <h1 v-else class="lore-h1">{{ title }}</h1>
-      <div v-if="!galaxy" class="lore-meta"><template v-if="all">{{ work.mubuIndex.live.length }} 个节点</template><template v-else-if="current">{{ childCount }} 个子节点 <i>·</i> {{ descendantCount }} 个后代节点 <span v-if="current.tags?.length"><i>·</i> {{ current.tags.join(' / ') }}</span></template><template v-else>自由记录与整理你的世界</template></div>
+      <h1 v-if="!galaxy && !reading" class="lore-h1">{{ title }}</h1>
+      <div v-if="!galaxy && !reading" class="lore-meta"><template v-if="all">{{ work.mubuIndex.live.length }} 个节点</template><template v-else-if="current">{{ childCount }} 个子节点 <i>·</i> {{ descendantCount }} 个后代节点 <span v-if="current.tags?.length"><i>·</i> {{ current.tags.join(' / ') }}</span></template><template v-else>自由记录与整理你的世界</template></div>
     </div>
-    <div class="lore-head-actions"><nav class="lore-switch" role="tablist" aria-label="设定视图"><button v-for="v in [{ id: 'write', label: '节点大纲' }, { id: 'detail', label: '阅读视图' }, { id: 'map', label: '视觉导图' }]" :key="v.id" role="tab" :aria-selected="ui.loreView === v.id" :class="{ on: ui.loreView === v.id }" :data-lore-view="v.id" @click="emit('view', v.id)">{{ v.label }}</button></nav><button class="lore-icon lore-links-toggle" :class="{ active: ui.loreLinksOpen }" :aria-pressed="ui.loreLinksOpen" aria-label="链接与引用" title="链接与引用" @click="ui.loreLinksOpen = !ui.loreLinksOpen"><OIcon name="link" :size="15" /></button><button v-if="ui.loreView === 'write'" class="lore-btn primary" aria-label="新建节点" @click="emit('new')"><OIcon name="plus" :size="12" /><span class="lore-new-long">新建节点</span><span class="lore-new-short" aria-hidden="true">新建</span></button>
+    <div class="lore-head-actions">
+      <nav class="lore-switch" role="tablist" aria-label="设定视图">
+        <button v-for="v in views" :key="v.id" role="tab" :aria-selected="ui.loreView === v.id"
+          :class="{ on: ui.loreView === v.id }" :data-lore-view="v.id" @click="emit('view', v.id)">{{ v.label }}</button>
+      </nav>
+      <select v-if="galaxy || reading" class="lore-graph-view-picker" aria-label="设定视图" :value="ui.loreView"
+        @change="emit('view', $event.target.value)">
+        <option v-for="v in views" :key="v.id" :value="v.id">{{ v.label }}</option>
+      </select>
+      <button class="lore-icon lore-links-toggle" :class="{ active: ui.loreLinksOpen }" :aria-pressed="ui.loreLinksOpen"
+        aria-label="链接与引用" title="链接与引用" @click="ui.loreLinksOpen = !ui.loreLinksOpen"><OIcon name="link" :size="15" /></button>
+      <button v-if="ui.loreView === 'write'" class="lore-btn primary" aria-label="新建节点" @click="emit('new')">
+        <OIcon name="plus" :size="12" /><span class="lore-new-long">新建节点</span><span class="lore-new-short">新建</span>
+      </button>
+      <slot v-if="reading" name="reading-tools" />
       <slot name="map-tools" />
     </div>
   </header>
 </template>
 
 <style scoped>
+/* 阅读页把标题、统计移到书页，固定栏只承担导航。折叠依据主栏宽度，兼顾引用面板和字体缩放。 */
+.lore-head.lore-free-head.lore-head--reading {
+  container: reader-head / inline-size;
+  min-height: 48px;
+  height: auto;
+  padding: 6px clamp(10px, 1.3vw, 20px);
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+.lore-head.lore-free-head.lore-head--reading > .lore-head-main { flex: 1 1 0; min-width: 0 }
+.lore-head.lore-free-head.lore-head--reading > .lore-head-actions {
+  flex: none;
+  width: auto;
+  padding: 0;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+.lore-head.lore-free-head.lore-head--reading .lore-switch { order: 0; width: auto; flex: none }
+.lore-head--reading .lore-switch button { white-space: nowrap }
+@container reader-head (max-width: 630px) {
+  .lore-head.lore-free-head.lore-head--reading .lore-switch { display: none }
+  .lore-head--reading .lore-graph-view-picker { display: block; color: var(--lore-ink-strong); background: var(--lore-hover) }
+}
+@container reader-head (max-width: 350px) {
+  .lore-head--reading .lore-crumb-nav { display: none }
+  .lore-head--reading .lore-graph-view-picker { padding-inline: 1px }
+}
+
 /* The extra map controls are part of the header, so the header owns their height. */
 .lore-head.lore-free-head.lore-head--map {
   height: auto;
@@ -86,27 +129,36 @@ const descendantCount = computed(() => work.mubuDescendants(current.value?.id).l
   border-radius: 999px;
 }
 
-.lore-head--map .lore-galaxy-crumbs {
-  display: flex;
+.lore-head.lore-free-head.lore-head--galaxy {
+  container: graph-head / inline-size;
+  min-height: 46px;
+  flex-wrap: nowrap;
   align-items: center;
-  flex-wrap: wrap;
-  flex: 1 1 10rem;
-  min-width: 0;
-  max-height: 4.5em;
-  overflow: auto;
-  gap: 4px 6px;
+  gap: 10px;
+  padding: 6px clamp(12px, 1.2vw, 20px);
 }
-
-.lore-galaxy-crumbs :is(button, [aria-current]) {
-  min-width: 0;
-  max-width: min(100%, 18em);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lore-head--map .lore-galaxy-crumbs [aria-current] {
+.lore-head.lore-head--galaxy > .lore-head-main { flex: 1 1 0 }
+.lore-head.lore-free-head.lore-head--galaxy > .lore-head-actions { flex: none; width: auto }
+.lore-graph-view-picker {
+  display: none;
+  grid-area: 1 / 1;
+  padding: 5px 7px;
+  border: 1px solid rgb(255 255 255 / .18);
+  border-radius: 20px;
+  font: inherit;
+  font-size: 11px;
   color: var(--canvas-title);
+  background: var(--canvas-control);
+}
+.lore-graph-view-picker option { color: CanvasText; background: Canvas }
+@container graph-head (max-width: 530px) {
+  .lore-head.lore-free-head.lore-head--galaxy .lore-switch { display: none }
+  .lore-graph-view-picker { display: block }
+}
+.lore-head--galaxy .lore-galaxy-crumbs :deep(.current) { color: var(--canvas-title) }
+@container graph-head (max-width: 630px) {
+  .lore-head.lore-head--galaxy .lore-switch button { padding-inline: 7px }
+  .lore-head.lore-head--galaxy > .lore-head-actions { column-gap: 4px }
 }
 
 .lore-head.lore-head--map .lore-h1 {
@@ -203,7 +255,7 @@ const descendantCount = computed(() => work.mubuDescendants(current.value?.id).l
 }
 
 @media (max-width: 559px) {
-  .lore-head.lore-head--map > .lore-head-actions {
+  .lore-head.lore-head--map:not(.lore-head--galaxy) > .lore-head-actions {
     flex-basis: 100%;
     width: 100%;
   }

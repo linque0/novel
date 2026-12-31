@@ -65,6 +65,58 @@ test('主相机独立，缩放锚点与多层逆变换误差小于一屏幕像�
   assert.deepEqual(outer, saved)
 })
 
+test('加减按钮以本框中心为锚点，适应能找回移出视口的内容，不写入其他视野', async () => {
+  const {zoomMini, worldToMini, fitMiniCamera} = await api()
+  const saved = {frame:{x:-9000, y:420, z:.7}, other:{x:0, y:22, z:1}}
+  const before = structuredClone(saved)
+  const rows = [box, ...cards.slice(0, 3)]
+  const view = layout(rows, {miniViews:saved}).mini.views.get(box.id)
+  const {rect, camera, bounds} = view
+  const center = {x:rect.x + rect.w/2, y:rect.y + rect.h/2}
+  const local = worldToMini(center, rect, camera)
+  for (const factor of [.85, 1.18, .0001, 200]) {
+    const next = zoomMini(camera, rect, null, factor)
+    assert.equal(next.z, Math.min(2.6, Math.max(.01, camera.z * factor)))
+    const p = worldToMini(center, rect, next)
+    assert.ok(Math.hypot(local.x-p.x, local.y-p.y) < 1e-6)
+  }
+  assert.ok(view.items.every(i => !i.visible))
+  const miniViews = {frame:fitMiniCamera(rect, bounds)}
+  assert.ok(layout(rows, {miniViews}).mini.items.every(i => i.visible))
+  assert.deepEqual(saved, before)
+})
+
+test('右键新增以小画布局部点为中心，仅吸附新增项，拒绝框外落点', async () => {
+  const {miniInsertPosition, miniToWorld} = await api()
+  const rows = [box, ...cards.slice(0, 2)]
+  const before = structuredClone(rows)
+  const view = layout(rows, {miniViews:{frame:{x:210,y:-44,z:.4}}}).mini.views.get(box.id)
+  const p = miniToWorld({x:-310,y:200}, view.rect, view.camera)
+  const size = {w:178, h:128}
+  const snap = v => Math.round(v / 10) * 10
+  assert.deepEqual(miniInsertPosition(view, p, size, snap), {canvasX:-400,canvasY:140})
+  assert.equal(miniInsertPosition(view, {...p,x:view.rect.x-1}, size, snap), null)
+  assert.deepEqual(rows, before)
+})
+
+test('内部标题和摘要组字时让输入法处理按键，普通回车、提交、取消各自独立', async () => {
+  const {miniEditAction} = await api()
+  for (const tagName of ['INPUT', 'TEXTAREA']) {
+    const target = {tagName}
+    const enter = {target, key:'Enter'}
+    for (const key of ['Enter','Escape']) {
+      assert.equal(miniEditAction({target,key,ctrlKey:true,isComposing:true}), 'ime')
+      assert.equal(miniEditAction({target,key,metaKey:true,keyCode:229}), 'ime')
+      assert.equal(miniEditAction({target:{tagName,composing:true}, key}), 'ime')
+    }
+    assert.equal(miniEditAction(enter), tagName === 'INPUT' ? 'body' : null)
+    assert.equal(miniEditAction({...enter,ctrlKey:true}), 'commit')
+    assert.equal(miniEditAction({...enter,metaKey:true}), 'commit')
+    assert.equal(miniEditAction({target,key:'Escape'}), 'cancel')
+  }
+  assert.equal(miniEditAction({target:{tagName:'BUTTON'},key:'Enter'}), null)
+})
+
 test('小画布内部线裁剪，真实外框与投影分离，平移移出视口后保留真实端点与分叉', () => {
   const end = {kind:'event', id:'end', canvasX:600, canvasY:42}
   const rows = [box, ...cards.slice(0,2), end]
@@ -107,6 +159,76 @@ test('相机平移至卡片只剩一角，跨框线按真实出线端口决定�
   assert.equal(edges.length, 2)
   assert.equal(edges[0].from, 'e0')
   assert.equal(edges[1].from, box.id)
+})
+
+test('缩放后的四边拖线端口与路由共用形状几何，视口外的端口不可拖', async () => {
+  const {miniPorts, miniContains} = await api()
+  const {shapePorts} = await import('../src/components/skins/latent/outline/canvas-routing.js')
+  for (const shape of ['process','diamond','para','ellipse']) {
+    const node = {...cards[0], shape, canvasX:0, canvasY:0}
+    for (const x of [12, 155]) {
+      const view = layout([box,node], {miniViews:{frame:{x,y:6,z:.5}}}).mini.views.get(box.id)
+      const item = view.items[0]
+      const ports = miniPorts(item, view.rect)
+      const expected = Object.entries(shapePorts(item.rect, shape)).filter(([,p]) => miniContains(view.rect, p))
+      assert.deepEqual(ports.map(p => p.side), expected.map(([side]) => side))
+      for (const port of ports) {
+        const p = expected.find(([side]) => side === port.side)[1]
+        assert.ok(Math.abs(item.rect.x + port.x*view.camera.z - p.x) < 1e-6)
+        assert.ok(Math.abs(item.rect.y + port.y*view.camera.z - p.y) < 1e-6)
+      }
+    }
+  }
+})
+
+test('中间尺寸重读不回弹，收起时只预览直属的单向因果链', async () => {
+  const {miniChain} = await api()
+  const host = {...box, collapsedW:318, collapsedH:169, freeW:528, freeH:338}
+  const child = (i, toId) => ({...cards[i], title:'片段' + i, rels:toId ? [{kind:'因果', arrows:'->', toId}] : []})
+  const children = [child(2), child(0,'e1'), child(1,'e2')]
+  const rows = [host, ...children]
+  const before = structuredClone(rows)
+  const preview = layout(rows, {sizeOf:n=>n===host ? {w:318,h:169} : null}, [])
+  const closed = layout(structuredClone(rows), {}, []).sizes.get(host.id)
+  assert.deepEqual(closed, preview.sizes.get(host.id))
+  assert.deepEqual(layout(rows).sizes.get(host.id), {w:528,h:338})
+  assert.deepEqual(miniChain(children,closed).map(n => n.id), ['e0','e1','e2'])
+  assert.deepEqual(miniChain(children,{w:267,h:158}), [])
+  assert.deepEqual(miniChain(children,{w:268,h:157}), [])
+  assert.deepEqual(miniChain([{...child(2),title:''}, ...children.slice(1)],closed), [])
+  assert.deepEqual(miniChain([...children,child(3,'e1')],closed), [])
+  assert.deepEqual(miniChain([child(2,'e0'),...children.slice(1)],closed), [])
+  for (const ambiguous of [{arrows:'<->'},{arrows:'--'},{fromJunction:{ownerId:'e0'}},{kind:'伏笔'},
+    {_out:[{kind:'因果',toId:'outside'}]}]) {
+    const fork = structuredClone(children)
+    Object.assign(fork[1].rels[0],ambiguous)
+    assert.deepEqual(miniChain(fork,closed), [])
+  }
+  assert.deepEqual(rows, before)
+})
+
+test('从内部端口提交一次连线，平移后仍指向原始两个子项', async () => {
+  const {relationTransaction, flattenRelations} = await import('../src/components/skins/latent/outline/canvas-relations.js')
+  const rows = [box, ...cards.slice(0,2)].map(n => ({...n, rels:[]}))
+  const saved = structuredClone(rows)
+  const result = relationTransaction(rows, {
+    type:'connect', source:{nodeId:'e0',side:'right'}, target:{nodeId:'e1',side:'left'}
+  }, {uid:()=>'in', now:()=>1})
+  assert.equal(result.ok,true)
+  const entries = flattenRelations(result.nodes)
+  assert.equal(entries.length,1)
+  assert.equal(entries[0].owner.id,'e0')
+  assert.equal(entries[0].rel.toId,'e1')
+  assert.equal(entries[0].rel.fromSide,'right')
+  assert.equal(entries[0].rel.toSide,'left')
+  for (const x of [194,-800]) {
+    const l = layout(result.nodes,{miniViews:{frame:{x,y:-29,z:.18}}})
+    assert.ok(l.mini.items.every(i => i.visible === (x === 194)))
+    const [line] = projectRelations(entries, result.nodes, null, l).groups
+    assert.equal(line.clipId,box.id)
+    assert.deepEqual([line.from,line.to],['e0','e1'])
+  }
+  assert.deepEqual(rows,saved)
 })
 
 test('单边只看对应轴，角点同时判断，8 单位回差且已展开小框拖大不收起', async () => {

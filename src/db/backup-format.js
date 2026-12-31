@@ -159,6 +159,12 @@ function validateRows(data, assets, version) {
   for (const table of ['olnodes', 'mubu', 'lorecats']) {
     const visited = new Set()
     for (const row of data[table]) {
+      // 插图的 src 可能只是预览。确认备份也包含属于同一作品的原图。
+      if (table !== 'lorecats' && typeof row.html === 'string' && row.html.includes('data-reader-asset')) {
+        for (const match of row.html.matchAll(/<img\b[^>]*?\sdata-reader-asset=["'](reader-[a-f0-9]{64})["']/gi)) {
+          requireRow('assets', match[1], row.workId)
+        }
+      }
       const path = new Set()
       let item = row
       while (item.parentId && !visited.has(item.id)) {
