@@ -2,11 +2,13 @@
 import { computed } from 'vue'
 import { NDropdown } from 'naive-ui'
 import Glyph from './OutlineGlyph.vue'
+import { repeatableTool } from './outline-tool-actions.js'
 
 const props = defineProps({
   layout: Object,
   tools: Array,
   active: String,
+  repeat: Boolean,
   zoom: Number,
   chapters: Array,
   volumes: Array,
@@ -86,11 +88,12 @@ function choose(key, option) {
         <button
           v-else
           type="button"
-          :title="tool.kind === 'container' ? '拖出容器，框住栏头与栏身可打包' : tool.label"
+          :title="tool.kind === 'container' ? '拖出容器，框住栏头与栏身可打包' : repeatableTool(tool.kind) ? tool.label + ' · 再次点击切换连续放置' : tool.label"
           :aria-pressed="active === tool.kind"
+          @mousedown.prevent
           @click="emit('select', tool.kind)"
         >
-          <Glyph :name="tool.icon" /><span>{{ tool.label }}</span>
+          <Glyph :name="tool.icon" /><span>{{ repeat && active === tool.kind ? '连放中' : tool.label }}</span>
         </button>
         <i v-if="tool.kind === 'multi'"></i>
       </template>

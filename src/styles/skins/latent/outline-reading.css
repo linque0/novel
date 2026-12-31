@@ -579,8 +579,29 @@
   outline-offset: 3px;
 }
 #app .oc-reading .oc-selection-bar {
+  width: max-content;
   max-width: calc(100% - 16px);
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
+}
+#app .oc-reading .oc-node[data-picked] {
+  outline: 2px solid var(--or-ink);
+  outline-offset: 3px;
+  cursor: move;
+}
+#app .oc-reading .or-snap-guides {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 29;
+  stroke: var(--or-ink);
+  stroke-dasharray: 5 3;
+  filter: drop-shadow(0 0 1px var(--or-surface));
+}
+#app .oc-reading .or-snap-guides .gap {
+  stroke-width: 2;
+  stroke-dasharray: none;
 }

@@ -7,6 +7,7 @@ import {
   focusShortcut
 } from '../src/components/skins/latent/outline/outline-layout.js'
 import { outlineCapabilities } from '../src/components/skins/latent/outline/outline-rollout.js'
+import { canvasToolShortcut, chapterChoices, findChapterChoices, miniWheelAction, repeatableTool, zoomAtCenter } from '../src/components/skins/latent/outline/outline-tool-actions.js'
 const layout = (width, focus = false, stage = 'reading') =>
   outlineToolbarLayout({ width, height: 760, focus, capabilities: outlineCapabilities(stage) })
 test('单行布局按可用空间折叠，不显示未开放的分栏工具', () => {
@@ -60,4 +61,45 @@ test('F 避让输入、组字、弹窗和系统快捷键', () => {
   ]) {
     assert.ok(!focusShortcut({ ...f, ...override }))
   }
+})
+
+test('连续放置仅支持事件、便签和文本框，不会重复绑定章节或引用', () => {
+  assert.deepEqual(['event','note','textbox','anchor','volume','cite','container','row'].filter(repeatableTool),
+    ['event','note','textbox'])
+})
+
+test('空格抓手、速查保护输入法和键盘操作', () => {
+  assert.equal(canvasToolShortcut({key:' '}), 'pan')
+  assert.equal(canvasToolShortcut({key:'?',shiftKey:true}), 'help')
+  for (const key of [' ', '?']) {
+    for (const extra of [{ctrlKey:true},{altKey:true},{metaKey:true},{isComposing:true},{keyCode:229},
+      {target:{isContentEditable:true}},{target:{closest:()=>true}},{defaultPrevented:true}]) {
+      assert.equal(canvasToolShortcut({key,...extra}),null)
+    }
+  }
+})
+
+test('主画布缩放中心不漂移，小画布按偏好换算位移，默认保留直接滚轮缩放', () => {
+  const camera = {tx:40,ty:140,zoom:0.5}
+  const viewport = {w:720,h:460}
+  const changed = zoomAtCenter(camera,viewport,1.5)
+  assert.deepEqual(zoomAtCenter({...changed,zoom:1.5},viewport,.5),{tx:40,ty:140})
+  const scroll={deltaX:10,deltaY:-20}
+  assert.deepEqual(miniWheelAction(scroll,false,.5),{factor:1.12})
+  assert.deepEqual(miniWheelAction(scroll,true,.5),{dx:-20,dy:40})
+  assert.deepEqual(miniWheelAction({...scroll,ctrlKey:true},true,.5),{factor:1.12})
+})
+
+test('章节选择器按卷、序号与标题搜索全书，不访问章节正文', () => {
+  const chapters = Array.from({length:112},(_,i)=>({
+    title: i===79?'灯塔熄灭':i===1?'港口80号':'无题',
+    id:'c'+i,volumeId:i>40?'b':'a',
+    get text(){ throw new Error('不应读取稿件') }
+  }))
+  const rows = chapterChoices(chapters,[{id:'a',title:'开篇'},{id:'b',title:'终幕'}])
+  assert.equal(rows.length,112)
+  assert.equal(findChapterChoices(rows,'80')[0].id,'c79')
+  assert.equal(findChapterChoices(rows,'终幕 灯塔')[0].id,'c79')
+  assert.equal(findChapterChoices(rows,'第112章')[0].id,'c111')
+  assert.deepEqual(findChapterChoices(rows,'开篇 灯塔'),[])
 })

@@ -10,6 +10,7 @@ import { countWords, stripTags } from '../src/services/wordcount.js'
 import { revisionBody, revisionDiff, revisionFormat, revisionText, textToEditorHtml } from '../src/services/chapter-history.js'
 import { outlineChanges, outlineSnapshot, stepOutlineHistory } from '../src/services/outline-history.js'
 import { flattenRelations, relationTransaction } from '../src/components/outline/canvas-relations.js'
+import { canvasToolShortcut } from '../src/components/skins/latent/outline/outline-tool-actions.js'
 
 const source = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
 const clone = value => JSON.parse(JSON.stringify(value))
@@ -441,10 +442,18 @@ for (const linked of [false, true]) {
   })
 }
 
+function canvasTools() {
+  return {
+    quickPanel:{value:null}, hand:{value:false}, handDragging:{value:false},
+    cancelGesture:null, arrange:{key:()=>false}, canvasToolShortcut
+  }
+}
+
 for (const file of ['components/OutlineCanvas.vue', 'components/skins/latent/outline/OutlineCanvas.vue']) {
   test(file + ' 的撤销、重做快捷键避让输入、弹窗和组字', () => {
     const calls = []
     const { onKey } = isolate(file, ['onKey'], {
+      ...canvasTools(),
       document: { querySelector: noop }, settingsOpen: {}, scopeMenuOpen: {},
       arrangeId: {}, wrapOpen: {}, tidyPreview: {}, cancelGesture: noop,
       outlineWorkspace: null, longEditor:null, drawTool:{}, reading: {value:false},
@@ -488,6 +497,7 @@ test('幻流的封装弹窗和抽屉拦截画布删除与微移，缺坐标旧�
   const work={selOlnodeId:'old',olnodeRemove:id=>calls.push(id),olnodePushUndo:noop,
     olnodeSetCanvas:(...args)=>calls.push(args)}
   const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'], {
+    ...canvasTools(),
     work, viewMulti,boardPreview:{},inlineBlocked:()=>false,longEditor:null, drawTool:{}, document:{querySelector:noop}, wrapOpen, tidyPreview:{}, scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:{activeDrawer},
     reading:{value:true}, canMoveCard:()=>true, drawerId:{}, editTitle:{},editText:{},edgeEdit:{},tagPop:{},connecting:{},citePick:{},
     branchDropMenu:{},selectedEdge:{},selectedJunction:{}, visibleIdSet:{value:new Set(['old'])},
@@ -514,11 +524,40 @@ test('幻流的封装弹窗和抽屉拦截画布删除与微移，缺坐标旧�
 test('焦点在画布设置对话框时，Esc 应先关闭设置', () => {
   const calls=[]
   const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'],{
+    ...canvasTools(),
     longEditor:null,drawTool:{},tidyPreview:{},wrapOpen:{},outlineWorkspace:null,work:{},settingsOpen:{value:true},
     scopeMenuOpen:{},updateSettings:open=>calls.push(open)
   })
   onKey({key:'Escape',target:{closest:()=>true},preventDefault:noop})
   assert.deepEqual(calls,[false])
+})
+
+test('速查、抓手和多选交互期间，快捷键不误操作原单选卡', () => {
+  const calls=[]
+  const tools=canvasTools()
+  const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'],{
+    ...tools, longEditor:null, tidyPreview:{}, settingsOpen:{}, scopeMenuOpen:{}, wrapOpen:{},
+    outlineWorkspace:null, work:{}, document:{querySelector:noop}, reading:{value:true},
+    editText:{}, editTitle:{}, drawTool:{}, viewMulti:{value:true}, boardPreview:{},
+    runMoreAction:key=>{tools.quickPanel.value=key},
+    releaseHand:()=>{tools.hand.value=false},
+    arrange:{key:e=>{ calls.push(e.key); return true }}
+  })
+  const press=key=>onKey({key,target:{},preventDefault:noop})
+  press('?')
+  assert.equal(tools.quickPanel.value,'help')
+  press('Delete')
+  tools.quickPanel.value=null
+  press(' ')
+  assert.equal(tools.hand.value,true)
+  press('Delete')
+  press('Escape')
+  assert.equal(tools.hand.value,false)
+  tools.handDragging.value=true
+  press('ArrowLeft')
+  tools.handDragging.value=false
+  press('ArrowRight')
+  assert.deepEqual(calls,['ArrowRight'])
 })
 
 test('阅读模式下展开、收起、总览和展开全部只存视野，100 次不写节点',()=>{
@@ -576,6 +615,7 @@ test('成组和解散尊重输入法、长文编辑和只读保护',()=>{
   const calls=[]
   const longEditor={active:{}},boardDisabled={}
   const {onKey}=isolate('components/skins/latent/outline/OutlineCanvas.vue',['onKey'],{
+    ...canvasTools(),
     longEditor,boardDisabled,features:{value:{containers:true}},drawTool:{},work:{},document:{querySelector:noop},wrapOpen:{},tidyPreview:{},
     scopeMenuOpen:{},settingsOpen:{},outlineWorkspace:null,reading:{value:true},editText:{},editTitle:{},edgeEdit:{},
     cancelGesture:null,connecting:{},composition:{groupSelected:()=>calls.push('group'),dissolve:()=>calls.push('release')}

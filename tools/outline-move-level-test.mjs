@@ -431,8 +431,9 @@ test('幻流拖旧容器只带动新框外壳，松手沿用预览显示的目�
     scopeId:ref(null),reading:ref(true),features:ref({containers:true}),canMoveCard:()=>true,
     boardPreview:ref(null),viewMulti:ref(false),dragPos,draggingId:ref(null),frozenOffsets,
     selectedEdgeKey:ref(null),flowMode:ref('idle'),editText:ref(null),closeFloaters:noop,zoom:ref(1),
-    layerLayout:ref({offsets}),snap:n=>n,settleDrag:p=>p,
-    rectOf:n=>({...dragPos.get(n.id),x:dragPos.get(n.id).x+(frozenOffsets.value?70:0),w:182,h:92}),
+    layerLayout:ref({offsets}),snap:n=>n,settleDrag:p=>p,snapGuides:ref([]),
+    arrange:{magnetic:()=>((dx,dy)=>({dx,dy}))},
+    rectOf:n=>({...dragPos.get(n.id),x:(dragPos.get(n.id)?.x??n.canvasX)+(frozenOffsets.value?70:0),w:182,h:92}),
     boardData:{current:{value:board}},composition:{
       previewDrop:(n,rect)=>{if(n)preview=rect},membership:(n,rect)=>{saved=rect;return board}
     },pointerGesture:(_,move,up)=>{gesture={move,up}}}

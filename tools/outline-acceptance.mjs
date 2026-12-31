@@ -10,6 +10,7 @@ const suites = [
   'outline-scope', 'outline-paper-size', 'outline-lore-usability', 'card-layout',
   'outline-mini-view', 'outline-grouping', 'outline-scene', 'outline-areas',
   'outline-bands', 'outline-board-integration', 'outline-move-level',
+  'outline-placement', 'outline-batch', 'outline-guides',
   // 路由和跨模块引用
   'canvas-model', 'canvas-routing', 'canvas-relations', 'canvas-appearance',
   'global-search-preview', 'character-relation',
